@@ -21,8 +21,9 @@
 //! With `eatt`, `SduRx` joins the K-frames of an enhanced bearer into its
 //! SDUs (Core, Vol 3, Part A, 3.4): the first K-frame of an SDU starts with
 //! the SDU's length, an SDU that one K-frame holds whole is handed on in
-//! place, and one buffer of `att::ATT_MAX` (65) octets takes a split SDU, of
-//! one bearer at a time.
+//! place, and each bearer has a buffer of `att::ATT_MAX` (65) octets for an
+//! SDU split over several K-frames, so the K-frames of several bearers' split
+//! SDUs may come interleaved.
 //!
 //! [`Segmenter`] renders an outgoing PDU fragment by fragment into link layer
 //! payloads of up to [`FRAGMENT_MAX`] (27) octets, from the PDU's payload as
@@ -36,7 +37,7 @@
 #[cfg(feature = "eatt")]
 use crate::host::{
     att::ATT_MAX,
-    ecfc::{BearerId, MPS},
+    ecfc::{BEARERS, BearerId, MPS},
 };
 use crate::{crypto::wipe, link::AclIn, pdu::concat_into};
 
@@ -118,21 +119,28 @@ pub struct Reassembly {
     overlong:  Option<BearerId>,
 }
 
-/// Joins the K-frames of the enhanced bearers into SDUs, with one buffer for
-/// an SDU split over several K-frames.
+/// Joins the K-frames of the enhanced bearers into SDUs, with a buffer for
+/// each bearer's SDU split over several K-frames.
 #[cfg(feature = "eatt")]
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct SduRx {
+    /// The split SDU of each bearer, by its index.
+    splits: [Split; BEARERS],
+}
+
+/// The SDU of one enhanced bearer split over several K-frames.
+#[cfg(feature = "eatt")]
+#[derive(Clone, Copy, Debug)]
+struct Split {
     /// The split SDU's octets so far.
     buffer:    [u8; ATT_MAX],
     /// Whether each of its K-frames so far was received encrypted.
     encrypted: bool,
     /// Octets received so far.
     len:       u8,
-    /// The bearer whose split SDU the buffer holds, if any.
-    owner:     Option<BearerId>,
-    /// The split SDU's length, from its first K-frame.
+    /// The split SDU's length, from its first K-frame; 0 while there is
+    /// none, as a split SDU is longer than its first K-frame's data.
     total:     u8,
 }
 
@@ -140,8 +148,7 @@ pub struct SduRx {
 ///
 /// It breaks the rules of its channel (Core, Vol 3, Part A, 3.4.3): longer
 /// than our MPS, an SDU longer than our MTU, more octets than the SDU length
-/// announced, or a first K-frame shorter than the SDU length field. Or it
-/// starts a second split SDU while another bearer's fills the one buffer.
+/// announced, or a first K-frame shorter than the SDU length field.
 #[cfg(feature = "eatt")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -359,19 +366,20 @@ impl SduRx {
     /// No split SDU being received.
     #[inline]
     #[must_use = "the buffer is only built"]
-    pub const fn new() -> Self { Self { buffer: [0; ATT_MAX], encrypted: false, len: 0, owner: None, total: 0 } }
+    pub const fn new() -> Self { Self { splits: [Split::EMPTY; BEARERS] } }
 
     /// Takes the payload `kframe` of a K-frame received on the enhanced
     /// `bearer`, `encrypted` or not, whose credit was counted. Returns the
     /// SDU it completes, if any, and whether each of its K-frames was received
     /// encrypted: in place for an SDU the K-frame holds whole, else from the
-    /// buffer.
+    /// bearer's buffer. Each bearer has its own, so the K-frames of split
+    /// SDUs of several bearers may come interleaved, as the channels of a
+    /// link are multiplexed (Core, Vol 3, Part A, 3.4).
     ///
     /// # Errors
     ///
-    /// [`Violation`] if the K-frame breaks the channel's rules, or starts an
-    /// SDU it does not hold whole while the buffer holds another bearer's. A
-    /// split SDU of `bearer` itself is dropped then.
+    /// [`Violation`] if the K-frame breaks the channel's rules. A split SDU of
+    /// `bearer` is dropped then.
     #[inline]
     pub fn push<'buf>(
         &'buf mut self,
@@ -379,26 +387,27 @@ impl SduRx {
         kframe: &'buf [u8],
         encrypted: bool,
     ) -> Result<Option<(&'buf [u8], bool)>, Violation> {
+        let split = self.splits.get_mut(bearer.index()).ok_or(Violation)?;
         if kframe.len() > usize::from(MPS) {
-            self.release(bearer);
+            split.total = 0;
             return Err(Violation);
         }
-        if self.owner == Some(bearer) {
+        if split.total != 0 {
             // A continuation of the bearer's split SDU.
-            let start = usize::from(self.len);
+            let start = usize::from(split.len);
             let end = start.saturating_add(kframe.len());
-            let Some(target) = self.buffer.get_mut(start..end).filter(|_| end <= usize::from(self.total)) else {
-                self.release(bearer);
+            let Some(target) = split.buffer.get_mut(start..end).filter(|_| end <= usize::from(split.total)) else {
+                split.total = 0;
                 return Err(Violation);
             };
             target.copy_from_slice(kframe);
-            self.len = end.saturating_cast();
-            self.encrypted &= encrypted;
-            if end < usize::from(self.total) {
+            split.len = end.saturating_cast();
+            split.encrypted &= encrypted;
+            if end < usize::from(split.total) {
                 return Ok(None);
             }
-            self.owner = None;
-            return Ok(self.buffer.get(..end).map(|sdu| (sdu, self.encrypted)));
+            split.total = 0;
+            return Ok(split.buffer.get(..end).map(|sdu| (sdu, split.encrypted)));
         }
         let Some((&[len0, len1], data)) = kframe.split_first_chunk::<SDU_LEN_LEN>() else { return Err(Violation) };
         let total = usize::from(u16::from_le_bytes([len0, len1]));
@@ -408,27 +417,20 @@ impl SduRx {
         if data.len() == total {
             return Ok(Some((data, encrypted)));
         }
-        if self.owner.is_some() {
-            return Err(Violation);
-        }
-        let target = self.buffer.get_mut(..data.len()).ok_or(Violation)?;
+        let target = split.buffer.get_mut(..data.len()).ok_or(Violation)?;
         target.copy_from_slice(data);
-        self.owner = Some(bearer);
-        self.encrypted = encrypted;
-        self.len = data.len().saturating_cast();
-        self.total = total.saturating_cast();
+        split.encrypted = encrypted;
+        split.len = data.len().saturating_cast();
+        split.total = total.saturating_cast();
         Ok(None)
     }
 
-    /// Drops the split SDU of `bearer`, if the buffer holds one: the bearer
-    /// closed.
+    /// Drops the split SDU of `bearer`, if it has one: the bearer closed.
     #[inline]
     pub const fn release(&mut self, bearer: BearerId) {
-        if let Some(owner) = self.owner
-            && owner == bearer
-        {
-            self.owner = None;
-            self.len = 0;
+        if let Some(split) = self.splits.get_mut(bearer.index()) {
+            split.total = 0;
+            split.len = 0;
         }
     }
 }
@@ -437,6 +439,12 @@ impl SduRx {
 impl Default for SduRx {
     #[inline]
     fn default() -> Self { Self::new() }
+}
+
+#[cfg(feature = "eatt")]
+impl Split {
+    /// No split SDU.
+    const EMPTY: Self = Self { buffer: [0; ATT_MAX], encrypted: false, len: 0, total: 0 };
 }
 
 impl Segmenter {

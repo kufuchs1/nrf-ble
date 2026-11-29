@@ -202,7 +202,9 @@ Each is off by default, so a device without it builds exactly as without the fea
   topped up once 128 are used. A link has 1 enhanced bearer, or up to 2 to 5 with `eatt-bearers-2` to
   `eatt-bearers-5` (`ecfc::BEARERS`, the highest one enabled). Each bearer answers ATT requests, one at a time, with its
   ATT MTU (the smaller of 65 and the central's MTU) and in K-frames that each take one of the central's credits;
-  between two K-frames other PDUs may go, and the bearers take turns. Notifications stay on the fixed channel, which
+  between two K-frames other PDUs may go, and the bearers take turns. Each bearer joins an SDU the central splits over
+  several K-frames in a buffer of its own, as Zephyr keeps one for each channel, so the split SDUs of several bearers
+  may come interleaved. Notifications stay on the fixed channel, which
   serves as without the feature, Exchange MTU included (an enhanced bearer answers it with Request Not Supported). A
   Credit Based Connection Request that arrives before the link is encrypted with the host's key, as BlueZ sends it on
   every reconnection, waits for the encryption; it is refused for security (Insufficient Encryption to the bonded
@@ -259,7 +261,7 @@ code as the nRF52832; its costs have not been measured separately.
 | `directed-advertising` | +1.2 KB flash, +24 B RAM | +1.3 KB flash, +24 B RAM |
 | `extended-advertising` | +2.8 KB flash, +0.4 KB RAM | +2.5 KB flash, +0.4 KB RAM |
 | `att-mtu` | +0.3 to 0.5 KB flash, +40 B RAM | +0.3 to 0.5 KB flash, +40 B RAM |
-| `eatt` | +296 B RAM, +80 B per further bearer | the same |
+| `eatt` | +296 B RAM, about +150 B per further bearer (its channel, response slot and buffer of a split SDU) | the same |
 | `event-timing` | +0.5 KB flash, +32 B RAM | +0.4 KB flash, +32 B RAM |
 
 `coded-phy` exists on the nRF52833 alone; its flash has not been measured, and a `Connection` grows by the power

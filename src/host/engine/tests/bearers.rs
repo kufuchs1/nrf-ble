@@ -730,11 +730,12 @@ fn a_failed_encryption_refuses_the_held_requests() {
 }
 
 /// The static RAM of the bearers (design-v2, section 6): the credit based
-/// channels' state at most 144 bytes and 16 for each bearer, and each
-/// further bearer, with its response slot, at most 85. The gate measures the
-/// engine against a build without the feature (`-Zprint-type-sizes`).
+/// channels' state at most 76 bytes and 84 for each bearer, its channel and
+/// its buffer of a split SDU, and each further bearer, with its response
+/// slot, at most 153. The gate measures the engine against a build without
+/// the feature (`-Zprint-type-sizes`).
 #[test]
 fn the_bearers_keep_to_their_ram() {
-    assert!(size_of::<Ecfc>() <= 144 + 16 * BEARERS, "{} bytes", size_of::<Ecfc>());
-    assert!(16 + size_of::<Option<Slot>>() <= 85, "{} bytes", size_of::<Option<Slot>>());
+    assert!(size_of::<Ecfc>() <= 76 + 84 * BEARERS, "{} bytes", size_of::<Ecfc>());
+    assert!(84 + size_of::<Option<Slot>>() <= 153, "{} bytes", size_of::<Option<Slot>>());
 }
