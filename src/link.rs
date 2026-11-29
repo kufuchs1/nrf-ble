@@ -552,8 +552,20 @@ impl Event {
     /// Whether this reports connection parameters.
     pub(crate) const fn is_params_update(&self) -> bool { matches!(self, Self::ParamsUpdated { params: _, status: _ }) }
 
-    /// Whether this reports a PHY.
-    pub(crate) const fn is_phy_update(&self) -> bool { matches!(self, Self::PhyUpdated { rx: _, status: _, tx: _ }) }
+    /// Whether this report of the link's state makes `older`, a report not
+    /// yet delivered, redundant: both report the data lengths, or both the
+    /// connection parameters or the PHYs with the same status, and this one
+    /// the newer state.
+    pub(crate) const fn supersedes(&self, older: &Self) -> bool {
+        match (*self, *older) {
+            (Self::DataLength(_), Self::DataLength(_)) => true,
+            (Self::ParamsUpdated { params: _, status }, Self::ParamsUpdated { params: _, status: before })
+            | (Self::PhyUpdated { rx: _, status, tx: _ }, Self::PhyUpdated { rx: _, status: before, tx: _ }) => {
+                status == before
+            },
+            _ => false,
+        }
+    }
 }
 
 /// A received ACL fragment.

@@ -412,19 +412,6 @@ enum Request {
     Requested(At),
 }
 
-/// The host event of an earlier update that a procedure with an instant
-/// waits for while it is retained ([`Connection::instant_busy`]).
-#[derive(Clone, Copy)]
-enum Retained {
-    /// None: a channel map update tells the host nothing.
-    Nothing,
-    /// [`Event::ParamsUpdated`], for a connection update or a connection
-    /// parameter request.
-    ParamsUpdate,
-    /// [`Event::PhyUpdated`], for a PHY update.
-    PhyUpdate,
-}
-
 /// How far the termination the host asked for got.
 #[derive(Clone, Copy, Eq)]
 #[derive_const(PartialEq)]
@@ -2109,7 +2096,7 @@ impl Connection {
                         self.abort = Some(ERROR_INVALID_PARAMETERS);
                     } else if !future_instant(self.counter, instant) {
                         self.abort = Some(ERROR_INSTANT_PASSED);
-                    } else if self.instant_busy(Retained::Nothing) {
+                    } else if self.instant_busy() {
                         self.abort = Some(ERROR_PDU_NOT_ALLOWED);
                     } else {
                         self.channel_update = Some((UsedChannels::new(map), instant));
@@ -2221,7 +2208,7 @@ impl Connection {
 
     /// Takes connection updates, answers the central's parameter requests
     /// and takes its answer to the host's.
-    fn handle_parameters(&mut self, code: u8, params: &[u8]) {
+    const fn handle_parameters(&mut self, code: u8, params: &[u8]) {
         match code {
             OP_CONNECTION_UPDATE_IND => {
                 let Some(mut update) = parse_update(params) else {
@@ -2230,7 +2217,7 @@ impl Connection {
                 };
                 if !future_instant(self.counter, update.instant) {
                     self.abort = Some(ERROR_INSTANT_PASSED);
-                } else if self.instant_busy(Retained::ParamsUpdate) {
+                } else if self.instant_busy() {
                     self.abort = Some(ERROR_PDU_NOT_ALLOWED);
                 } else {
                     // The update answers a request of the host; the host
@@ -2252,7 +2239,7 @@ impl Connection {
                         OP_CONNECTION_PARAM_REQ,
                         ERROR_INVALID_PARAMETERS,
                     ]);
-                } else if self.instant_busy(Retained::ParamsUpdate) {
+                } else if self.instant_busy() {
                     self.enqueue(Llid::Control, &[
                         OP_REJECT_EXT_IND,
                         OP_CONNECTION_PARAM_REQ,
@@ -2271,7 +2258,7 @@ impl Connection {
     }
 
     /// Answers the PDUs of the PHY update procedure.
-    fn handle_phy(&mut self, code: u8, params: &[u8]) {
+    const fn handle_phy(&mut self, code: u8, params: &[u8]) {
         if code == OP_PHY_REQ {
             if !chip::PHY_2M {
                 // With LE 1M alone the PHY update procedure is not
@@ -2290,7 +2277,7 @@ impl Connection {
             let [tx, rx] = self.preferred_phys;
             // The central may send to us on LE Coded if both name it.
             #[cfg(feature = "coded-phy")]
-            self.expect_tx_phys(tx & field::<2>(params, 0).map_or(0, |[_, central_rx]| central_rx));
+            self.expect_tx_phys(tx & field::<2>(params, 0).map_or(0, const |[_, central_rx]| central_rx));
             self.enqueue(Llid::Control, &[OP_PHY_RSP, tx, rx]);
             return;
         }
@@ -2313,7 +2300,7 @@ impl Connection {
         let send = Phy::from_bits(if to_central == 0 { self.tx_phy.bit() } else { to_central });
         #[cfg(feature = "coded-phy")]
         let send = Phy::from_bits(if to_central == 0 { self.tx_phy.bit() } else { to_central })
-            .map(|phy| phy.with_coding(self.coding));
+            .map(const |phy| phy.with_coding(self.coding));
         // Each direction keeps its own PHY. Asymmetric exchanges disable
         // the RX-to-TX shortcut and use a compensated TIMER/PPI start.
         let (Some(phy), Some(other)) = (receive, send) else {
@@ -2323,7 +2310,7 @@ impl Connection {
         let instant = u16::from_le_bytes([instant0, instant1]);
         if !future_instant(self.counter, instant) {
             self.abort = Some(ERROR_INSTANT_PASSED);
-        } else if self.instant_busy(Retained::PhyUpdate) {
+        } else if self.instant_busy() {
             self.abort = Some(ERROR_PDU_NOT_ALLOWED);
         } else if phy != self.phy || other != self.tx_phy {
             self.next_tx_phy = other;
@@ -2448,22 +2435,14 @@ impl Connection {
 
     /// Whether a procedure with an instant the central starts collides with
     /// one that is pending (Core, Vol 6, Part B, 5.3): a channel map,
-    /// connection or PHY update waits for its instant, or, as `retained`
-    /// says, the host has yet to receive the event of an earlier update of
-    /// the new one's kind, which a connection or PHY update waits for so that
-    /// the host learns of each update before the next one. A channel map
-    /// update tells the host nothing and waits for no event. The callers
-    /// differ only in that and in their answer: a connection, PHY or channel
-    /// map update ends the link, a connection parameter request is rejected.
-    fn instant_busy(&self, retained: Retained) -> bool {
-        self.channel_update.is_some()
-            || self.param_update.is_some()
-            || self.phy_update.is_some()
-            || self.notifications.iter().flatten().any(|event| match retained {
-                Retained::Nothing => false,
-                Retained::ParamsUpdate => event.is_params_update(),
-                Retained::PhyUpdate => event.is_phy_update(),
-            })
+    /// connection or PHY update waits for its instant. A connection, PHY or
+    /// channel map update then ends the link, a connection parameter request
+    /// is rejected. The event of an earlier update that waits for room at the
+    /// host is no such procedure: the newer update's event takes its place
+    /// ([`Self::notify`]), as Zephyr goes on with its procedures while their
+    /// notification waits (`RP_CU_STATE_WAIT_NTF_AVAIL`).
+    const fn instant_busy(&self) -> bool {
+        self.channel_update.is_some() || self.param_update.is_some() || self.phy_update.is_some()
     }
 
     /// Event to listen at after skipping from the current one: as many as
@@ -2683,8 +2662,27 @@ impl Connection {
         }
     }
 
-    /// Retains a host notification without blocking radio progress.
+    /// Retains a host notification without blocking radio progress. A
+    /// report of the link's state, its connection parameters, PHYs or data
+    /// lengths, takes the place of a retained one of its kind and status
+    /// ([`Event::supersedes`]), so that updates the central makes one after
+    /// the other while the host is blocked take one place: the host learns
+    /// the state they left, and still gets one parameter event per update
+    /// ([`Self::updates_owed`]).
     pub(crate) fn notify(&mut self, event: Event, shared: &Shared) {
+        if let Some(index) =
+            self.notifications.iter().position(|slot| slot.is_some_and(|retained| event.supersedes(&retained)))
+        {
+            if let Some(rest) = self.notifications.get_mut(index..) {
+                rest.rotate_left(1);
+                if let Some(last) = rest.last_mut() {
+                    *last = None;
+                }
+            }
+            if event.is_params_update() {
+                self.updates_owed.0 = self.updates_owed.0.saturating_add(1);
+            }
+        }
         if self.notifications.iter().all(Option::is_none) && shared.try_push_event(event) {
             return;
         }

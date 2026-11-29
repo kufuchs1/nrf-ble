@@ -1529,34 +1529,79 @@ fn a_parameter_request_during_another_instant_is_a_transaction_collision() {
     );
 }
 
+/// An update event the host has yet to read holds no procedure of the
+/// central off: a channel map, connection or PHY update and a parameter
+/// request go on, as in Zephyr, which parks only the notification.
 #[test]
-fn a_retained_update_event_holds_off_only_an_update_of_its_kind() {
+fn a_retained_update_event_holds_off_no_procedure() {
     let params = Event::ParamsUpdated { params: ConnectionParams::new(12, 0, 600), status: 0 };
     let phy = Event::PhyUpdated { rx: 1, status: 0, tx: 1 };
     let channel_map = [OP_CHANNEL_MAP_IND, 0x0F, 0xF0, 0x00, 0xFF, 0x01, 10, 0];
     let phy_update = [OP_PHY_UPDATE_IND, 1, 1, 10, 0];
     for retained in [params, phy] {
-        // A channel map update waits for no event.
         let mut link = connection();
         link.notifications[0] = Some(retained);
         link.handle_control(&channel_map, false);
         assert_eq!(link.abort, None);
         assert!(link.channel_update.is_some());
-        // A connection update and a parameter request wait for the event of
-        // an earlier connection update, a PHY update for that of a PHY
-        // update.
         let mut update = connection();
         update.notifications[0] = Some(retained);
         update.handle_control(&update_to(24), false);
-        assert_eq!(update.abort.is_some(), retained.is_params_update());
+        assert_eq!(update.abort, None);
+        assert!(update.param_update.is_some());
         let mut request = connection();
         request.notifications[0] = Some(retained);
         request.handle_control(&parameter_request(OP_CONNECTION_PARAM_REQ), false);
-        assert_eq!(request.remote_request.is_none(), retained.is_params_update());
+        assert!(request.remote_request.is_some() && request.queue.is_empty());
         let mut phys = connection();
         phys.notifications[0] = Some(retained);
         phys.handle_control(&phy_update, false);
-        assert_eq!(phys.abort.is_some(), retained.is_phy_update());
+        assert_eq!(phys.abort, None);
+    }
+}
+
+/// Updates the central makes one after the other while the host is blocked
+/// take one place each among the retained events: the newer event of a
+/// kind replaces the older, and the host still gets one parameter event
+/// per connection update, each with the parameters now in use.
+#[test]
+fn updates_while_the_host_is_blocked_coalesce_their_events() {
+    let shared = Shared::with_all_events();
+    fill(&shared);
+    let mut link = connection();
+    for (index, interval, to_central) in [(1_u8, 24_u8, 1_u8), (2, 36, 2), (3, 48, 1), (4, 60, 2)] {
+        let instant = index.strict_mul(10);
+        link.handle_control(&[OP_CONNECTION_UPDATE_IND, 1, 0, 0, interval, 0, 0, 0, 0x58, 2, instant, 0], false);
+        link.counter = u16::from(instant);
+        link.apply_instants(&shared);
+        if chip::PHY_2M {
+            link.handle_control(&[OP_PHY_UPDATE_IND, 2, to_central, instant.strict_add(5), 0], false);
+        }
+        link.counter = u16::from(instant.strict_add(5));
+        link.apply_instants(&shared);
+        link.handle_control(&[OP_LENGTH_REQ, 27 + index, 0, 0x48, 0x08, 27 + index, 0, 0x48, 0x08], false);
+        link.drive_length(&shared);
+        link.queue.clear();
+        assert_eq!(link.abort, None);
+        assert!(link.notifications.iter().flatten().count() <= 3);
+    }
+    // The host reads its events: four connection updates, the last
+    // parameters and PHYs.
+    while shared.take_event().is_some() {}
+    let mut events = Vec::new();
+    for _ in 0_i32..8_i32 {
+        link.flush_notifications(&shared);
+        events.extend(from_fn(|| shared.take_event()));
+    }
+    let last = ConnectionParams::new(60, 0, 600);
+    let updates: Vec<_> = events.iter().filter(|event| event.is_params_update()).collect();
+    assert_eq!(updates.len(), 4);
+    assert!(updates.iter().all(|&&event| event == Event::ParamsUpdated { params: last, status: 0 }));
+    let phys: Vec<_> =
+        events.iter().filter(|event| matches!(event, Event::PhyUpdated { rx: _, status: _, tx: _ })).collect();
+    if chip::PHY_2M {
+        assert_eq!(phys.len(), 1);
+        assert_eq!(**assert_some!(phys.first()), Event::PhyUpdated { rx: 2, status: 0, tx: 2 });
     }
 }
 

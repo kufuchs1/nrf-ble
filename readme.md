@@ -511,7 +511,9 @@ What blocks and what does not, during a multiplication:
 
 - The link layer runs in its interrupt executor and is not held up: connection events, acknowledgements,
   retransmissions, the supervision timeout and the answers to the central's LL procedures go on, and its
-  timing does not change. Its event queue holds 6 events and the connection 3 more for the time the host is blocked.
+  timing does not change. Its event queue holds 6 events and the connection 3 more for the time the host is blocked;
+  a newer report of the connection parameters, the PHYs or the data lengths takes the place of one of its kind that
+  waits, so that updates of the central go on meanwhile, and the host still gets one parameter event per update.
 - Everything in thread mode waits: the run task (ATT responses, the LTK reply to an encryption request, signalling,
   the queueing of fragments), `Conn::notify` and the application's own tasks of the thread executor, with whatever
   input they scan. A firmware whose input must not wait (a keyboard's matrix scan, which must not miss a short press)

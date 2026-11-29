@@ -111,7 +111,8 @@ impl<const N: usize> Buffer<N> {
 pub type PacketBuffer = Buffer<BUFFER_LEN>;
 
 /// Physical layer of a connection.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq)]
+#[derive_const(PartialEq)]
 #[non_exhaustive]
 pub enum Phy {
     /// LE Coded with S=2: 500 kbit/s after the same S=8 part as
