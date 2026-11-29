@@ -158,6 +158,14 @@ static LATE_STARTS: AtomicU32 = AtomicU32::new(0);
 /// its timing.
 #[cfg(feature = "defmt")]
 const TIMING_SAMPLE_MASK: u16 = 0x03FF;
+/// Listens for a request between two logs of what they came to, unless a
+/// request's access address came: one in 128, every few seconds at the
+/// usual advertising intervals.
+const LISTENS_LOGGED_EVERY: u32 = 128;
+/// How long after the END of the `AUX_ADV_IND` the receiver's READY is
+/// polled for, for the log: past the end of a request's access address one
+/// interframe space after it, about 175 us on LE 2M and 190 us on LE 1M.
+const READY_POLL_US: u32 = 250;
 /// The minimum AUX frame space: from the end of a packet with an `AuxPtr` to
 /// the start of its auxiliary packet (Core, Vol 6, Part B, 4.1.2).
 pub const T_MAFS_US: u32 = 300;
@@ -266,6 +274,65 @@ const _: () = {
 /// The buffer of an `AUX_ADV_IND` and the request that follows it.
 pub type AuxBuffer = Buffer<AUX_BUFFER_LEN>;
 
+/// What the listens for an `AUX_CONNECT_REQ` after the `AUX_ADV_IND` on LE
+/// 1M or LE 2M came to, for the log. Each listen ends in one of the
+/// outcomes counted; the times and signal strengths tell a receiver that was
+/// not ready in time from a central that sent nothing, and a request that
+/// came but was dropped from one that never came.
+#[derive(Clone, Copy)]
+struct Listens {
+    /// Listens an access address came in.
+    address:       u32,
+    /// Earliest and latest access address event after the END of the
+    /// `AUX_ADV_IND`, in microseconds, since the last log: about 175 us on
+    /// LE 2M and 190 us on LE 1M.
+    address_us:    Option<(u32, u32)>,
+    /// Of [`Self::address`], packets with a CRC error.
+    crc_errors:    u32,
+    /// Listens whose receiver was not ready by [`READY_POLL_US`].
+    not_ready:     u32,
+    /// Of [`Self::address`], packets with a valid CRC that were no
+    /// `AUX_CONNECT_REQ`, and the header of the last one.
+    not_request:   (u32, [u8; 2]),
+    /// Earliest and latest READY event of the receiver after the END of the
+    /// `AUX_ADV_IND`, in microseconds, since the last log: about 81 us on LE
+    /// 2M on the nRF52833 and 141 us otherwise, with the fast ramp-up's 40
+    /// us.
+    ready_us:      Option<(u32, u32)>,
+    /// Requests refused but not late, and of those the ones whose
+    /// parameters were valid, which the filter policy or the directed target
+    /// refused.
+    refused:       (u32, u32),
+    /// Signal strength of the last request heard, in -dBm.
+    rssi_heard:    Option<u8>,
+    /// Listens so far.
+    started:       u32,
+    /// Signal strength on the channel at the last timeout, in -dBm, and the
+    /// radio's state then (3 while receiving).
+    timeout_state: (Option<u8>, u8),
+    /// Listens no access address came in by the deadline.
+    timeouts:      u32,
+}
+
+impl Listens {
+    /// No listens yet.
+    const fn new() -> Self {
+        Self {
+            address:       0,
+            address_us:    None,
+            crc_errors:    0,
+            not_ready:     0,
+            not_request:   (0, [0; 2]),
+            ready_us:      None,
+            refused:       (0, 0),
+            rssi_heard:    None,
+            started:       0,
+            timeout_state: (None, 0),
+            timeouts:      0,
+        }
+    }
+}
+
 /// The advertiser's state from one event to the next: the event counter of
 /// the secondary channel's selection, the counters of late packets and
 /// decisions, and what the log last showed.
@@ -273,22 +340,28 @@ pub type AuxBuffer = Buffer<AUX_BUFFER_LEN>;
 pub struct Counters {
     /// Events so far: the event counter of channel selection algorithm 2
     /// for the secondary channel ([`aux_channel`]).
-    events: u16,
+    events:         u16,
+    /// What the listens for a request came to.
+    listens:        Listens,
+    /// [`Listens::started`] and [`Listens::address`] as last logged.
+    listens_logged: (u32, u32),
     /// [`late_starts`] and [`late_connect_decisions`] as last logged.
-    logged: (u32, u32),
+    logged:         (u32, u32),
     /// What the last event sent.
-    sent:   Option<Sent>,
+    sent:           Option<Sent>,
     /// What the log last showed of [`Self::sent`].
-    shown:  Option<Sent>,
+    shown:          Option<Sent>,
     /// The sampled event's times on air from the last primary and from the
     /// first to the auxiliary packet, until logged.
     #[cfg(feature = "defmt")]
-    timing: Option<(Micros, Micros)>,
+    timing:         Option<(Micros, Micros)>,
 }
 
 impl Counters {
     /// Logs what changed since the last call: the advertising set as sent,
-    /// the late counters, and the timing of a sampled event, every 1024th.
+    /// the late counters, the timing of a sampled event, every 1024th, and
+    /// what the listens for a request came to, after a request's access
+    /// address or every 128 listens (`LISTENS_LOGGED_EVERY`).
     #[inline]
     pub fn log(&mut self) {
         if self.sent != self.shown {
@@ -312,6 +385,44 @@ impl Counters {
         if let Some((from_last, from_first)) = self.timing.take() {
             info!("aux timing: last primary to aux {} us, first to aux {} us", from_last.0, from_first.0);
         }
+        self.log_listens();
+    }
+
+    /// Logs what the listens for a request came to, after a request's access
+    /// address came or every [`LISTENS_LOGGED_EVERY`] listens, and starts the
+    /// times and signal strengths again.
+    fn log_listens(&mut self) {
+        let listens = &mut self.listens;
+        let (logged, heard) = self.listens_logged;
+        if listens.address == heard && listens.started.wrapping_sub(logged) < LISTENS_LOGGED_EVERY {
+            return;
+        }
+        self.listens_logged = (listens.started, listens.address);
+        let (not_request, header) = listens.not_request;
+        let (rssi_timeout, state_timeout) = listens.timeout_state;
+        info!(
+            "aux {}M: {} listens, {} address, {} crc errors, {} not a request (header {=[u8]:#04x}), {} refused ({} with valid parameters), {} late, {} timeouts, {} not ready; ready {} us, address {} us after the end, rssi heard -{} dBm, at timeout -{} dBm, state {}",
+            self.sent.map_or(0, |sent| sent.phy.hci()),
+            listens.started,
+            listens.address,
+            listens.crc_errors,
+            not_request,
+            header.as_slice(),
+            listens.refused.0,
+            listens.refused.1,
+            late_connect_decisions(),
+            listens.timeouts,
+            listens.not_ready,
+            listens.ready_us,
+            listens.address_us,
+            listens.rssi_heard,
+            rssi_timeout,
+            state_timeout
+        );
+        listens.ready_us = None;
+        listens.address_us = None;
+        listens.rssi_heard = None;
+        listens.timeout_state = (None, 0);
     }
 
     /// No events yet, and no counts logged.
@@ -320,6 +431,8 @@ impl Counters {
     pub const fn new() -> Self {
         Self {
             events: 0,
+            listens: Listens::new(),
+            listens_logged: (0, 0),
             logged: (0, 0),
             sent: None,
             shown: None,
@@ -546,6 +659,16 @@ pub fn auxiliary(settings: &Settings) -> AuxAdvertisement {
 /// Adds one to `counter`, which only the link layer task writes.
 fn count(counter: &AtomicU32) { counter.store(counter.load(Ordering::Relaxed).wrapping_add(1), Ordering::Relaxed); }
 
+/// `span` widened to take `value`: the earliest and the latest value.
+const fn widen(span: Option<(u32, u32)>, value: u32) -> (u32, u32) {
+    match span {
+        Some((earliest, latest)) => {
+            (if value < earliest { value } else { earliest }, if value > latest { value } else { latest })
+        },
+        None => (value, value),
+    }
+}
+
 /// The TXEN of the auxiliary packet on `phy` in an event of `channels`
 /// primaries on `primary` whose first starts on air at `first`.
 #[inline]
@@ -617,6 +740,10 @@ pub(crate) fn event(
     unsafe { radio.prepare(&mut pdus.auxiliary, Turnaround::Receive) }
     let accepted = if arm(radio, clock, aux_txen(first, primary, pdus.count, pdus.phy)) {
         radio.wait_end();
+        // The READY of the `AUX_ADV_IND` goes, so that the receiver's own
+        // tells its ready time; the turnaround enables it 41 us after the
+        // END at the earliest.
+        radio.clear_ready();
         #[cfg(feature = "defmt")]
         if let Some((earliest, latest)) = primaries_on_air.filter(|_| sampled) {
             let on_air = clock.address_time().before(Micros(pdus.phy.address_offset_us()));
@@ -626,10 +753,10 @@ pub(crate) fn event(
         let heard = if pdus.phy.is_coded() {
             listen_coded(radio, clock, settings, &mut pdus.auxiliary, &mut answer, pdus.phy)
         } else {
-            listen(radio, clock, settings, &mut pdus.auxiliary, (&decoy, &mut answer))
+            listen(radio, clock, settings, &mut pdus.auxiliary, (&decoy, &mut answer), &mut counters.listens)
         };
         #[cfg(not(feature = "coded-phy"))]
-        let heard = listen(radio, clock, settings, &mut pdus.auxiliary, (&decoy, &mut answer));
+        let heard = listen(radio, clock, settings, &mut pdus.auxiliary, (&decoy, &mut answer), &mut counters.listens);
         heard.map(|(request, end)| Accepted { end: end.0, request, setup: Setup::aux(pdus.phy) })
     } else {
         count(&LATE_STARTS);
@@ -686,12 +813,18 @@ pub fn late_starts() -> u32 { LATE_STARTS.load(Ordering::Relaxed) }
 /// deviates on purpose: initiators take only an answer whose `TargetA` is
 /// their `InitA` (Zephyr's `isr_rx_connect_rsp_check`), so an answer to the
 /// advertised private address would lose the connection.
+///
+/// `listens` counts what the listen came to, with the receiver's READY time,
+/// polled once the turnaround enabled it, the time of the request's access
+/// address and the signal strength of the request or, at a timeout, of the
+/// channel.
 fn listen(
     radio: &mut Radio<'_>,
     clock: &Clock<'_>,
     settings: &Settings,
     buffer: &mut AuxBuffer,
     (decoy, answer): (&AuxConnectRsp, &mut AuxConnectRsp),
+    listens: &mut Listens,
 ) -> Option<(ConnectInd, At)> {
     // SAFETY: `buffer` is borrowed for this event; every path out waits
     // until the radio is disabled.
@@ -699,14 +832,33 @@ fn listen(
     radio.wait_switched();
     radio.set_turnaround(Turnaround::Transmit);
     radio.clear_address();
-    let deadline = clock.end_time().after(Micros(LISTEN_US));
+    let sent = clock.end_time();
+    let deadline = sent.after(Micros(LISTEN_US));
+    listens.started = listens.started.wrapping_add(1);
+    let poll_until = sent.after(Micros(READY_POLL_US));
+    let ready = loop {
+        if radio.is_ready() {
+            break Some(clock.now().since(sent).0);
+        }
+        if poll_until.reached_by(clock.now()) {
+            break None;
+        }
+    };
+    match ready {
+        Some(us) => listens.ready_us = Some(widen(listens.ready_us, us)),
+        None => listens.not_ready = listens.not_ready.wrapping_add(1),
+    }
     clock.expire_at(deadline);
     let heard = radio.wait_address(|| clock.expired(deadline));
     clock.stop_expiry();
     if !heard {
+        listens.timeouts = listens.timeouts.wrapping_add(1);
+        listens.timeout_state = (radio.sample_rssi(), radio.state());
         radio.disable();
         return None;
     }
+    listens.address = listens.address.wrapping_add(1);
+    listens.address_us = Some(widen(listens.address_us, clock.address_time().since(sent).0));
     // SAFETY: the radio only reads the decoy, which lives until the event
     // returns; every path out waits until the radio is disabled. The
     // request's access address came, so its reception latched `buffer`, and
@@ -715,14 +867,22 @@ fn listen(
     radio.clear_ready();
     radio.wait_end();
     let end = clock.end_time();
-    let Some(initiator) = radio.crc_ok().then(|| aux_connect_initiator(&buffer.0)).flatten() else {
+    if !radio.crc_ok() {
         radio.disable();
+        listens.crc_errors = listens.crc_errors.wrapping_add(1);
+        return None;
+    }
+    let Some(initiator) = aux_connect_initiator(&buffer.0) else {
+        radio.disable();
+        let (count, _) = listens.not_request;
+        listens.not_request = (count.wrapping_add(1), [buffer.0[0], buffer.0[1]]);
         return None;
     };
     retarget(answer, initiator);
     // SAFETY: as for the decoy; the radio has not read the answer before.
     unsafe { radio.set_send_buffer(answer.as_bytes()) }
     let late = radio.tx_started();
+    listens.rssi_heard = radio.rssi();
     if radio::TURNAROUND_IN_ANSWER {
         // The nRF51's DISABLED to TXEN shortcut started the answer a few
         // microseconds after the request's END. Disarmed now, it cannot
@@ -740,6 +900,11 @@ fn listen(
     if request.is_none() {
         // Stops an answer under way: cut short, it fails its CRC.
         radio.disable();
+        if !late {
+            let (refused, by_filter) = listens.refused;
+            let valid = ConnectInd::parse_aux(&buffer.0, settings.own).is_some();
+            listens.refused = (refused.wrapping_add(1), by_filter.wrapping_add(u32::from(valid)));
+        }
         return None;
     }
     if !radio::TURNAROUND_IN_ANSWER {

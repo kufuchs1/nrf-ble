@@ -614,13 +614,23 @@ LE 2M, the fast ramp-up and the TIMER1 turnarounds, as described above. What dif
 - **Errata:** the workarounds of nRF52832 anomalies 182 and 192, which write registers that the nRF52833 does not
   document, do not run. Of the nRF52833's errata on the link layer's peripherals, 78 (TIMER) is handled as on the
   nRF52832, 36 (CLOCK) and 66 (TEMP) are covered, and 225, the RSSI's dependence on the temperature by up to 3 dB
-  (4 dB above 85 °C), is not corrected. The chip module names the sources (nrfx's errata table, Nordic's and Zephyr's
-  code) and the errata whose subject is still to be read in Nordic's errata document, which could not be read for this
-  port.
+  (4 dB above 85 °C), is not corrected. The chip module names the sources (nrfx's errata table, Nordic's errata
+  document of Revision 2, Nordic's and Zephyr's code) and goes through every erratum with an nRF52833 branch in nrfx:
+  none concerns receiving or sending on LE 1M or LE 2M, nor the turnaround between them. 243 and 279 concern LE Coded,
+  whose workarounds are still to be checked for the feature `coded-phy`.
 - **Turnaround timing:** from Zephyr's `radio_nrf52833.h`: 40.9 µs from TXEN to the first bit on air on LE 1M and
   40.0 µs on LE 2M, and a receive chain of 9.4 µs on LE 1M and 5.0 µs on LE 2M. Against the nRF52832 only the answer on
   LE 1M to a packet received on LE 2M moves, 104 µs after the END event instead of 103 µs, and an extended advertising
   event takes 1 µs less. The values are Zephyr's, not measured with this crate.
+- **Receiver ready time on LE 2M:** the product specification gives the fast ramp-up's 40 µs on LE 1M alone and no
+  ready time on LE 2M. An MX Master 4 never received an `AUX_CONNECT_REQ` on LE 2M with the nRF52832's 40 µs, the
+  reception after a turnaround timed to leave the receiver about 9 µs before the packet, while every reception on LE
+  1M worked. The timing allows 100 µs on LE 2M instead: a turnaround to receive on LE 2M enables the receiver 41 µs
+  after the END event of our packet instead of 101 µs, and a connection's receive window on LE 2M opens 60 µs earlier.
+  It is an allowance, not a measurement; the advertiser's and the connection's logs measure the READY time.
+- **Crystal:** the high frequency crystal is debounced for 1024 µs instead of the reset value's 256 µs, which the
+  product specification recommends for crystals of 1.6 × 1.2 mm and smaller and which is right for every size; the
+  crystal's lead follows the later start event.
 - **Transmit power:** the levels are the radio's, -40 dBm and -20 to +8 dBm; the deprecated -30 dBm setting, which the
   chip sends at -40 dBm, is left out. The power stays at or below +4 dBm, as on the nRF52832, until the firmware raises
   the ceiling with `link.set_max_tx_power(8)`, a method only the nRF52833 build has. Above +4 dBm the radio needs
@@ -801,6 +811,30 @@ With `defmt`, the error enums (`host::RequestError`, `host::NotifyError`, `host:
 placeholder: `info!("notify: {}", error)`. Other types are logged through their fields or accessors. The crate's own
 lines log at `info` and, for failures, refusals and timeouts, at `warn`: a firmware keeps them with `nrf_ble=info` in
 its `DEFMT_LOG`.
+
+The radio's logs tell a receiver that is not ready in time from losses on the air and from a peer that sent nothing:
+
+- **Boot:** `Radio::new` logs `nrf-ble <commit>: part, variant, package`, the commit of this crate the firmware was
+  built with (`git describe --always --dirty` in the crate's directory, through a local path or Cargo's checkout of the
+  git dependency; `unknown` without git) and the chip from FICR, and on the nRF52833 `HFXODEBOUNCE` and the register
+  of the firmware's workaround for anomaly 246 (2 once it ran).
+
+- **Extended advertising:** after a request's access address, or every 128 listens, `aux 2M: L listens, A address,
+  C crc errors, P not a request (header), R refused (V with valid parameters), D late, T timeouts, N not ready; ready
+  min..max us, address min..max us after the end, rssi heard, at timeout, state`. Each listen for an
+  `AUX_CONNECT_REQ` after the `AUX_ADV_IND` polls the receiver's READY, timed from the END of the `AUX_ADV_IND`, and
+  at a timeout samples the signal strength on the channel. No access address with READY later than about 150 µs
+  points to the receiver; READY in time with only noise at the timeout to a central that sent nothing; an address with
+  a CRC error, another header or a refusal to a request that came and was dropped.
+- **Connection:** with `defmt` each event polls its receiver's READY after the timed start. A missed event's line adds
+  when the access address was expected after the radio's start, when the receiver was ready, and the radio's state and
+  the signal strength on the channel at the deadline. Every 10 s, besides the counters, `drift min..max of +-w us` and
+  the missed events per data channel (37 counts, channel 0 first), and per PHY (1 LE 1M, 2 LE 2M, 3 LE Coded) the
+  shortest and longest ready time, the receptions within an event after a packet of ours (the turnaround an
+  `AUX_CONNECT_REQ` takes too) and those that missed, and the mean and weakest signal strength of the packets.
+  Misses on a band of neighbouring channels point to interference; misses of receptions after ours, or no anchor more
+  than a few microseconds early while late ones are heard, to the receiver's ready time. The radio's registers, MODE,
+  FREQUENCY and the fast ramp-up among them, are logged once per link and after each change of the PHY.
 
 The crate needs a nightly toolchain, which its [`rust-toolchain.toml`](rust-toolchain.toml) names, and so does a
 firmware that uses it: [`src/lib.rs`](src/lib.rs) enables the unstable const trait implementations of the standard

@@ -54,9 +54,6 @@ const CRC_POLY: u32 = 0x0000_065B;
 const IFS_US: u8 = 150;
 /// Length field size in bits.
 pub(crate) const LENGTH_BITS: u8 = 8;
-/// Receiver ready time after RXEN: 40 us with the fast ramp-up of the
-/// nRF52832 and the nRF52833, about 140 us on the nRF51.
-pub const RX_READY_US: u32 = chip::RX_READY_US;
 /// Whether the answer within the interframe space sets the next turnaround.
 ///
 /// It does so right after its packet pointer with the nRF51's own
@@ -68,6 +65,23 @@ pub const TURNAROUND_IN_ANSWER: bool = switch::SET_IN_ANSWER;
 /// receiver locks onto the preamble before the access address.
 #[cfg(feature = "_nrf52")]
 const RX_EARLY_US: u32 = 8;
+/// Time from the END of a packet we sent until the radio is disabled, which
+/// a turnaround to receive has to wait for: `tTXDIS,BLE,1M` 6 us and
+/// `tTXDIS,BLE,2M` 4 us in the nRF52833 Product Specification (v1.5,
+/// 6.18.16.8).
+#[cfg(feature = "_nrf52")]
+const TX_DISABLE_US: u32 = 6;
+
+// A turnaround to receive enables the receiver once the transmitter is
+// disabled, on every PHY.
+#[cfg(feature = "_nrf52")]
+const _: () = assert!(
+    Phy::M1.listen_offset_us() > TX_DISABLE_US && Phy::M2.listen_offset_us() > TX_DISABLE_US,
+    "the receiver is enabled before the transmitter is disabled"
+);
+/// Polls of a signal strength measurement's end: far more than its 0.25 us
+/// at 64 MHz, and at 16 MHz on the nRF51.
+const RSSI_POLLS: u32 = 200;
 /// Whitening initial value bit that the radio requires to be set.
 const WHITENING_BIT6: u8 = 0x40;
 
@@ -229,8 +243,9 @@ impl Phy {
     }
 
     /// TIMER RXEN offset from the END of our packet sent on this PHY, so the
-    /// receiver is ready shortly before a packet one interframe space later.
-    /// The fast ramp-up and TX chain timings follow Zephyr's Nordic HAL.
+    /// receiver is ready shortly before a packet one interframe space later,
+    /// after its ready time on this PHY ([`Self::rx_ready_ns`]). The TX chain
+    /// timing follows Zephyr's Nordic HAL.
     #[cfg_attr(
         feature = "coded-phy",
         doc = "",
@@ -242,8 +257,7 @@ impl Phy {
     #[must_use = "the delay is only computed"]
     #[inline]
     pub const fn listen_offset_us(self) -> u32 {
-        let rx_ready_ns = RX_READY_US.saturating_mul(1000);
-        let delay = rx_ready_ns.saturating_add(chip::TX_CHAIN_NS).div_ceil(1000);
+        let delay = self.rx_ready_ns().saturating_add(chip::TX_CHAIN_NS).div_ceil(1000);
         150_u32.saturating_sub(delay).saturating_sub(RX_EARLY_US)
     }
 
@@ -315,6 +329,15 @@ impl Phy {
             chip::tx_ready_ns(self).saturating_add(chip::rx_chain_ns(receive)).saturating_add(500).strict_div(1000);
         150_u32.saturating_sub(delay)
     }
+
+    /// Time in ns from RXEN until the receiver is ready on this PHY, that
+    /// the timing allows for: 40 us with the fast ramp-up of the nRF52832 and
+    /// on LE 1M of the nRF52833, 100 us on LE 2M of the nRF52833, whose
+    /// product specification gives no ready time on LE 2M, and about 140 us
+    /// on the nRF51 (`chip::rx_ready_ns`).
+    #[inline]
+    #[must_use = "the time is only computed"]
+    pub const fn rx_ready_ns(self) -> u32 { chip::rx_ready_ns(self) }
 
     /// The PHY with `coding` if it is LE Coded, otherwise itself: a
     /// transmit PHY with this side's coding.
@@ -490,6 +513,15 @@ impl<'peripherals> Radio<'peripherals> {
     #[must_use = "the event is only read"]
     pub fn is_end(&self) -> bool { REGS.events_end().read() != 0 }
 
+    /// Whether the radio ramped up since [`Self::clear_ready`]: its READY
+    /// event, for the log of the receiver's ready time.
+    #[inline]
+    #[must_use = "the event is only read"]
+    pub fn is_ready(&self) -> bool {
+        compiler_fence(Ordering::SeqCst);
+        REGS.events_ready().read() != 0
+    }
+
     /// Powers the radio and configures it for BLE 1 Mbit: on the nRF52832 and
     /// the nRF52833 with the fast ramp-up and TIMER1 timing the turnarounds
     /// through the channels of `ppi`, on the nRF51 with the radio's own
@@ -504,6 +536,8 @@ impl<'peripherals> Radio<'peripherals> {
         #[cfg(feature = "_nrf52")] ppi: Ppi<'peripherals>,
         rng: Peri<'peripherals, RNG>,
     ) -> Self {
+        #[cfg(feature = "defmt")]
+        chip::log_identity();
         sleep::enable();
         REGS.power().write(|w| w.set_power(true));
         chip::radio_trim();
@@ -625,12 +659,23 @@ impl<'peripherals> Radio<'peripherals> {
         if REGS.events_rateboost().read() != 0 { Phy::CodedS2 } else { Phy::CodedS8 }
     }
 
-    /// The packet layout, interframe space and whitening as the radio holds
-    /// them: PCNF0, PCNF1, TIFS and DATAWHITEIV, for the log.
+    /// The packet layout, interframe space, whitening, mode, frequency and
+    /// ramp-up as the radio holds them, for the log: PCNF0, PCNF1, TIFS,
+    /// DATAWHITEIV, MODE (3 for `Ble_1Mbit`, 4 for `Ble_2Mbit`), FREQUENCY
+    /// and 1 if MODECNF0 holds the fast ramp-up (`RU` alone, see
+    /// `chip::fast_ramp_up_on`).
     #[inline]
     #[must_use = "the registers are only read"]
-    pub fn registers(&self) -> [u32; 4] {
-        [REGS.pcnf0().read().0, REGS.pcnf1().read().0, REGS.tifs().read().0, REGS.datawhiteiv().read().0]
+    pub fn registers(&self) -> [u32; 7] {
+        [
+            REGS.pcnf0().read().0,
+            REGS.pcnf1().read().0,
+            REGS.tifs().read().0,
+            REGS.datawhiteiv().read().0,
+            REGS.mode().read().0,
+            REGS.frequency().read().0,
+            u32::from(chip::fast_ramp_up_on()),
+        ]
     }
 
     /// Received signal strength of the last packet in -dBm, measured when
@@ -639,6 +684,26 @@ impl<'peripherals> Radio<'peripherals> {
     #[must_use = "the signal strength is only read"]
     pub fn rssi(&self) -> Option<u8> {
         (REGS.events_rssiend().read() != 0).then(|| REGS.rssisample().read().rssisample())
+    }
+
+    /// Measures the signal strength on the channel now, in -dBm, while the
+    /// radio receives without an access address: the energy a reception that
+    /// timed out found, for the log. Polls the measurement's end at most
+    /// `RSSI_POLLS` times, 200; it takes about 0.25 us.
+    #[inline]
+    #[must_use = "the signal strength is only measured"]
+    pub fn sample_rssi(&mut self) -> Option<u8> {
+        REGS.events_rssiend().write_value(0);
+        compiler_fence(Ordering::SeqCst);
+        REGS.tasks_rssistart().write_value(1);
+        let mut remaining = RSSI_POLLS;
+        while REGS.events_rssiend().read() == 0 {
+            if remaining == 0 {
+                return None;
+            }
+            remaining = remaining.saturating_sub(1);
+        }
+        Some(REGS.rssisample().read().rssisample())
     }
 
     /// Sets the access address of the following packets.

@@ -1,25 +1,27 @@
 //! What the nRF52833 alone needs: the turnaround timing of Zephyr's Nordic
-//! HAL for this chip, its transmit power levels up to +8 dBm and its 10-bit
-//! TIFS register, and none of the nRF52832's workarounds that write
-//! undocumented registers.
+//! HAL for this chip, a longer allowance for the receiver's ready time on LE
+//! 2M, its transmit power levels up to +8 dBm, its 10-bit TIFS register and
+//! its crystal's debounce time, and none of the nRF52832's workarounds that
+//! write undocumented registers.
 //!
-//! Nothing of this crate has run on an nRF52833. Its timing comes from
-//! Zephyr's `radio_nrf52833.h` (zephyrproject-rtos/zephyr, commit
+//! Its timing comes from Zephyr's `radio_nrf52833.h`
+//! (zephyrproject-rtos/zephyr, commit
 //! 02f236e1206013b780c522f4edc47badbaeb2a62), whose constants Zephyr
 //! describes as "based on empirical measurements and sniffer logs"; this
-//! crate has not measured them. The receiver's ready time with the fast
-//! ramp-up is the nRF52832's (`HAL_RADIO_NRF52833_RXEN_RXIDLE_RX_1M_FAST_NS`
-//! and `_2M_FAST_NS` 40300, "40.1 + 0.2", as on the nRF52832), so
-//! [`super::RX_READY_US`] serves both chips, as does
-//! [`super::TX_CHAIN_NS`].
+//! crate has not measured them. [`super::TX_CHAIN_NS`] serves both chips.
+//! The receiver's ready time is the product specification's on LE 1M, and
+//! on LE 2M, where the specification gives none, an allowance of 100 us
+//! ([`rx_ready_ns`]).
 //!
 //! # Errata
 //!
 //! Which errata apply to the nRF52833 comes from Nordic's nrfx
 //! (`bsp/stable/mdk/nrf52/nrf52_erratas.h`, release v4.7.1), which lists each
-//! erratum for the chips and revisions it concerns; the titles come from
-//! Nordic's code that works around them, as Nordic's errata document for the
-//! nRF52833 could not be read for this port.
+//! erratum for the chips and revisions it concerns, and their subjects from
+//! Nordic's errata document for the nRF52833 (Revision 2, anomalies 20 to
+//! 279) and Nordic's code that works around them. None of them concerns
+//! receiving or sending on LE 1M or LE 2M, nor the turnaround between the
+//! two.
 //!
 //! - **182** ("RADIO: Fixes for anomalies #102, #106, and #107 do not take
 //!   effect", nrfx `system_nrf52.c`), **102**, **106** and **107**: nRF52832
@@ -43,27 +45,48 @@
 //! - **66** ("TEMP: Linearity specification not met with default settings",
 //!   nrfx `system_nrf52.c`): applies. embassy-nrf's `init` loads the TEMP
 //!   coefficients from FICR on every nRF52.
+//! - **20** (RTC registers invalid after the RTC was idle): applies.
+//!   embassy-nrf's `init` starts the low frequency clock and waits for it
+//!   before an RTC is used, as the workaround does.
 //! - **225** (the RSSI depends on the temperature; Nordic's 802.15.4 driver,
 //!   hal_nordic `nrf_802154_rssi.c`, corrects a sample by +3 dB at -30 °C or
 //!   below down to -3 dB at 85 °C, and -4 dB above): applies, not corrected.
 //!   Zephyr's Bluetooth controller does not correct it either; the power
 //!   control's 12 dB between stepping down and up absorbs a few dB, and
 //!   `Link::rssi` reports the uncorrected value.
+//! - The radio's others: **228** (no interrupt for the SYNC event, which the
+//!   link layer does not take), **245** (a wrong CRC with `SKIPADDR` set to
+//!   include the address; `Radio::new` writes `Skip`), **248** (`DTX` of
+//!   MODECNF0 read back; [`super::fast_ramp_up`] writes it and only `RU` is
+//!   read), **258** and **263** (PHYEND and the CCM with direction finding,
+//!   which the link layer does not use), **267** (the 802.15.4 energy
+//!   detection) and **243** and **279** (LE Coded alone, which only the feature
+//!   `coded-phy` uses; their workarounds are still to be checked for it).
+//!   Configuration **255** is for an external front-end module, which the link
+//!   layer does not drive.
+//! - **87** (the CPU woken from System ON Idle after the FPU was used): the
+//!   link layer does no float arithmetic, which Clippy's `float_arithmetic`
+//!   denies, so it leaves no FPU exception pending.
 //! - Outside the link layer: the other errata with an nRF52833 branch in nrfx
 //!   concern peripherals this crate does not use, according to nrfx's
-//!   `doc/errata.dox` and the code that works around them: I2S (55, 194, 196),
-//!   GPIO and GPIOTE (173, 210), TWIM (219), SAADC (212, 237, 241), NFCT (190,
-//!   218), USBD (187, 211, 223), NVMC (233), RESETREAS (136) and the system
-//!   (246).
-//! - Open: the errata with an nRF52833 branch in nrfx whose subject the sources
-//!   above do not name, 20, 87, 170, 176, 183, 184, 228, 236 (first revision
-//!   only), 243, 245, 248, 250, 251, 252, 258, 259, 263, 266, 267, 268 and 271
-//!   (20, 87, 176, 183, 245, 252 and 266 also concern the nRF52832). Whether
-//!   one of them touches RADIO, TIMER, RTC, CLOCK, PPI or CCM is to be read in
-//!   Nordic's errata document.
+//!   `doc/errata.dox`, the errata document and the code that works around them:
+//!   I2S (55, 170, 194, 196), GPIO and GPIOTE (173, 210), TWIM (219), PWM
+//!   (183), SAADC (212, 237, 241, 252, 266), NFCT (190, 218), USBD (187, 211,
+//!   223, 268), SPIS (271), NVMC (233), the debugger's access to the flash
+//!   (176, 184, 251), RESETREAS (136) and the system (246, which the firmware
+//!   works around).
+//! - Not in the errata document of Revision 2: 236, which nrfx has for the
+//!   first revision alone, and 250 and 259, which nrfx lists for the nRF52833.
 
 use crate::radio::Phy;
+#[cfg(feature = "defmt")]
+use core::ptr::{read_volatile, with_exposed_provenance};
 use embassy_nrf::pac::RADIO;
+
+/// The register the errata document's workaround for anomaly 246 writes,
+/// which the firmware applies; only logged here ([`log_registers`]).
+#[cfg(feature = "defmt")]
+const ANOMALY_246: usize = 0x4007_AC84;
 
 /// No fix for anomaly 182: it and the anomalies 102, 106 and 107 it covers
 /// are nRF52832 errata, and the register its fix writes is not documented
@@ -83,6 +106,78 @@ pub const ANOMALY_192: Option<usize> = None;
 /// below [`crate::power_control::CEILING_DBM`] until the firmware raises the
 /// ceiling.
 pub const LEVELS_DBM: [i8; 14] = [-40, -20, -16, -12, -8, -4, 0, 2, 3, 4, 5, 6, 7, 8];
+
+/// CLOCK `HFXODEBOUNCE` and the value [`super::crystal_debounce`] writes to
+/// it before each start of the crystal: `Db1024us`, 1024 us, where the
+/// register resets to 256 us (nRF52833 Product Specification v1.5,
+/// 5.4.3.22). The crystal's start event comes the debounce time after its
+/// power-up; the specification recommends 256 us for crystals of 1.6 x 2.0
+/// mm and larger and 1024 us for 1.6 x 1.2 mm and smaller, and a start
+/// event before the crystal settled leaves the radio off frequency for the
+/// first packets. The crystal of a board is not known here, and the longer
+/// time is right for every size: it only delays the start event, which the
+/// adaptive crystal lead follows ([`super::CRYSTAL_LEAD_RANGE_US`], up to
+/// 1500 us). The register must not change while the crystal starts, so it
+/// is written while the crystal is stopped.
+pub const HFXO_DEBOUNCE: Option<(usize, u32)> = Some((0x4000_0528, 0x40));
+
+/// Time in ns from RXEN until the receiver is ready on `phy`, with the fast
+/// ramp-up, that the timing allows for.
+///
+/// On LE 1M 40 us, `tRXEN,FAST,BLE,1M` of the nRF52833 Product
+/// Specification (v1.5, 6.18.16.8). Zephyr's `radio_nrf52833.h` has 40.3 us
+/// (`HAL_RADIO_NRF52833_RXEN_RXIDLE_RX_1M_FAST_NS` 40300, "40.1 + 0.2"),
+/// which with the transmit chain rounds up to the same 41 us of the
+/// turnaround ([`crate::radio::Phy::listen_offset_us`]).
+///
+/// On LE 2M an allowance of 100 us, not a measurement: the product
+/// specification gives the fast ramp-up on LE 1M alone and no ready time on
+/// LE 2M at all, and Zephyr's 40.3 us on LE 2M (`_2M_FAST_NS` 40300) is its
+/// own empirical value. With 40 us, the nRF52832's, an MX Master 4 never
+/// received an `AUX_CONNECT_REQ` on LE 2M, the one reception that follows a
+/// packet of ours by one interframe space with its turnaround timed to the
+/// microsecond, while every reception after a timed start with tens of
+/// microseconds to spare and every reception on LE 1M worked. With 100 us
+/// the turnaround on LE 2M enables the receiver 41 us after the END of our
+/// packet, well after the transmitter is disabled (`tTXDIS,BLE,2M` 4 us), so
+/// that a ready time up to 100 us still has the receiver ready before the
+/// earliest packet; a connection's receive window on LE 2M opens 60 us
+/// earlier than on LE 1M. A receiver ready sooner only listens longer, at
+/// the radio's receive current. The READY time the connection and the
+/// advertiser log is the measurement to replace it with.
+#[cfg_attr(
+    feature = "coded-phy",
+    doc = "",
+    doc = "On LE Coded 40 us, as on LE 1M: Zephyr's `HAL_RADIO_NRF52833_RXEN_RXIDLE_RX_S8_FAST_NS` and \
+           `_S2_FAST_NS` 40300 round the same way."
+)]
+#[inline]
+#[must_use = "the time is only computed"]
+pub const fn rx_ready_ns(phy: Phy) -> u32 {
+    match phy {
+        Phy::M1 => 40_000,
+        Phy::M2 => 100_000,
+        #[cfg(feature = "coded-phy")]
+        Phy::CodedS8 | Phy::CodedS2 => 40_000,
+    }
+}
+
+/// Logs, once at boot, CLOCK `HFXODEBOUNCE` (0x40 for 1024 us, see
+/// [`HFXO_DEBOUNCE`]) and the register of the firmware's workaround for
+/// anomaly 246 ("System: Intermittent extra current consumption when going
+/// to sleep", Nordic's errata document for the nRF52833, Revision 2), which
+/// the link layer does not apply: 2 once the firmware's workaround ran. The
+/// register is read, never written, here.
+#[cfg(feature = "defmt")]
+pub fn log_registers() {
+    // SAFETY: CLOCK `HFXODEBOUNCE`, a word-aligned register; reading it has
+    // no effect.
+    let debounce = HFXO_DEBOUNCE.map(|(address, _)| unsafe { read_volatile(with_exposed_provenance::<u32>(address)) });
+    // SAFETY: the word-aligned register the errata document's workaround for
+    // anomaly 246 writes; reading it has no effect.
+    let anomaly_246 = unsafe { read_volatile(with_exposed_provenance::<u32>(ANOMALY_246)) };
+    info!("nRF52833: HFXODEBOUNCE {}, anomaly 246 register {=u32:#x}", debounce, anomaly_246);
+}
 
 /// Delay of the receive chain in ns on `phy`, from the last bit on air to
 /// the radio's END event, as in Zephyr's Nordic HAL (`radio_nrf52833.h`):
@@ -153,16 +248,18 @@ mod tests {
 
     /// Against the nRF52832, only the answer on LE 1M to a packet received
     /// on LE 2M moves, by 1 us: 40.9 us ready time and 5.0 us receive chain
-    /// round to 46 us instead of 47.
+    /// round to 46 us instead of 47. The receiver on LE 2M is enabled 60 us
+    /// earlier, for its ready time of up to 100 us.
     #[test]
     fn turnaround_offsets_match_nrf52833_hal_timing_vectors() {
         assert_eq!(Phy::M2.response_offset_us(Phy::M1), 101);
         assert_eq!(Phy::M1.response_offset_us(Phy::M2), 104);
         assert_eq!(Phy::M1.response_offset_us(Phy::M1), 100);
         assert_eq!(Phy::M2.response_offset_us(Phy::M2), 105);
-        // Ready 8 us before the earliest packet: 150 - 41 - 8.
+        // Ready 8 us before the earliest packet: 150 - 41 - 8, and on LE 2M
+        // 150 - 101 - 8.
         assert_eq!(Phy::M1.listen_offset_us(), 101);
-        assert_eq!(Phy::M2.listen_offset_us(), 101);
+        assert_eq!(Phy::M2.listen_offset_us(), 41);
     }
 
     /// The answer to a packet on LE Coded, after its coding: 42.3 us ready

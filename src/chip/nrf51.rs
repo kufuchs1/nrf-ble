@@ -108,10 +108,10 @@ const FORK_OFFSET: usize = 8;
 pub const LEVELS_DBM: [i8; 7] = [-20, -16, -12, -8, -4, 0, 4];
 /// Whether the radio has LE 2M.
 pub const PHY_2M: bool = false;
-/// Receiver ready time after RXEN, without a fast ramp-up: about 140 us.
-/// Zephyr's nRF51 HAL uses 138 us.
+/// Receiver ready time in ns after RXEN, without a fast ramp-up: about 140
+/// us. Zephyr's nRF51 HAL uses 138 us.
 /// TODO(datasheet): confirm it in the nRF51802 product specification.
-pub const RX_READY_US: u32 = 140;
+const RX_READY_NS: u32 = 140_000;
 /// CCM scratch space: 16 octets and the 27-octet payload the nRF51 CCM
 /// handles at most, whatever the length field holds.
 pub const SCRATCH_LEN: usize = 16_usize.strict_add(27);
@@ -169,10 +169,33 @@ pub fn disable_channel(channel: usize) {
     });
 }
 
+/// Time in ns from RXEN until the receiver is ready on `phy`, LE 1M alone:
+/// [`RX_READY_NS`].
+#[inline]
+#[must_use = "the time is only computed"]
+pub const fn rx_ready_ns(_phy: Phy) -> u32 { RX_READY_NS }
+
+/// Logs, once at boot, the commit of the link layer the firmware was built
+/// with (`NRF_BLE_COMMIT`, which the build script takes from git) and the
+/// chip's configuration from FICR.
+#[cfg(feature = "defmt")]
+pub fn log_identity() {
+    info!("nrf-ble {=str}: CONFIGID {=u32:#010x}", env!("NRF_BLE_COMMIT"), FICR.configid().read().0);
+}
+
+/// Nothing to set: the nRF51 has no HFXO debounce register.
+#[inline]
+pub const fn crystal_debounce() {}
+
 /// Nothing to do: the nRF51 has no fast ramp-up, its radio is ready about
 /// 140 us after TXEN or RXEN.
 #[inline]
 pub const fn fast_ramp_up() {}
+
+/// Whether the radio holds the fast ramp-up: never, the nRF51 has none.
+#[inline]
+#[must_use = "the setting is only read"]
+pub const fn fast_ramp_up_on() -> bool { false }
 
 /// The programmable channel standing in for the FORK of `channel`.
 pub const fn fork_channel(channel: usize) -> usize { channel.wrapping_add(FORK_OFFSET) }

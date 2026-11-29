@@ -999,7 +999,7 @@ fn a_link_that_starts_on_le_coded_keeps_the_coding_it_started_with() {
         // LE Coded, 30 + 21 us.
         let window = link.window();
         let widening = link.widening(Micros(3850 + 1250 + 376 - 100));
-        assert_eq!(window.enable, At(3850).before(widening).before(RAMP_UP_US).before(RX_MARGIN_US));
+        assert_eq!(window.enable, At(3850).before(widening).before(ramp_up(Phy::CodedS8)).before(RX_MARGIN_US));
         assert_eq!(RX_TAIL_CODED_US, Micros(51));
         assert_eq!(window.latest, At(3850 + 1250 + 376 + 51).after(widening));
     }
@@ -1801,7 +1801,7 @@ fn an_event_continues_only_while_another_exchange_fits_before_the_next() {
     }
     link.phy = Phy::M1;
     // Interval, widening, address, ramp-up, margin and processing time.
-    assert_eq!(link.close_by(At(0)), At(15_000 - 31 - 40 - RAMP_UP_US.0 - 30 - 500));
+    assert_eq!(link.close_by(At(0)), At(15_000 - 31 - 40 - ramp_up(Phy::M1).0 - 30 - 500));
 }
 
 #[test]
