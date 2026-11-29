@@ -84,6 +84,20 @@ pub const ANOMALY_192: Option<usize> = None;
 /// ceiling.
 pub const LEVELS_DBM: [i8; 14] = [-40, -20, -16, -12, -8, -4, 0, 2, 3, 4, 5, 6, 7, 8];
 
+/// CLOCK `HFXODEBOUNCE` and the value [`super::crystal_debounce`] writes to
+/// it before each start of the crystal: `Db1024us`, 1024 us, where the
+/// register resets to 256 us (nRF52833 Product Specification v1.5,
+/// 5.4.3.22). The crystal's start event comes the debounce time after its
+/// power-up; the specification recommends 256 us for crystals of 1.6 x 2.0
+/// mm and larger and 1024 us for 1.6 x 1.2 mm and smaller, and a start
+/// event before the crystal settled leaves the radio off frequency for the
+/// first packets. The crystal of a board is not known here, and the longer
+/// time is right for every size: it only delays the start event, which the
+/// adaptive crystal lead follows ([`super::CRYSTAL_LEAD_RANGE_US`], up to
+/// 1500 us). The register must not change while the crystal starts, so it
+/// is written while the crystal is stopped.
+pub const HFXO_DEBOUNCE: Option<(usize, u32)> = Some((0x4000_0528, 0x40));
+
 /// Delay of the receive chain in ns on `phy`, from the last bit on air to
 /// the radio's END event, as in Zephyr's Nordic HAL (`radio_nrf52833.h`):
 /// `HAL_RADIO_NRF52833_RX_CHAIN_DELAY_1M_NS` 9400 ("9.4") and

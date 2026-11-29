@@ -169,6 +169,10 @@ pub fn disable_channel(channel: usize) {
     });
 }
 
+/// Nothing to set: the nRF51 has no HFXO debounce register.
+#[inline]
+pub const fn crystal_debounce() {}
+
 /// Nothing to do: the nRF51 has no fast ramp-up, its radio is ready about
 /// 140 us after TXEN or RXEN.
 #[inline]

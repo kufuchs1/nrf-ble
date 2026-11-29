@@ -37,9 +37,10 @@
 //! - CCM ERROR: the nRF52833 PAC calls the event deprecated. The link layer
 //!   only clears it and counts an operation without it as complete, which holds
 //!   whether the event comes or not.
-//! - CLOCK `HFXODEBOUNCE`: never written, so it keeps its reset value, and the
-//!   crystal's start event comes after that debounce time; the adaptive crystal
-//!   lead ([`CRYSTAL_LEAD_US`]) absorbs it.
+//! - CLOCK `HFXODEBOUNCE`: 1024 us on the nRF52833 before every start of the
+//!   crystal ([`crystal_debounce`]); the crystal's start event comes after that
+//!   debounce time, and the adaptive crystal lead ([`CRYSTAL_LEAD_US`]) absorbs
+//!   it.
 
 /// What the nRF52832 alone needs.
 #[cfg(feature = "nrf52832")]
@@ -191,6 +192,17 @@ const fn datarate(phy: Phy) -> Datarate {
         #[cfg(feature = "coded-phy")]
         Phy::CodedS8 | Phy::CodedS2 => Datarate::_125kbps,
     }
+}
+
+/// Sets the high frequency crystal's debounce time, on the chip that has the
+/// register: the nRF52833, not the nRF52832 ([`variant::HFXO_DEBOUNCE`]).
+/// Call it while the crystal is stopped, before it starts.
+#[inline]
+pub fn crystal_debounce() {
+    let Some((address, value)) = variant::HFXO_DEBOUNCE else { return };
+    // SAFETY: CLOCK `HFXODEBOUNCE`, a word-aligned register the product
+    // specification documents, written while the crystal is stopped.
+    unsafe { write_volatile(with_exposed_provenance_mut::<u32>(address), value) }
 }
 
 /// Disables PPI `channel` alone.

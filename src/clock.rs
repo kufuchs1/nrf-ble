@@ -1140,6 +1140,8 @@ fn request_crystal() -> bool {
         let count = users.get();
         users.set(count.saturating_add(1));
         if count == 0 {
+            // The crystal is stopped: its debounce time may change now.
+            chip::crystal_debounce();
             CLOCK.events_hfclkstarted().write_value(0);
             CLOCK.tasks_hfclkstart().write_value(1);
         }

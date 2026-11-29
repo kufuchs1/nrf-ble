@@ -17,6 +17,10 @@ pub const ANOMALY_192: Option<usize> = Some(0x4000_0C34);
 /// -20 dBm up.
 pub const LEVELS_DBM: [i8; 8] = [-20, -16, -12, -8, -4, 0, 3, 4];
 
+/// No HFXO debounce register: the nRF52832's crystal reports its start
+/// after a time the chip fixes.
+pub const HFXO_DEBOUNCE: Option<(usize, u32)> = None;
+
 /// Delay of the receive chain in ns on `phy`, from the last bit on air to
 /// the radio's END event, as in Zephyr's Nordic HAL (`radio_nrf52832.h`):
 /// `HAL_RADIO_NRF52832_RX_CHAIN_DELAY_1M_NS` 9400 and
