@@ -1,4 +1,4 @@
-//! Tests of the table builder, the example table and the layout hash.
+//! Tests of the table builder, the example table and its Database Hash.
 
 extern crate alloc;
 #[cfg(feature = "eatt")] extern crate std;
@@ -197,9 +197,10 @@ fn the_report_map_declares_the_three_input_reports_with_their_lengths() {
 }
 
 #[test]
-fn the_hash_follows_the_table_and_one_report_map_octet() {
+fn the_hash_follows_the_table_but_not_the_report_map() {
     assert_eq!(SAME.hash(), DB.hash());
-    assert_ne!(ALTERED.hash(), DB.hash());
+    // Characteristic values are not in the Database Hash.
+    assert_eq!(ALTERED.hash(), DB.hash());
     assert_ne!(DB.hash(), [0; 16]);
 }
 
@@ -236,12 +237,14 @@ fn the_hash_follows_the_layout() {
             desc 0x2901 [read] = Value::Const(b"level");
         }
     }
-    let hashes = [ONE.hash(), OTHER_UUID.hash(), OTHER_PROPS.hash(), OTHER_SECURITY.hash(), EXTRA_DESCRIPTOR.hash()];
+    let hashes = [ONE.hash(), OTHER_UUID.hash(), OTHER_PROPS.hash(), EXTRA_DESCRIPTOR.hash()];
     for (index, hash) in hashes.iter().enumerate() {
         for other in hashes.get(index.strict_add(1)..).unwrap_or_default() {
             assert_ne!(hash, other);
         }
     }
+    // The security an attribute needs is not in the Database Hash.
+    assert_eq!(OTHER_SECURITY.hash(), ONE.hash());
 }
 
 #[test]
@@ -275,11 +278,9 @@ fn notify_and_indicate_only_characteristics_keep_their_security() {
     assert_eq!(value.kind(), Kind::Value(Access { read: None, write: None }, Sec::Encrypted));
     let descriptor = assert_some!(SILENT.attr(SECRET_NOTIFY.handle().strict_add(1)));
     assert_eq!(descriptor.access(), Access { read: Some(Sec::Encrypted), write: Some(Sec::Encrypted) });
-    // The tables differ only in the level of the first characteristic, and
-    // their first three attributes only in that of its value, which can
-    // be neither read nor written: the hash follows it all the same.
-    assert_ne!(SILENT.hash(), OPEN.hash());
-    assert_ne!(hash::layout(assert_some!(SILENT.attrs().get(..3))), hash::layout(assert_some!(OPEN.attrs().get(..3))),);
+    // The tables differ only in the level of the first characteristic,
+    // which the Database Hash leaves out.
+    assert_eq!(SILENT.hash(), OPEN.hash());
 }
 
 #[test]
@@ -386,8 +387,8 @@ fn the_hash_follows_the_feature_characteristics() {
         Attr::characteristic(Uuid::U16(SERVER_SUPPORTED_FEATURES), PROP_READ),
         Attr::value(Uuid::U16(SERVER_SUPPORTED_FEATURES), PROP_READ, Sec::Open, Value::Const(&[1])),
     ];
-    assert_ne!(hash::layout(&hash), hash::layout(&[&hash[..], &with[..]].concat()));
-    assert_ne!(hash::layout(&[&hash[..], &with[..]].concat()), [0; 16]);
+    assert_ne!(hash::database(&hash), hash::database(&[&hash[..], &with[..]].concat()));
+    assert_ne!(hash::database(&[&hash[..], &with[..]].concat()), [0; 16]);
 }
 
 /// The table of a GATT service (`service` 0x1801) or another, with the

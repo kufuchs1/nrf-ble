@@ -7,7 +7,7 @@
 //! ([`crate::host::gatt::Subscriptions::bits`]), the Client Supported Features
 //! bits it wrote ([`Bond::client_features`]), whether directed advertising
 //! reaches the central ([`Bond::directed_works`]) and, only for a table with
-//! the Service Changed characteristic, part of the table's layout hash.
+//! the Service Changed characteristic, part of the table's Database Hash.
 //!
 //! A table without the Service Changed characteristic makes bonds that keep
 //! no layout: [`Bond::new`] takes it from the table, and
@@ -102,7 +102,7 @@ pub struct Bond {
     /// ([`crate::host::ConnEvent::BondUpdated`]), and only a new pairing, or
     /// the firmware itself, sets it again.
     pub directed_works:  bool,
-    /// The first four octets of the table's layout hash, least significant
+    /// The first four octets of the table's Database Hash, least significant
     /// octet first, as the central last learned the table; only for a table
     /// with the Service Changed characteristic.
     pub layout:          Option<u32>,

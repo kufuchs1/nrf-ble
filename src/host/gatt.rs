@@ -3,7 +3,7 @@
 //! The table is a constant array in flash, built at compile time by the
 //! [`gatt!`](crate::gatt) macro, and the handle of each attribute is one more
 //! than its index. A [`Db`] wraps it with what the server needs to know about
-//! the whole table: its layout hash ([`hash`]), the number of client
+//! the whole table: its Database Hash ([`hash`]), the number of client
 //! characteristic configuration descriptors and the Service Changed
 //! characteristic, if the table has one. The ATT server in
 //! [`crate::host::att`] answers requests from it.
@@ -270,7 +270,7 @@ const CCCDS: u8 = DB.cccds();
 //! }
 //! ```
 
-/// The constant hash of the table's layout.
+/// The Database Hash of the table, computed while it is compiled.
 pub mod hash;
 
 use crate::link::ParamRange;
@@ -519,7 +519,7 @@ pub struct Db {
     attrs:           &'static [Attr],
     /// Number of client characteristic configuration descriptors.
     cccds:           u8,
-    /// The layout hash, the value of the Database Hash characteristic.
+    /// The Database Hash, the value of the Database Hash characteristic.
     hash:            [u8; 16],
     /// The client characteristic configuration descriptors of the input
     /// reports that notify, one bit for each index ([`input_reports`]).
@@ -612,7 +612,8 @@ pub enum Value {
     Dynamic(ValueId),
     /// No value: an indicate-only characteristic such as Service Changed.
     Empty,
-    /// The table's layout hash: the Database Hash characteristic.
+    /// The table's Database Hash ([`Db::hash`]): the Database Hash
+    /// characteristic.
     Hash,
     /// The Server Supported Features, one octet with bit 0 (EATT Supported)
     /// set: the value of the GATT service's characteristic 0x2B3A, with the
@@ -898,7 +899,7 @@ impl Db {
         found.client && found.server
     }
 
-    /// The layout hash, the value of the Database Hash characteristic.
+    /// The Database Hash, the value of the Database Hash characteristic.
     #[inline]
     #[must_use = "the hash is only read"]
     pub const fn hash(&self) -> [u8; 16] { self.hash }
@@ -960,7 +961,7 @@ impl Db {
         Self {
             attrs,
             cccds,
-            hash: hash::layout(attrs),
+            hash: hash::database(attrs),
             input_reports: input_reports(attrs),
             service_changed: find_service_changed(attrs),
         }
