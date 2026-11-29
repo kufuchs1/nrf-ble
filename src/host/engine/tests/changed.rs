@@ -332,3 +332,24 @@ fn a_change_unaware_client_without_robust_caching_is_notified() {
     let (engine, epoch) = reconnect(kept);
     _ = assert_ok!(engine.notification(epoch, BATTERY, &[80]));
 }
+
+/// A bond made under a table without Service Changed: its client never
+/// enabled the indication, so none goes out, however long the link lasts,
+/// and its restored subscriptions notify at their new handles. Only a client
+/// that reads the Database Hash learns of the change.
+#[test]
+fn a_bond_from_a_table_without_service_changed_gets_no_indication_it_never_enabled() {
+    let mut device = Device(9);
+    let mut old = bond(false, 0, false);
+    old.layout = None;
+    old.cccd = 0x0001;
+    let (mut engine, epoch) = reconnect(old);
+    assert_eq!(drain(&mut engine, 4, at(10)), []);
+    receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(20));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(20))), [[0x0B, 90]]);
+    engine.on_time(at(60_000));
+    assert!(att_pdus(&drain(&mut engine, 4, at(60_000))).is_empty(), "no indication");
+    let report = assert_ok!(engine.notification(epoch, BATTERY, &[80]));
+    assert_eq!(report.bytes().get(4..), Some(&[0x1B, BATTERY.handle().to_le_bytes()[0], 0, 80][..]));
+    assert!(!assert_some!(engine.bond()).layout_known(&DB));
+}

@@ -131,9 +131,12 @@ while no enhanced bearer is open, as in Zephyr, or, with Robust Caching, when it
 error on the fixed channel alone and then sends another request. The bond then records the table's
 layout and `ConnEvent::BondUpdated` hands it to the firmware to store. A bond made under a table without Service
 Changed is taken as change-unaware, its subscriptions moved to the places the new descriptor gives them
-(`Bond::for_table`), so existing bonds keep working. BlueZ also reads the Database Hash on each reconnection and
-discovers again when it changed; the indication tells any other client. There is no 30 s confirmation timer: without
-a confirmation the client stays change-unaware, and the next link sends the indication again.
+(`Bond::for_table`). Its client never enabled the indication, which the table did not have, so the indication cannot
+tell it: only a client that reads the Database Hash on reconnection, as BlueZ does, finds the change and discovers
+again. A client that caches the table of a bonded device without reading the hash, as Windows and macOS may, keeps
+its old handles, and when adding Service Changed moved them, it has to pair again once. The indication tells any
+client that enabled it. There is no 30 s confirmation timer: without a confirmation the client stays change-unaware,
+and the next link sends the indication again.
 
 ## Optional features
 
