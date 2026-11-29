@@ -3228,3 +3228,39 @@ fn a_reception_into_a_tx_slot_is_counted_and_cleared() {
         assert_eq!(link.stats.slot_overruns, 1);
     }
 }
+
+/// A blocked host can be owed every kind of event at once, the parameter
+/// and PHY updates both from the central and as the outcome of its own
+/// request: the link keeps all of them and the host gets them in order
+/// once it reads again, where three places used to end the link.
+#[test]
+fn a_blocked_host_is_owed_every_kind_of_event_at_once() {
+    let shared = Shared::with_all_events();
+    fill(&shared);
+    let mut link = connection();
+    let params = ConnectionParams::new(24, 0, 600);
+    let events = [
+        Event::Connected(Epoch::for_test(1)),
+        Event::DataLength([251, 2120, 251, 2120]),
+        Event::ParamsUpdated { params, status: 0 },
+        Event::ParamsUpdated { params, status: 0x3B },
+        Event::PhyUpdated { rx: 1, status: 0, tx: 1 },
+        Event::PhyUpdated { rx: 1, status: 0x1A, tx: 1 },
+        Event::PayloadTimeout,
+        Event::ParamsRequested(ParamRange::new(12, 24, 4, 600)),
+        Event::RemoteFeatures { features: [1; 8], status: 0 },
+        Event::RemoteFeatures { features: [0; 8], status: 0x3E },
+    ];
+    for event in events {
+        link.notify(event, &shared);
+        assert_eq!(link.abort, None);
+    }
+    while shared.take_event().is_some() {}
+    let mut delivered = Vec::new();
+    for _ in 0_i32..4_i32 {
+        link.flush_notifications(&shared);
+        delivered.extend(from_fn(|| shared.take_event()));
+    }
+    assert_eq!(delivered, events);
+    assert!(link.notifications.iter().all(Option::is_none));
+}

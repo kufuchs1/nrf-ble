@@ -75,6 +75,17 @@ const ERROR_HARDWARE_FAILURE: u8 = 0x03;
 const ERROR_RESPONSE_TIMEOUT: u8 = 0x22;
 /// Status of a request that succeeded.
 const STATUS_SUCCESS: u8 = 0x00;
+/// Places for host notifications retained while the host's event queue is
+/// full: one for each event a blocked host can be owed at once. A blocked
+/// host starts no procedure, so each kind is owed at most once from the
+/// central's side and once as the outcome of a request the host made
+/// before it blocked, and [`Event::supersedes`] keeps a newer event of a
+/// kind and status in the older one's place. That is the link's start,
+/// the data length, the payload timeout, the central's parameter request
+/// and the remote features and version once each, and the parameter and
+/// PHY updates twice each: ten. The link ends with Hardware Failure only
+/// if more come all the same.
+const RETAINED_EVENTS: usize = 10;
 /// Error code: PDU not allowed in the current procedure.
 const ERROR_PDU_NOT_ALLOWED: u8 = 0x24;
 /// Error code: instant passed.
@@ -873,7 +884,7 @@ pub struct Connection {
     /// Transmit PHY to apply with the next PHY instant.
     next_tx_phy:            Phy,
     /// Ordered host notifications retained while its queue is full.
-    notifications:          [Option<Event>; 3],
+    notifications:          [Option<Event>; RETAINED_EVENTS],
     /// Deadline of the host's connection parameter request, while it runs.
     param_request:          Option<At> = None,
     /// Status of the host's connection parameter request to report when it
@@ -2044,8 +2055,10 @@ impl Connection {
             if !shared.try_push_event(event) {
                 return;
             }
-            let [_, second, third] = self.notifications;
-            self.notifications = [second, third, None];
+            self.notifications.rotate_left(1);
+            if let Some(last) = self.notifications.last_mut() {
+                *last = None;
+            }
         }
         let (owed, status, params) = self.updates_owed;
         for remaining in (0..owed).rev() {
@@ -2528,7 +2541,7 @@ impl Connection {
             length: DataLength::new(LENGTH_DEFAULT),
             #[cfg(feature = "coded-phy")]
             length: DataLength { time_floor: [time_floor(setup.phy); 2], ..DataLength::new(LENGTH_DEFAULT) },
-            notifications: [None; 3],
+            notifications: [None; RETAINED_EVENTS],
             anchor: ended,
             announced_power: [DEFAULT_LEVEL; POWER_PHYS],
             central_features: None,
