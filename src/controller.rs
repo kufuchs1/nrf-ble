@@ -76,7 +76,11 @@ struct Between<'task, 'radio, 'clock> {
 }
 
 impl Pause for Between<'_, '_, '_> {
-    async fn service(&mut self) { maintenance::service(self.clock, self.radio).await; }
+    async fn service(&mut self) {
+        maintenance::service(self.clock, self.radio).await;
+        // The service suspends the progress deadline, as at the loop's top.
+        health::checkpoint(15);
+    }
 
     async fn sleep(&mut self) -> Woken {
         let mut woken = Woken::Due;
