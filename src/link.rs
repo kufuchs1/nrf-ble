@@ -1563,14 +1563,16 @@ impl<'shared> Link<'shared> {
     /// to a peer whose identity resolving key the resolving list holds
     /// targets a new resolvable private address made with that key (Core,
     /// Vol 6, Part B, 6.2.2), which only a central that resolves addresses
-    /// in its controller recognizes; a connection request is still checked
-    /// against the peer's identity, and its own private addresses resolve to
-    /// it. The target is made here and kept while the advertising runs: our
-    /// own private address moves on when the private address timeout expires,
-    /// the target does not (Core, Vol 6, Part B, 6.1 asks for both). The
-    /// host's directed phases last at most 1.28 s and each makes a new one;
-    /// a caller that directs for longer than the timeout calls this again to
-    /// renew it.
+    /// in its controller recognizes, also without address resolution
+    /// ([`Self::set_address_resolution`]), as in Zephyr. A connection request
+    /// is accepted from the peer's identity or from that target, and with
+    /// address resolution also from the peer's other private addresses,
+    /// which resolve to its identity. The target is made here and kept while
+    /// the advertising runs: our own private address moves on when the private
+    /// address timeout expires, the target does not (Core, Vol 6, Part B, 6.1
+    /// asks for both). The host's directed phases last at most 1.28 s and each
+    /// makes a new one; a caller that directs for longer than the timeout calls
+    /// this again to renew it.
     ///
     /// # Errors
     ///

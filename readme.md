@@ -275,7 +275,9 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   channel map and the filter accept list. Resolvable private addresses from the identity resolving key the host puts
   into the resolving list, renewed when they expire after 15 minutes, or the timeout the host sets, also while
   advertising keeps running; peer addresses in the resolving list are resolved for the filter accept list and for
-  directed advertising. A reset forgets every key the host gave.
+  directed advertising. Directed advertising from a private address targets a resolvable private address made with the
+  peer's key, also without address resolution, as in Zephyr, and a central that answers from that target counts as the
+  peer. A reset forgets every key the host gave.
 - **Connections:** as peripheral, with channel selection algorithm 1 or 2, as the central chooses. It answers the LL
   control procedures a central starts. A host that called `Link::set_host_decides_params` decides on the parameters a central
   asks for (`Event::ParamsRequested`, `Link::reply_params`), and has them rejected if it does not answer in 30 s;

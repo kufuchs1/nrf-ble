@@ -132,7 +132,8 @@ pub struct Settings {
     /// The target on air of directed advertising: [`Self::peer`], or with a
     /// private address and the peer's key in [`Self::resolving`] a
     /// resolvable private address made with that key when the advertising
-    /// starts.
+    /// starts, with or without [`Self::resolution_enabled`]. A connection
+    /// request from it is accepted as one from the peer.
     #[cfg(feature = "directed-advertising")]
     pub target:             Peer,
 }
@@ -154,8 +155,16 @@ impl Settings {
         if self.kind.is_directed() {
             // A central with privacy answers from a resolvable private
             // address of the identity the advertising is directed to, which
-            // should differ from the one targeted (Core, Vol 6, Part B, 6.4).
-            return central == self.peer || self.resolve_with(central, resolves) == Some(self.peer);
+            // should differ from the one targeted (Core, Vol 6, Part B, 6.4)
+            // and is recognized only with address resolution. The target on
+            // air counts as well, which is made with the peer's key also
+            // without address resolution, as Zephyr makes it
+            // (`ull_filter_tgta_get`): Zephyr takes an initiator that is the
+            // `TargetA` it sent when it resolves none (`isr_rx_tgta_check`
+            // in `lll_adv_pdu.c`).
+            return central == self.peer
+                || central == self.target()
+                || self.resolve_with(central, resolves) == Some(self.peer);
         }
         self.kind.is_connectable()
             && (self.filter_policy & 0x02 == 0
