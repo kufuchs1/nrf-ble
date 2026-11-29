@@ -1094,6 +1094,15 @@ The tests hold to the same lints as the library. A test takes a value it needs o
 `assert_some!` or `assert_ok!` (`src/test_assert.rs`), which assert that it is there, and compares an `Option` or a
 `Result` with `assert_eq!` where it checks one; slices are read with `get`.
 
+Beside the tests of each rule, random and mutated input from the air goes into every parser and state machine that
+takes it: every control opcode with every length in every encryption phase, and whole connection events with random
+headers, lengths, CRC and MIC failures (`connection/tests/fuzz.rs`); advertising PDUs, signalling commands, L2CAP
+fragments, K-frames and whole PDUs on every CID into the host engine (`host/engine/tests/fuzz.rs`); requests on four
+tables at every security level and ATT MTU (`host/att/tests/fuzz.rs`); and a pairing interrupted by random PDUs and
+events from every stage (`host/smp/tests/fuzz.rs`). Nothing may panic, overflow or stop making progress. The inputs
+come from a fixed xorshift generator (`src/test_rng.rs`) with fixed seeds, so every run is the same and a failure
+repeats.
+
 Every Clippy group, `restriction` included, is an error. [`Cargo.toml`](Cargo.toml) allows only lints that another lint
 or the strict setup itself contradicts (`separated_literal_suffix` among them: a literal is written `150_u32`), the two
 byte orders the code converts integers in (`little_endian_bytes`, `big_endian_bytes`; `host_endian_bytes` stays an

@@ -5,6 +5,9 @@
 
 extern crate std;
 
+/// Random PDUs and events from a central.
+mod fuzz;
+
 use super::*;
 use crate::{
     crypto::resolvable_address_with,

@@ -11,6 +11,8 @@ extern crate alloc;
 /// The requests and notifications of the feature `eatt`.
 #[cfg(feature = "eatt")]
 mod eatt;
+/// Random and mutated requests from a client.
+mod fuzz;
 
 use super::*;
 use crate::host::{

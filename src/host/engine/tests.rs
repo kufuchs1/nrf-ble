@@ -6,6 +6,7 @@ extern crate alloc;
 
 #[cfg(feature = "eatt")] mod bearers;
 mod changed;
+mod fuzz;
 #[cfg(feature = "eatt")] mod sim;
 
 use super::*;

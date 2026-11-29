@@ -112,6 +112,9 @@ pub mod radio;
 pub mod rng;
 /// Sleeping on peripheral events.
 mod sleep;
+/// The random generator of the tests that feed random input from the air.
+#[cfg(test)]
+mod test_rng;
 
 /// The PPI channels of the link layer on the nRF52 chips: those of the clock,
 /// the turnaround and the CCM.
