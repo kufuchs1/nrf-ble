@@ -534,6 +534,28 @@ fn pdus_without_payload_are_acknowledged_and_dropped_in_every_phase() {
     }
 }
 
+/// Two data PDUs in one event fill the host's receive queue, so the next
+/// event is prepared without room for data. The host's take of one wakes
+/// the sleep before that event, which counts the room again.
+#[test]
+fn a_take_from_a_full_receive_queue_wakes_the_link_layer_for_its_room() {
+    let shared = Shared::new();
+    let mut link = connection();
+    assert!(shared.push_acl_in(Llid::Start, &[1], false));
+    assert!(shared.push_acl_in(Llid::Continuation, &[2], false));
+    link.prepare_room(&shared);
+    assert_eq!(link.room.acl, 0);
+    assert!(!shared.take_wakeup());
+    let mut acl = link::AclIn::EMPTY;
+    assert!(matches!(Link::new(&shared).try_next(&mut acl), Some(link::Rx::Acl)));
+    assert!(shared.take_wakeup(), "the take wakes the sleep before the event");
+    link.prepare_room(&shared);
+    assert_eq!(link.room.acl, 1);
+    // A take from a queue that had room needs no wake.
+    assert!(matches!(Link::new(&shared).try_next(&mut acl), Some(link::Rx::Acl)));
+    assert!(!shared.take_wakeup());
+}
+
 #[test]
 fn encrypted_payload_cannot_omit_mic() {
     for len in 1..=4 {

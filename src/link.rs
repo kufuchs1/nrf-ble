@@ -1398,7 +1398,7 @@ impl Shared {
     #[cfg(test)]
     pub(crate) fn take_acl_in(&self) -> Option<AclIn> {
         let acl = self.acl_in.try_receive().ok();
-        self.acl_taken.signal(());
+        self.taken_acl_in();
         acl
     }
 
@@ -1450,6 +1450,18 @@ impl Shared {
     /// Takes a wakeup from the host that nothing waited for. Returns whether
     /// there was one.
     pub(crate) fn take_wakeup(&self) -> bool { self.wakeup.try_take().is_some() }
+
+    /// Counts a fragment the host took from its receive queue. A take from a
+    /// full queue also wakes the link layer's sleep before the next event:
+    /// it counted no room for the central's data when it prepared that event,
+    /// and counts it again then, instead of refusing every data PDU of the
+    /// event until the host happens to send something.
+    fn taken_acl_in(&self) {
+        self.acl_taken.signal(());
+        if self.acl_in.free_capacity() == 1 {
+            self.wakeup.signal(());
+        }
+    }
 
     /// Queues an event for the host. Returns false if there is no room.
     pub(crate) fn try_push_event(&self, event: Event) -> bool { self.events.try_send(event).is_ok() }
@@ -1816,7 +1828,7 @@ impl<'shared> Link<'shared> {
             Either::First(event) => Rx::Event(event),
             Either::Second(received) => {
                 *acl = received;
-                self.shared.acl_taken.signal(());
+                self.shared.taken_acl_in();
                 Rx::Acl
             },
         }
@@ -2256,7 +2268,7 @@ impl<'shared> Link<'shared> {
             return Some(Rx::Event(event));
         }
         *acl = self.shared.acl_in.try_receive().ok()?;
-        self.shared.acl_taken.signal(());
+        self.shared.taken_acl_in();
         Some(Rx::Acl)
     }
 
