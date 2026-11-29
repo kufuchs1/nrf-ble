@@ -837,8 +837,10 @@ pub struct Connection {
     drift_max:              (i32, Micros),
     /// Link encryption.
     encryption:             Encryption,
-    /// Security notification retained until the host event queue has room.
-    encryption_change:      Option<(u8, bool)>,
+    /// Security notification retained until the host event queue has room:
+    /// the status, whether the link is encrypted, and the kind of start it
+    /// reports, taken when the start ended ([`Self::change_encryption`]).
+    encryption_change:      Option<(u8, bool, Procedure)>,
     /// Deadline for accepting the first packet of a new connection.
     establishment_deadline: Option<At>,
     /// Air time of another exchange after an answer, at the current
@@ -1264,6 +1266,21 @@ impl Connection {
             && !shared.has_acl_out()
     }
 
+    /// Notes for the host that an encryption start ended with `status`,
+    /// the link encrypted if `on`, as the start the encryption state names
+    /// reports it: a first start or a key refresh. The kind is kept with the
+    /// change, as the central may pause and start again before the host has
+    /// room for the event. A first start the host has yet to learn of stays
+    /// one when a later start overwrites it, so that the host learns that
+    /// the link is encrypted at all.
+    const fn change_encryption(&mut self, status: u8, on: bool) {
+        let procedure = match self.encryption_change {
+            Some((_, _, Procedure::First)) => Procedure::First,
+            Some((_, _, Procedure::Refresh)) | None => self.encryption.procedure,
+        };
+        self.encryption_change = Some((status, on, procedure));
+    }
+
     /// Keeps authenticated packets coming (LE Ping): pings the central once
     /// three quarters of the authenticated payload timeout passed without a
     /// packet with a valid MIC, at an event listened at anyway or at the
@@ -1562,7 +1579,7 @@ impl Connection {
                 self.enqueue(Llid::Control, &[OP_REJECT_IND, ERROR_KEY_MISSING]);
                 self.encryption.phase = Phase::Plain;
                 self.procedure_deadline = None;
-                self.encryption_change = Some((ERROR_KEY_MISSING, false));
+                self.change_encryption(ERROR_KEY_MISSING, false);
             },
             None => {},
         }
@@ -2160,7 +2177,7 @@ impl Connection {
                 self.procedure_deadline = None;
                 self.payload_timer = Some((self.last_valid, false));
                 self.enqueue(Llid::Control, &[OP_START_ENC_RSP]);
-                self.encryption_change = Some((0, true));
+                self.change_encryption(STATUS_SUCCESS, true);
                 info!("link encrypted");
             },
             OP_PAUSE_ENC_REQ => {
@@ -2882,12 +2899,10 @@ impl Connection {
             }
             crypto::wipe(&mut packet.bytes);
         }
-        if let Some((status, enabled)) = self.encryption_change {
-            let refresh = self.encryption.procedure == Procedure::Refresh;
-            let event = Event::Encryption { on: enabled, refresh, status };
+        if let Some((status, enabled, procedure)) = self.encryption_change {
+            let event = Event::Encryption { on: enabled, refresh: procedure == Procedure::Refresh, status };
             if shared.try_push_event(event) {
                 self.encryption_change = None;
-                self.encryption.procedure = Procedure::First;
             }
         }
         self.report_parameters(shared);

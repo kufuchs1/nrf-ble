@@ -278,10 +278,50 @@ fn security_notification_survives_host_queue_pressure() {
     link.encryption.phase = Phase::AwaitingStartResponse;
     link.handle_control(&[OP_START_ENC_RSP], true);
     link.process(&full);
-    assert_eq!(link.encryption_change, Some((0, true)));
+    assert!(link.encryption_change == Some((0, true, Procedure::First)));
     let available = Shared::new();
     link.process(&available);
-    assert_eq!(link.encryption_change, None);
+    assert!(link.encryption_change.is_none());
+    assert_eq!(available.take_event(), Some(Event::Encryption { on: true, refresh: false, status: 0 }));
+    assert_eq!(queued(&available), 0);
+}
+
+/// The host learns of a first start as such also when its event waited for
+/// room while the central paused and asked to start again, and the waiting
+/// event leaves the kind of the start that runs alone, which decides whether
+/// a missing key ends the link.
+#[test]
+fn a_waiting_encryption_event_keeps_its_kind_across_a_refresh() {
+    let full = Shared::new();
+    fill(&full);
+    let mut link = connection();
+    link.encryption.phase = Phase::AwaitingStartResponse;
+    link.handle_control(&[OP_START_ENC_RSP], true);
+    link.process(&full);
+    // The central pauses and asks to start again before the host has room.
+    link.handle_control(&[OP_PAUSE_ENC_REQ], true);
+    link.encryption.phase = Phase::Paused;
+    let mut request = [OP_ENC_REQ; 23];
+    request[1..].fill(0x11);
+    link.handle_control(&request, false);
+    assert!(link.encryption.procedure == Procedure::Refresh);
+    let available = Shared::new();
+    link.process(&available);
+    assert_eq!(available.take_event(), Some(Event::Encryption { on: true, refresh: false, status: 0 }));
+    assert!(link.encryption.procedure == Procedure::Refresh);
+    // A refresh that completes later is reported as one.
+    link.encryption.phase = Phase::AwaitingStartResponse;
+    link.handle_control(&[OP_START_ENC_RSP], true);
+    link.process(&available);
+    assert_eq!(available.take_event(), Some(Event::Encryption { on: true, refresh: true, status: 0 }));
+    // Two starts the host had no room for come as the first.
+    let mut both = connection();
+    both.encryption.phase = Phase::AwaitingStartResponse;
+    both.handle_control(&[OP_START_ENC_RSP], true);
+    both.encryption.procedure = Procedure::Refresh;
+    both.encryption.phase = Phase::AwaitingStartResponse;
+    both.handle_control(&[OP_START_ENC_RSP], true);
+    both.process(&available);
     assert_eq!(available.take_event(), Some(Event::Encryption { on: true, refresh: false, status: 0 }));
     assert_eq!(queued(&available), 0);
 }
@@ -2752,7 +2792,7 @@ fn encrypted_data_is_marked_before_the_host_learns_of_the_encryption() {
     link.handle_control(&[OP_START_ENC_RSP], true);
     link.process(&full);
     // The encryption change waits for room; data arrives meanwhile.
-    assert_eq!(link.encryption_change, Some((0, true)));
+    assert!(link.encryption_change == Some((0, true, Procedure::First)));
     let mut rx = PacketBuffer::ZERO;
     rx.0[0] = Llid::Start.bits();
     rx.0[1] = 5;
