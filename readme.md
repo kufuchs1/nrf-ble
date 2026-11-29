@@ -290,7 +290,8 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   gets `Event::Disconnected`; requests of
   the host for a link that ended cannot reach the next one, and every link starts with the default authenticated
   payload timeout.
-- **RSSI:** `Link::rssi` gives the averaged signal strength of the central's packets.
+- **RSSI:** `Link::rssi` gives the averaged signal strength of the central's packets. The sample of a packet whose
+  answer was in place only after the radio started sending it is left out, as our own packet may have measured it.
 - **Keys:** keys the host gave, and the keys of a link, are overwritten once they are no longer needed, where the
   crate keeps them: the long term key of `ltk_reply` once the link layer derived the session key from it, or when the
   link ends or on a reset if it never did; the session key, IVs and CCM state when the link ends; the identity

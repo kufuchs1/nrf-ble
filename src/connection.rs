@@ -1014,15 +1014,19 @@ impl Connection {
     /// The work of an answer once it is in place: the signal strength, the
     /// received packet for the host or for after the event, what an
     /// acknowledgement completes, a loss for the power control, and the
-    /// counters. `answer_us` is how long after the END the answer was in
-    /// place, and `late` whether the radio had started sending before.
+    /// counters. `sample` is the signal strength read before `late`, whether
+    /// the radio had started sending our answer, and `answer_us` how long
+    /// after the END the answer was in place. The signal strength of a late
+    /// answer is dropped: our own packet may have measured it.
     fn after_answer(
         &mut self,
         decision: Decision,
         rx: &PacketBuffer,
-        (signal, late, answer_us): (Option<u8>, bool, Micros),
+        (sample, late, answer_us): (Option<u8>, bool, Micros),
         shared: &Shared,
     ) {
+        let signal = if late { None } else { sample };
+        self.reception.heard(self.phy, signal);
         if decision.central.is_some()
             && let Some(rssi) = signal
         {
@@ -2999,6 +3003,12 @@ impl Connection {
             radio.wait_switched();
             radio.set_turnaround(if decision.follow.more { Turnaround::Receive } else { Turnaround::None });
         }
+        // The signal strength before the check for a late answer: read
+        // before our answer started sending, it is the central's packet's.
+        // The access address of our own packet starts a measurement again
+        // (the shortcut on the nRF52 chips is set for the whole exchange),
+        // so `after_answer` drops the sample of a late answer.
+        let rssi = radio.rssi();
         let late = radio.tx_started();
         let answer_us = clock.now().since(clock.end_time());
         if self.encryption.phase.rx_on() && len == 0 {
@@ -3007,8 +3017,6 @@ impl Connection {
             // it cannot run on into the next seal.
             crypto::stop();
         }
-        let rssi = radio.rssi();
-        self.reception.heard(self.phy, rssi);
         self.after_answer(decision, rx, (rssi, late, answer_us), shared);
         Some((decision.follow.more, late))
     }
