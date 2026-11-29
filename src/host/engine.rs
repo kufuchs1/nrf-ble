@@ -788,7 +788,7 @@ impl Engine {
         if let Some(link) = self.link.as_ref() {
             // The link layer reports each end before the next start.
             let epoch = link.info.epoch;
-            self.disconnected(epoch, 0);
+            self.disconnected(epoch, 0, now);
         }
         self.smp.connected(info);
         let security = now.checked_add(self.security).unwrap_or(Instant::MAX);
@@ -836,15 +836,15 @@ impl Engine {
         self.forget_directed();
     }
 
-    /// Forgets the link `epoch`, which ended for `reason`.
-    fn disconnected(&mut self, epoch: Epoch, reason: u8) {
+    /// Forgets the link `epoch`, which ended for `reason` at `now`.
+    fn disconnected(&mut self, epoch: Epoch, reason: u8, now: Instant) {
         if self.link.as_ref().is_none_or(|link| link.info.epoch != epoch) {
             return;
         }
         self.link = None;
         self.events.ended = Some((epoch, reason));
         self.events.changed = true;
-        self.smp.disconnected();
+        self.smp.disconnected(now);
         self.att = Server::new(self.db);
         self.signal = Signalling::new();
         self.rx = Reassembly::new();
@@ -1481,7 +1481,7 @@ impl Engine {
         match *event {
             Event::Disconnected(reason) => {
                 if let Some(epoch) = self.epoch() {
-                    self.disconnected(epoch, reason);
+                    self.disconnected(epoch, reason, now);
                 }
             },
             Event::Encryption { on, refresh, status: _ } => self.encryption(on, refresh, now),

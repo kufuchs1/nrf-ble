@@ -1287,8 +1287,9 @@ fn a_pairing_request_soon_after_a_failed_pairing_gets_repeated_attempts() {
     let advertising = assert_ok!(example::advertising(Mode::Pairing, None));
     let local = local_rpa();
     let central = Central::new(linux_request(true, true), local);
-    // The first attempt fails, the user mistyped; the second, 1.5 s later on
-    // a new link, comes within the waiting interval; the third after it.
+    // The first attempt fails after the public keys, the user mistyped; the
+    // second, 1.5 s later on a new link, comes within the waiting interval;
+    // the third after it.
     for (attempt, answer) in [(0_u8, 0x02_u8), (1, 0x05), (2, 0x02)] {
         let mut advertise = pin!(host.advertise(&advertising, &identity));
         assert!(poll(advertise.as_mut()).is_pending());
@@ -1301,6 +1302,8 @@ fn a_pairing_request_soon_after_a_failed_pairing_gets_repeated_attempts() {
         let response = smp(link, &mut tasks, &central.request, false);
         assert_eq!(response.first().and_then(|pdu| pdu.first()), Some(&answer), "attempt {attempt}");
         if answer == 0x02 {
+            let keys = smp(link, &mut tasks, &central.public_key(), false);
+            assert_eq!(keys.first().and_then(|pdu| pdu.first()), Some(&0x0C), "attempt {attempt}");
             assert_eq!(smp(link, &mut tasks, &[0x05, 0x04], false), Vec::<Vec<u8>>::new());
             assert_eq!(next!(conn), ConnEvent::PairingFailed(super::smp::Reason::CONFIRM_VALUE_FAILED));
         } else {
@@ -1314,7 +1317,9 @@ fn a_pairing_request_soon_after_a_failed_pairing_gets_repeated_attempts() {
         assert_eq!(next!(conn), ConnEvent::Disconnected(0x16));
         link.advance(if attempt == 0 { 1_500 } else { 500 });
     }
-    assert_eq!(multiplications.get(), 1);
+    // The first key pair, and for each pairing that showed its public key
+    // the Diffie-Hellman key and the refill.
+    assert_eq!(multiplications.get(), 5);
 }
 
 #[test]

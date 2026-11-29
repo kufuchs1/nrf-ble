@@ -37,10 +37,12 @@ What it holds:
   Just Works key included. A pairing on a link that is already encrypted ends with the key refresh to the pairing's
   key as a first pairing ends with the encryption; only an encryption with the pairing's own key ends it, so a refresh
   with the bond's key that the central started before our `DHKey` check leaves the pairing waiting until its 30 s
-  timer ends the link, and gives no bond and no authenticated level. After a failed pairing a
-  Pairing Request gets Repeated Attempts (0x09) for a waiting interval that outlives the link: 2 s after the first
-  failure, doubled with each further one up to 60 s, back to 2 s after 60 s without one past the interval, and ended by
-  a bond (see `host::smp`). The P-256 multiplications are
+  timer ends the link, and gives no bond and no authenticated level. After a pairing that showed the central our
+  public key failed, or lost its link, a Pairing Request gets Repeated Attempts (0x09) for a waiting interval that
+  outlives the link: 2 s after the first failure, doubled with each further one up to 60 s, back to 2 s after 60 s
+  without one past the interval, and ended by a bond (see `host::smp`). A pairing that ends before our public key went
+  out used up no key pair and starts no interval, so a central cannot lock others out of pairing with a cheap Pairing
+  Failed. The P-256 multiplications are
   jobs it hands out for a task of their own; the 30 s timer is a deadline the engine drives. It is tested against a
   reference central built from the toolbox, octet for octet, with every refusal, failure and the timeout. With the
   feature `passkey` it is also a keyboard's Passkey Entry responder (see [Optional features](#optional-features)).

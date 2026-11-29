@@ -68,7 +68,8 @@
 //!
 //! # Repeated attempts
 //!
-//! A pairing that failed, by either side or by its timer, starts a waiting
+//! A pairing that sent the central our public key and then failed, by
+//! either side or by its timer, or whose link ended, starts a waiting
 //! interval (Core specification, volume 3, part H, section 2.3.6), in which
 //! a Pairing Request gets Repeated Attempts (0x09): [`RETRY_WAIT`] (2 s)
 //! after the first failure, doubled with each further one up to
@@ -78,9 +79,14 @@
 //! slot does: the engine ends a link whose pairing failed, and the next
 //! attempt comes on a new one. It is global rather than by central, as a
 //! central that pairs from a resolvable private address has a new one at
-//! each attempt. A refused request is no attempt: it neither starts nor
-//! extends an interval; nor does a pairing that the end of its link cut,
-//! which shows the central nothing a failure would. So a user who mistyped a
+//! each attempt. Only such a pairing used up a key pair, two P-256
+//! multiplications with its refill, or could tell a central guessing a
+//! passkey anything. A refused request is no attempt, nor is a pairing that
+//! ends before our public key went out: it neither starts nor extends an
+//! interval, so a central cannot cheaply lock every central out of pairing
+//! with a Pairing Failed right after our Pairing Response. A pairing cut by
+//! the end of its link after our public key counts, so a central that drops
+//! each link there backs off as one that fails does. So a user who mistyped a
 //! passkey pairs again after 2 s, about the time the central takes to start the
 //! next attempt, while a central guessing passkeys gets about one try a minute
 //! after six failures, and as few by waiting for the quiet time.
@@ -353,6 +359,21 @@ enum Dh {
     Unasked,
 }
 
+/// What the pairings made of our key pair ([`Responder::key_use`]).
+#[derive(Clone, Copy, Debug, Eq)]
+#[derive_const(PartialEq)]
+enum KeyUse {
+    /// The pairing under way showed the central our public key: the key pair
+    /// is its own, and its end without a bond counts as an attempt of
+    /// Repeated Attempts.
+    Shown,
+    /// A pairing that showed our public key ended without a bond: the slot
+    /// is refilled in idle time.
+    Spent,
+    /// Neither: nothing to refill.
+    Unused,
+}
+
 /// The central's identity: its identity address and identity resolving key.
 ///
 /// Its [`core::fmt::Debug`] leaves the key out.
@@ -499,6 +520,12 @@ pub struct Responder {
     irk:            [u8; 16] = [0; 16],
     /// The job waiting to be taken.
     job:            Option<Task> = None,
+    /// What the pairings made of our key pair: whether the pairing under way
+    /// showed the central its public key, which counts the pairing as an
+    /// attempt of Repeated Attempts when it fails or its link ends, and
+    /// whether the slot is refilled in idle time ([`Self::refill_due`]),
+    /// after such a pairing ended without a bond.
+    key_use:        KeyUse = KeyUse::Unused,
     /// The keys of this link: those of a pairing on it that bonded, which
     /// a Just Works pairing never replaces ([`Self::pairing_request`]).
     keys:           LinkKeys = LinkKeys::None,
@@ -543,11 +570,6 @@ pub struct Responder {
     /// The central's identity keys received: [`ID_INFO`] and
     /// [`ID_ADDRESS`].
     received:       u8 = 0,
-    /// Whether the slot is refilled in idle time ([`Self::refill_due`]): set
-    /// when a pairing takes the key pair, cleared when it bonds or the slot
-    /// is filled. So only a pairing that used its key pair and ended without
-    /// a bond leads to a refill.
-    refill:         bool = false,
     /// Our identity keys the pairing distributes: 0 or [`KEY_DIST_ID`].
     resp_dist:      u8 = 0,
     /// Repeated Attempts: the failed pairings in a row, less one, up to
@@ -789,9 +811,10 @@ impl Responder {
         // From here on the key pair is this pairing's: its public key goes to
         // the central, and it serves no other pairing.
         self.own_key = *pair.public_key();
+        // Should it end without a bond, the slot is refilled, and the
+        // pairing counts as an attempt.
         self.slot = Slot::Used(pair);
-        // Should it end without a bond, the slot is refilled.
-        self.refill = true;
+        self.key_use = KeyUse::Shown;
         #[cfg(feature = "passkey")]
         if self.authenticating {
             // Passkey Entry: our public key alone; the confirm values follow
@@ -823,7 +846,7 @@ impl Responder {
     /// [`Self::disconnected`] does.
     #[inline]
     pub fn connected(&mut self, info: &Info) {
-        self.disconnected();
+        self.forget();
         self.central = info.peer;
         self.local = info.local;
     }
@@ -847,16 +870,20 @@ impl Responder {
         if self.dh == Dh::Ready { self.verify(aes) } else { Ok(None) }
     }
 
-    /// Forgets the link: its pairing and its secrets. A key pair whose public
-    /// key went to the central is dropped, a ready one stays, and so do the
-    /// jobs being run; a result for this link is dropped.
+    /// Forgets the link, which ended at `now`: its pairing and its secrets.
+    /// A key pair whose public key went to the central is dropped, a ready
+    /// one stays, and so do the jobs being run; a result for this link is
+    /// dropped. A pairing that sent our public key counts as a failed
+    /// attempt, which starts or extends the waiting interval of Repeated
+    /// Attempts: its key pair has to be made again, so a central that
+    /// drops each link there would otherwise cost two P-256 multiplications
+    /// a link without end.
     #[inline]
-    pub fn disconnected(&mut self) {
-        self.end();
-        self.keys = LinkKeys::None;
-        self.state = State::Idle;
-        self.pending = 0;
-        self.latched = 0;
+    pub fn disconnected(&mut self, now: Instant) {
+        if self.key_use == KeyUse::Shown {
+            self.retry_later(now);
+        }
+        self.forget();
     }
 
     /// Takes the encryption of the link at `now`, after the long term key
@@ -912,6 +939,9 @@ impl Responder {
             self.running = None;
         }
         self.deadline = None;
+        if self.key_use == KeyUse::Shown {
+            self.key_use = KeyUse::Spent;
+        }
         self.state = State::Idle;
         #[cfg(feature = "passkey")]
         {
@@ -924,12 +954,12 @@ impl Responder {
     /// Fails the pairing for `reason` at `now`: our Pairing Failed follows
     /// the PDU being sent, and replaces the others. `report` it as the
     /// outcome: [`Outcome::Failed`] if a pairing ends, [`Outcome::Refused`]
-    /// if a request is refused while none was under way. A pairing that was
-    /// under way starts the waiting interval of Repeated Attempts; a refused
-    /// request does not.
+    /// if a request is refused while none was under way. A pairing that sent
+    /// our public key starts the waiting interval of Repeated Attempts; one
+    /// that failed before, or a refused request, does not.
     fn fail(&mut self, reason: Reason, report: bool, now: Instant) -> Option<Outcome> {
         let pairing = self.is_pairing();
-        if pairing {
+        if self.key_use == KeyUse::Shown {
             self.retry_later(now);
         }
         self.end();
@@ -956,13 +986,23 @@ impl Responder {
         };
         // No refill after a bond: the link is in use, and the next pairing
         // needs pairable advertising again, which makes its key pair first.
-        self.refill = false;
+        self.key_use = KeyUse::Unused;
         // Nor any waiting for the next.
         self.retry = None;
         self.retries = 0;
         self.keys = LinkKeys::Bonded;
         self.end();
         Some(Outcome::Bonded(bonded))
+    }
+
+    /// Forgets the link: its pairing and its secrets, as
+    /// [`Self::disconnected`] does, without counting an attempt.
+    fn forget(&mut self) {
+        self.end();
+        self.keys = LinkKeys::None;
+        self.state = State::Idle;
+        self.pending = 0;
+        self.latched = 0;
     }
 
     /// Whether a job waits to be taken with [`Self::take_job`]: one a pairing
@@ -1052,7 +1092,9 @@ impl Responder {
                 }
                 if matches!(self.slot, Slot::Empty) {
                     self.slot = Slot::Ready(pair);
-                    self.refill = false;
+                    if self.key_use == KeyUse::Spent {
+                        self.key_use = KeyUse::Unused;
+                    }
                 }
                 if self.state == State::KeyPair { self.answer_public_key(crypto) } else { Ok(None) }
             },
@@ -1161,7 +1203,9 @@ impl Responder {
         if self.deadline.is_none_or(|deadline| now < deadline) {
             return None;
         }
-        self.retry_later(now);
+        if self.key_use == KeyUse::Shown {
+            self.retry_later(now);
+        }
         self.end();
         self.state = State::TimedOut;
         self.pending &= self.latched;
@@ -1197,7 +1241,9 @@ impl Responder {
         if !self.is_pairing() {
             return None;
         }
-        self.retry_later(now);
+        if self.key_use == KeyUse::Shown {
+            self.retry_later(now);
+        }
         self.end();
         self.pending &= self.latched;
         let reason = params.first().map_or(Reason::UNSPECIFIED, |&code| Reason(code));
@@ -1464,7 +1510,7 @@ impl Responder {
     /// passkey; never after a bond, while the link is in use; and never in
     /// reconnection mode, which takes no Pairing Request.
     const fn refill_due(&self) -> bool {
-        self.refill
+        self.key_use == KeyUse::Spent
             && self.pairable
             && matches!(self.slot, Slot::Empty)
             && self.job.is_none()
