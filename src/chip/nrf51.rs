@@ -108,10 +108,10 @@ const FORK_OFFSET: usize = 8;
 pub const LEVELS_DBM: [i8; 7] = [-20, -16, -12, -8, -4, 0, 4];
 /// Whether the radio has LE 2M.
 pub const PHY_2M: bool = false;
-/// Receiver ready time after RXEN, without a fast ramp-up: about 140 us.
-/// Zephyr's nRF51 HAL uses 138 us.
+/// Receiver ready time in ns after RXEN, without a fast ramp-up: about 140
+/// us. Zephyr's nRF51 HAL uses 138 us.
 /// TODO(datasheet): confirm it in the nRF51802 product specification.
-pub const RX_READY_US: u32 = 140;
+const RX_READY_NS: u32 = 140_000;
 /// CCM scratch space: 16 octets and the 27-octet payload the nRF51 CCM
 /// handles at most, whatever the length field holds.
 pub const SCRATCH_LEN: usize = 16_usize.strict_add(27);
@@ -168,6 +168,12 @@ pub fn disable_channel(channel: usize) {
         w.set_ch(fork_channel(channel), true);
     });
 }
+
+/// Time in ns from RXEN until the receiver is ready on `phy`, LE 1M alone:
+/// [`RX_READY_NS`].
+#[inline]
+#[must_use = "the time is only computed"]
+pub const fn rx_ready_ns(_phy: Phy) -> u32 { RX_READY_NS }
 
 /// Nothing to set: the nRF51 has no HFXO debounce register.
 #[inline]

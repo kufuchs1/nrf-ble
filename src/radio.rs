@@ -54,9 +54,6 @@ const CRC_POLY: u32 = 0x0000_065B;
 const IFS_US: u8 = 150;
 /// Length field size in bits.
 pub(crate) const LENGTH_BITS: u8 = 8;
-/// Receiver ready time after RXEN: 40 us with the fast ramp-up of the
-/// nRF52832 and the nRF52833, about 140 us on the nRF51.
-pub const RX_READY_US: u32 = chip::RX_READY_US;
 /// Whether the answer within the interframe space sets the next turnaround.
 ///
 /// It does so right after its packet pointer with the nRF51's own
@@ -68,6 +65,20 @@ pub const TURNAROUND_IN_ANSWER: bool = switch::SET_IN_ANSWER;
 /// receiver locks onto the preamble before the access address.
 #[cfg(feature = "_nrf52")]
 const RX_EARLY_US: u32 = 8;
+/// Time from the END of a packet we sent until the radio is disabled, which
+/// a turnaround to receive has to wait for: `tTXDIS,BLE,1M` 6 us and
+/// `tTXDIS,BLE,2M` 4 us in the nRF52833 Product Specification (v1.5,
+/// 6.18.16.8).
+#[cfg(feature = "_nrf52")]
+const TX_DISABLE_US: u32 = 6;
+
+// A turnaround to receive enables the receiver once the transmitter is
+// disabled, on every PHY.
+#[cfg(feature = "_nrf52")]
+const _: () = assert!(
+    Phy::M1.listen_offset_us() > TX_DISABLE_US && Phy::M2.listen_offset_us() > TX_DISABLE_US,
+    "the receiver is enabled before the transmitter is disabled"
+);
 /// Whitening initial value bit that the radio requires to be set.
 const WHITENING_BIT6: u8 = 0x40;
 
@@ -229,8 +240,9 @@ impl Phy {
     }
 
     /// TIMER RXEN offset from the END of our packet sent on this PHY, so the
-    /// receiver is ready shortly before a packet one interframe space later.
-    /// The fast ramp-up and TX chain timings follow Zephyr's Nordic HAL.
+    /// receiver is ready shortly before a packet one interframe space later,
+    /// after its ready time on this PHY ([`Self::rx_ready_ns`]). The TX chain
+    /// timing follows Zephyr's Nordic HAL.
     #[cfg_attr(
         feature = "coded-phy",
         doc = "",
@@ -242,8 +254,7 @@ impl Phy {
     #[must_use = "the delay is only computed"]
     #[inline]
     pub const fn listen_offset_us(self) -> u32 {
-        let rx_ready_ns = RX_READY_US.saturating_mul(1000);
-        let delay = rx_ready_ns.saturating_add(chip::TX_CHAIN_NS).div_ceil(1000);
+        let delay = self.rx_ready_ns().saturating_add(chip::TX_CHAIN_NS).div_ceil(1000);
         150_u32.saturating_sub(delay).saturating_sub(RX_EARLY_US)
     }
 
@@ -315,6 +326,15 @@ impl Phy {
             chip::tx_ready_ns(self).saturating_add(chip::rx_chain_ns(receive)).saturating_add(500).strict_div(1000);
         150_u32.saturating_sub(delay)
     }
+
+    /// Time in ns from RXEN until the receiver is ready on this PHY, that
+    /// the timing allows for: 40 us with the fast ramp-up of the nRF52832 and
+    /// on LE 1M of the nRF52833, 100 us on LE 2M of the nRF52833, whose
+    /// product specification gives no ready time on LE 2M, and about 140 us
+    /// on the nRF51 (`chip::rx_ready_ns`).
+    #[inline]
+    #[must_use = "the time is only computed"]
+    pub const fn rx_ready_ns(self) -> u32 { chip::rx_ready_ns(self) }
 
     /// The PHY with `coding` if it is LE Coded, otherwise itself: a
     /// transmit PHY with this side's coding.

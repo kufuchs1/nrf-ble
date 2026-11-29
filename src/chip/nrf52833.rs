@@ -1,17 +1,17 @@
 //! What the nRF52833 alone needs: the turnaround timing of Zephyr's Nordic
-//! HAL for this chip, its transmit power levels up to +8 dBm and its 10-bit
-//! TIFS register, and none of the nRF52832's workarounds that write
-//! undocumented registers.
+//! HAL for this chip, a longer allowance for the receiver's ready time on LE
+//! 2M, its transmit power levels up to +8 dBm, its 10-bit TIFS register and
+//! its crystal's debounce time, and none of the nRF52832's workarounds that
+//! write undocumented registers.
 //!
-//! Nothing of this crate has run on an nRF52833. Its timing comes from
-//! Zephyr's `radio_nrf52833.h` (zephyrproject-rtos/zephyr, commit
+//! Its timing comes from Zephyr's `radio_nrf52833.h`
+//! (zephyrproject-rtos/zephyr, commit
 //! 02f236e1206013b780c522f4edc47badbaeb2a62), whose constants Zephyr
 //! describes as "based on empirical measurements and sniffer logs"; this
-//! crate has not measured them. The receiver's ready time with the fast
-//! ramp-up is the nRF52832's (`HAL_RADIO_NRF52833_RXEN_RXIDLE_RX_1M_FAST_NS`
-//! and `_2M_FAST_NS` 40300, "40.1 + 0.2", as on the nRF52832), so
-//! [`super::RX_READY_US`] serves both chips, as does
-//! [`super::TX_CHAIN_NS`].
+//! crate has not measured them. [`super::TX_CHAIN_NS`] serves both chips.
+//! The receiver's ready time is the product specification's on LE 1M, and
+//! on LE 2M, where the specification gives none, an allowance of 100 us
+//! ([`rx_ready_ns`]).
 //!
 //! # Errata
 //!
@@ -114,6 +114,47 @@ pub const LEVELS_DBM: [i8; 14] = [-40, -20, -16, -12, -8, -4, 0, 2, 3, 4, 5, 6, 
 /// is written while the crystal is stopped.
 pub const HFXO_DEBOUNCE: Option<(usize, u32)> = Some((0x4000_0528, 0x40));
 
+/// Time in ns from RXEN until the receiver is ready on `phy`, with the fast
+/// ramp-up, that the timing allows for.
+///
+/// On LE 1M 40 us, `tRXEN,FAST,BLE,1M` of the nRF52833 Product
+/// Specification (v1.5, 6.18.16.8). Zephyr's `radio_nrf52833.h` has 40.3 us
+/// (`HAL_RADIO_NRF52833_RXEN_RXIDLE_RX_1M_FAST_NS` 40300, "40.1 + 0.2"),
+/// which with the transmit chain rounds up to the same 41 us of the
+/// turnaround ([`crate::radio::Phy::listen_offset_us`]).
+///
+/// On LE 2M an allowance of 100 us, not a measurement: the product
+/// specification gives the fast ramp-up on LE 1M alone and no ready time on
+/// LE 2M at all, and Zephyr's 40.3 us on LE 2M (`_2M_FAST_NS` 40300) is its
+/// own empirical value. With 40 us, the nRF52832's, an MX Master 4 never
+/// received an `AUX_CONNECT_REQ` on LE 2M, the one reception that follows a
+/// packet of ours by one interframe space with its turnaround timed to the
+/// microsecond, while every reception after a timed start with tens of
+/// microseconds to spare and every reception on LE 1M worked. With 100 us
+/// the turnaround on LE 2M enables the receiver 41 us after the END of our
+/// packet, well after the transmitter is disabled (`tTXDIS,BLE,2M` 4 us), so
+/// that a ready time up to 100 us still has the receiver ready before the
+/// earliest packet; a connection's receive window on LE 2M opens 60 us
+/// earlier than on LE 1M. A receiver ready sooner only listens longer, at
+/// the radio's receive current. The READY time the connection and the
+/// advertiser log is the measurement to replace it with.
+#[cfg_attr(
+    feature = "coded-phy",
+    doc = "",
+    doc = "On LE Coded 40 us, as on LE 1M: Zephyr's `HAL_RADIO_NRF52833_RXEN_RXIDLE_RX_S8_FAST_NS` and \
+           `_S2_FAST_NS` 40300 round the same way."
+)]
+#[inline]
+#[must_use = "the time is only computed"]
+pub const fn rx_ready_ns(phy: Phy) -> u32 {
+    match phy {
+        Phy::M1 => 40_000,
+        Phy::M2 => 100_000,
+        #[cfg(feature = "coded-phy")]
+        Phy::CodedS8 | Phy::CodedS2 => 40_000,
+    }
+}
+
 /// Delay of the receive chain in ns on `phy`, from the last bit on air to
 /// the radio's END event, as in Zephyr's Nordic HAL (`radio_nrf52833.h`):
 /// `HAL_RADIO_NRF52833_RX_CHAIN_DELAY_1M_NS` 9400 ("9.4") and
@@ -183,16 +224,18 @@ mod tests {
 
     /// Against the nRF52832, only the answer on LE 1M to a packet received
     /// on LE 2M moves, by 1 us: 40.9 us ready time and 5.0 us receive chain
-    /// round to 46 us instead of 47.
+    /// round to 46 us instead of 47. The receiver on LE 2M is enabled 60 us
+    /// earlier, for its ready time of up to 100 us.
     #[test]
     fn turnaround_offsets_match_nrf52833_hal_timing_vectors() {
         assert_eq!(Phy::M2.response_offset_us(Phy::M1), 101);
         assert_eq!(Phy::M1.response_offset_us(Phy::M2), 104);
         assert_eq!(Phy::M1.response_offset_us(Phy::M1), 100);
         assert_eq!(Phy::M2.response_offset_us(Phy::M2), 105);
-        // Ready 8 us before the earliest packet: 150 - 41 - 8.
+        // Ready 8 us before the earliest packet: 150 - 41 - 8, and on LE 2M
+        // 150 - 101 - 8.
         assert_eq!(Phy::M1.listen_offset_us(), 101);
-        assert_eq!(Phy::M2.listen_offset_us(), 101);
+        assert_eq!(Phy::M2.listen_offset_us(), 41);
     }
 
     /// The answer to a packet on LE Coded, after its coding: 42.3 us ready

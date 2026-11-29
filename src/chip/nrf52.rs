@@ -143,8 +143,6 @@ pub const PACKET_RAM_MAX: usize = 258;
 pub const PAYLOAD_MAX: usize = 255;
 /// Whether the radio has LE 2M.
 pub const PHY_2M: bool = true;
-/// Receiver ready time after RXEN with fast ramp-up.
-pub const RX_READY_US: u32 = 40;
 /// Delay of the transmit chain in ns, from the radio's start of a packet to
 /// its first bit on air: 600 ns on both chips in Zephyr's Nordic HAL
 /// (`HAL_RADIO_NRF52832_TX_CHAIN_DELAY_NS` in `radio_nrf52832.h`,
@@ -270,6 +268,13 @@ pub const fn sleep_clock_ppm() -> u32 { RC_PPM }
 /// The die temperature in units of 0.25 °C, once a measurement is ready.
 #[inline]
 pub fn read_temperature() -> i32 { TEMP.temp().read().cast_signed() }
+
+/// Time in ns from RXEN until the receiver is ready on `phy`, with the fast
+/// ramp-up, that the timing allows for: the chip's
+/// ([`variant::rx_ready_ns`]).
+#[inline]
+#[must_use = "the time is only computed"]
+pub const fn rx_ready_ns(phy: Phy) -> u32 { variant::rx_ready_ns(phy) }
 
 /// Delay of the receive chain in ns on `phy`, from the last bit on air to
 /// the radio's END event: the chip's ([`variant::rx_chain_ns`]).

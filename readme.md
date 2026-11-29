@@ -622,6 +622,15 @@ LE 2M, the fast ramp-up and the TIMER1 turnarounds, as described above. What dif
   40.0 µs on LE 2M, and a receive chain of 9.4 µs on LE 1M and 5.0 µs on LE 2M. Against the nRF52832 only the answer on
   LE 1M to a packet received on LE 2M moves, 104 µs after the END event instead of 103 µs, and an extended advertising
   event takes 1 µs less. The values are Zephyr's, not measured with this crate.
+- **Receiver ready time on LE 2M:** the product specification gives the fast ramp-up's 40 µs on LE 1M alone and no
+  ready time on LE 2M. An MX Master 4 never received an `AUX_CONNECT_REQ` on LE 2M with the nRF52832's 40 µs, the
+  reception after a turnaround timed to leave the receiver about 9 µs before the packet, while every reception on LE
+  1M worked. The timing allows 100 µs on LE 2M instead: a turnaround to receive on LE 2M enables the receiver 41 µs
+  after the END event of our packet instead of 101 µs, and a connection's receive window on LE 2M opens 60 µs earlier.
+  It is an allowance, not a measurement; the advertiser's and the connection's logs measure the READY time.
+- **Crystal:** the high frequency crystal is debounced for 1024 µs instead of the reset value's 256 µs, which the
+  product specification recommends for crystals of 1.6 × 1.2 mm and smaller and which is right for every size; the
+  crystal's lead follows the later start event.
 - **Transmit power:** the levels are the radio's, -40 dBm and -20 to +8 dBm; the deprecated -30 dBm setting, which the
   chip sends at -40 dBm, is left out. The power stays at or below +4 dBm, as on the nRF52832, until the firmware raises
   the ceiling with `link.set_max_tx_power(8)`, a method only the nRF52833 build has. Above +4 dBm the radio needs

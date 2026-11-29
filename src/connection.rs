@@ -43,7 +43,7 @@ use crate::{
     maintenance,
     pdu::{ConnectInd, LLID_MASK, Llid, NESN, ParamCheck, SN, concat_into, field, valid_channel_map},
     power_control::{DEFAULT_LEVEL, LEVELS_DBM, PowerControl},
-    radio::{PacketBuffer, Phy, RX_READY_US, Radio, TURNAROUND_IN_ANSWER, Turnaround},
+    radio::{PacketBuffer, Phy, Radio, TURNAROUND_IN_ANSWER, Turnaround},
 };
 use core::{iter, mem};
 use embassy_futures::select::{Either, select};
@@ -207,8 +207,6 @@ const NO_DRIFT: (i32, Micros) = (0, Micros::ZERO);
 const MD: u8 = 0x10;
 /// Queued PDUs.
 const QUEUE_LEN: usize = 4;
-/// Radio ramp-up time.
-const RAMP_UP_US: Micros = Micros(RX_READY_US);
 /// Extra listening before the earliest expected packet.
 const RX_MARGIN_US: Micros = Micros(30);
 /// Extra listening after the latest expected access address.
@@ -1346,7 +1344,7 @@ impl Connection {
             .after(self.interval)
             .before(self.widening(self.interval))
             .before(Micros(self.phy.address_offset_us()))
-            .before(RAMP_UP_US)
+            .before(ramp_up(self.phy))
             .before(RX_MARGIN_US)
             .before(EVENT_GUARD_US)
     }
@@ -1652,7 +1650,7 @@ impl Connection {
         expected
             .before(self.widening(expected.since(self.anchor)))
             .before(Micros(self.phy.address_offset_us()))
-            .before(RAMP_UP_US)
+            .before(ramp_up(self.phy))
             .before(RX_MARGIN_US)
     }
 
@@ -3520,7 +3518,7 @@ impl Connection {
         let enable = earliest
             .before(widening)
             .before(Micros(self.phy.address_offset_us()))
-            .before(RAMP_UP_US)
+            .before(ramp_up(self.phy))
             .before(RX_MARGIN_US);
         #[cfg(not(feature = "coded-phy"))]
         let tail = RX_TAIL_US;
@@ -3616,6 +3614,10 @@ fn log_radio(radio: &Radio<'_>) {
         );
     }
 }
+
+/// Time from RXEN until the receiver is ready on `phy`, in whole
+/// microseconds ([`Phy::rx_ready_ns`]).
+const fn ramp_up(phy: Phy) -> Micros { Micros(phy.rx_ready_ns().div_ceil(1000)) }
 
 /// Selects per-PHY state without indexing or a fallible conversion.
 #[cfg(not(feature = "coded-phy"))]
