@@ -18,6 +18,7 @@ use super::adv::{Advertising, DIRECTED_MAX, Phase, Schedule};
 use super::{
     AdvertiseError,
     Aes as _,
+    Conn,
     ConnEvent,
     Host,
     NotifyError,
@@ -493,6 +494,22 @@ impl Handler for App {
 
     fn write(&self, _id: ValueId, _data: &[u8], _with_response: bool) -> Result<(), AttError> {
         Err(AttError::WRITE_NOT_PERMITTED)
+    }
+}
+
+/// An application whose read of a dynamic value asks its [`Conn`] for the
+/// link's information, against the contract of [`Handler`]: the host runs
+/// it while it holds its own state.
+struct Reentrant<'conn>(Conn<'conn, MockLink>);
+
+impl Handler for Reentrant<'_> {
+    fn read(&self, id: ValueId, out: &mut [u8]) -> Result<usize, AttError> {
+        let _info = self.0.info();
+        App.read(id, out)
+    }
+
+    fn write(&self, id: ValueId, data: &[u8], with_response: bool) -> Result<(), AttError> {
+        App.write(id, data, with_response)
     }
 }
 
@@ -1048,6 +1065,21 @@ fn a_received_fragment_is_overwritten_once_taken() {
     assert_eq!(acl.payload(), &[0_u8; 0]);
     assert!(!acl.start());
     assert!(!acl.encrypted());
+}
+
+#[test]
+#[should_panic(expected = "locked from multiple contexts")]
+fn a_handler_that_calls_into_the_host_panics_rather_than_borrowing_the_state_twice() {
+    let host = host(Unclaimed::Keep);
+    let link = host.port();
+    let mut device = Device(0x0123_4567_89AB_CDEF);
+    let epoch = link.connect(Peer::new(CENTRAL_ADDRESS, true), None, local_rpa());
+    let app = Reentrant(Conn { epoch, host: &host });
+    let mut acl = AclIn::EMPTY;
+    host.receive(Rx::Event(Event::Connected(epoch)), &mut acl, &app, &mut device);
+    let [handle0, handle1] = example::BATTERY_LEVEL.handle().to_le_bytes();
+    let mut request = AclIn::for_test(true, false, &[3, 0, 4, 0, 0x0A, handle0, handle1]);
+    host.receive(Rx::Acl, &mut request, &app, &mut device);
 }
 
 #[test]

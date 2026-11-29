@@ -355,7 +355,7 @@ pub fn encrypt_block(key: [u8; 16], block: [u8; 16]) -> [u8; 16] {
     data[16..32].copy_from_slice(&block);
     // An abort only happens during a radio event, which is over once the
     // link layer interrupt that the lock held back has run.
-    while !ECB_LOCK.lock(|&()| ecb(&mut data)) {}
+    while !ECB_LOCK.lock(|&mut ()| ecb(&mut data)) {}
     let mut result: [u8; 16] = [0; 16];
     result.copy_from_slice(&data[32..]);
     wipe(&mut data);

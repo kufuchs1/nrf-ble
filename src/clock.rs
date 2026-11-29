@@ -9,7 +9,6 @@ use crate::{chip, radio::Radio, sleep};
 #[cfg(feature = "nrf51")]
 use core::future::pending;
 use core::{
-    cell::Cell,
     future::{Future, poll_fn},
     sync::atomic::{AtomicBool, Ordering},
     task::Poll,
@@ -157,7 +156,7 @@ const _: () = assert!(
 /// start or stop task change together in a critical section: a release that
 /// counted down to zero but was preempted before stopping the crystal would
 /// otherwise stop it under a user that requested it in between.
-static CRYSTAL_USERS: CriticalSectionMutex<Cell<u8>> = CriticalSectionMutex::new(Cell::new(0));
+static CRYSTAL_USERS: CriticalSectionMutex<u8> = CriticalSectionMutex::new(0);
 
 /// An instant of the link layer's clock: TIMER0's microseconds, continued on
 /// the RTC while TIMER0 stops. It wraps after 71.6 minutes, so instants have
@@ -1124,9 +1123,8 @@ const fn is_ahead(difference: u32) -> bool { difference > 0 && difference < u32:
 /// Drops one user of the high frequency crystal and stops it after the last.
 fn release_crystal() {
     CRYSTAL_USERS.lock(|users| {
-        let left = users.get().saturating_sub(1);
-        users.set(left);
-        if left == 0 {
+        *users = users.saturating_sub(1);
+        if *users == 0 {
             CLOCK.tasks_hfclkstop().write_value(1);
             CLOCK.events_hfclkstarted().write_value(0);
         }
@@ -1137,8 +1135,8 @@ fn release_crystal() {
 /// Returns whether it was started.
 fn request_crystal() -> bool {
     CRYSTAL_USERS.lock(|users| {
-        let count = users.get();
-        users.set(count.saturating_add(1));
+        let count = *users;
+        *users = count.saturating_add(1);
         if count == 0 {
             // The crystal is stopped: its debounce time may change now.
             chip::crystal_debounce();

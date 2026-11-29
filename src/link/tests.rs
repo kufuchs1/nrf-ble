@@ -74,13 +74,13 @@ fn reset_waits_for_radio_shutdown_and_clears_old_queues() {
     let mut reset = pin!(link.reset());
     let mut context = Context::from_waker(Waker::noop());
     assert!(reset.as_mut().poll(&mut context).is_pending());
-    assert!(shared.state.lock(|cell| cell.borrow().connected));
+    assert!(shared.state.lock(|state| state.connected));
     assert!(shared.take_reset());
     shared.complete_reset();
     assert!(reset.as_mut().poll(&mut context).is_ready());
     let mut acl = AclIn::EMPTY;
     assert!(link.try_next(&mut acl).is_none());
-    assert!(!shared.state.lock(|cell| cell.borrow().connected));
+    assert!(!shared.state.lock(|state| state.connected));
 }
 
 #[cfg(feature = "nrf52833")]
@@ -144,12 +144,12 @@ fn privacy_enable_mode_and_list_changes_are_enforced() {
     assert_eq!(link.set_privacy_mode(peer, true), Ok(()));
     assert_eq!(link.set_privacy_mode(Peer::new([2; 6], true), true), Err(Error::Invalid));
     assert_eq!(link.set_address_resolution(true), Ok(()));
-    shared.state.lock(|cell| cell.borrow_mut().adv_enabled = true);
+    shared.state.lock(|state| state.adv_enabled = true);
     assert_eq!(link.clear_peers(), Err(Error::Disallowed));
     assert_eq!(link.set_address_resolution(false), Err(Error::Disallowed));
-    shared.state.lock(|cell| cell.borrow_mut().adv_enabled = false);
+    shared.state.lock(|state| state.adv_enabled = false);
     assert_eq!(link.set_address_resolution(false), Ok(()));
-    assert!(!shared.state.lock(|cell| cell.borrow().adv.resolution_enabled));
+    assert!(!shared.state.lock(|state| state.adv.resolution_enabled));
     for slot in 2..=assert_ok!(u8::try_from(RESOLVING_LIST_SIZE)) {
         assert_eq!(link.add_peer(Peer::new([slot; 6], true), [0; 16], [0; 16]), Ok(()));
     }
@@ -286,8 +286,7 @@ fn the_payload_timeout_belongs_to_a_live_link() {
 fn cached_private_address_survives_restarts_but_not_expiry_or_key_changes() {
     let shared = Shared::new();
     let address = Peer::new([1, 2, 3, 4, 5, 0x40], true);
-    shared.state.lock(|cell| {
-        let mut state = cell.borrow_mut();
+    shared.state.lock(|state| {
         state.private_address = Some((address, [7; 16], Instant::from_secs(900)));
         assert_eq!(state.cached_address([7; 16], Instant::from_secs(3)), Some(address));
         assert_eq!(state.cached_address([7; 16], Instant::from_secs(899)), Some(address));
@@ -434,7 +433,7 @@ fn a_key_reply_for_a_link_that_ended_has_no_effect_on_the_next() {
 
 #[test]
 fn the_link_layer_s_copy_of_a_key_reply_is_overwritten_once_taken_or_the_link_ends() {
-    let key = |shared: &Shared| shared.state.lock(|cell| cell.borrow().ltk_key);
+    let key = |shared: &Shared| shared.state.lock(|state| state.ltk_key);
     let shared = Shared::new();
     let link = Link::new(&shared);
     let epoch = connect(&shared);
@@ -452,7 +451,7 @@ fn the_link_layer_s_copy_of_a_key_reply_is_overwritten_once_taken_or_the_link_en
     let next = connect(&shared);
     assert!(shared.request_ltk([0; 8], [0; 2]));
     assert_eq!(link.ltk_reply(next, Some([0xCC; 16])), Ok(()));
-    shared.state.lock(|cell| cell.borrow_mut().forget_keys());
+    shared.state.lock(HostState::forget_keys);
     assert_eq!(key(&shared), [0; 16]);
     assert!(shared.take_ltk().is_none());
 }
@@ -519,8 +518,7 @@ fn reset_forgets_keys_settings_and_the_link() {
     link.set_host_decides_params(true);
     link.hold_latency(true);
     shared.complete_reset();
-    shared.state.lock(|cell| {
-        let state = cell.borrow();
+    shared.state.lock(|state| {
         assert!(state.adv.resolving.is_empty());
         assert_eq!(state.payload_timeout, DEFAULT_PAYLOAD_TIMEOUT);
         assert_eq!(state.private_timeout, PRIVATE_ADDRESS_TIMEOUT);
@@ -539,7 +537,7 @@ fn the_private_address_timeout_is_checked_and_kept() {
         assert_eq!(link.set_rpa_timeout(seconds), Err(Error::Invalid));
     }
     assert_eq!(link.set_rpa_timeout(0x0E10), Ok(()));
-    assert_eq!(shared.state.lock(|cell| cell.borrow().private_timeout), Duration::from_secs(3600));
+    assert_eq!(shared.state.lock(|state| state.private_timeout), Duration::from_secs(3600));
 }
 
 #[test]
@@ -554,7 +552,7 @@ fn disconnect_drops_outgoing_data_and_requests_but_keeps_received_data() {
     assert_eq!(link.ltk_reply(epoch, Some([0xAA; 16])), Ok(()));
     shared.disconnect.signal(0x13);
     shared.data_length.signal([251, 2120]);
-    shared.state.lock(|cell| cell.borrow_mut().payload_timeout = 100);
+    shared.state.lock(|state| state.payload_timeout = 100);
     shared.set_connected(false);
     // Acknowledged data reaches the host before the disconnection, with its
     // encryption.
@@ -571,7 +569,7 @@ fn disconnect_drops_outgoing_data_and_requests_but_keeps_received_data() {
     assert!(shared.take_ltk().is_none());
     assert!(shared.take_disconnect().is_none());
     assert!(shared.take_data_length().is_none());
-    assert_eq!(shared.state.lock(|cell| cell.borrow().payload_timeout), DEFAULT_PAYLOAD_TIMEOUT);
+    assert_eq!(shared.state.lock(|state| state.payload_timeout), DEFAULT_PAYLOAD_TIMEOUT);
     // A reset drops it.
     assert!(shared.push_acl_in(Llid::Start, &[1], false));
     shared.complete_reset();

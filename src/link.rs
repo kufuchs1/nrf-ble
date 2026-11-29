@@ -107,7 +107,6 @@ use crate::{
 #[cfg(feature = "extended-advertising")]
 use core::ops::{AsyncFnMut, ControlFlow};
 use core::{
-    cell::RefCell,
     mem,
     sync::atomic::{AtomicBool, AtomicI8, Ordering},
 };
@@ -939,7 +938,7 @@ pub struct Shared {
     /// unknown.
     rssi:            AtomicI8 = AtomicI8::new(RSSI_UNKNOWN),
     /// Host state.
-    state:           Mutex<CriticalSectionRawMutex, RefCell<HostState>> = Mutex::new(RefCell::new(HostState::new(0))),
+    state:           Mutex<CriticalSectionRawMutex, HostState> = Mutex::new(HostState::new(0)),
     /// The link layer took a fragment from the host's queue, or the central
     /// acknowledged fragments.
     tx_room:         Signal<CriticalSectionRawMutex, ()> = Signal::new(),
@@ -955,8 +954,7 @@ impl Default for Shared {
 impl Shared {
     /// Counts fragments of the link the central acknowledged.
     pub(crate) fn acknowledged(&self, count: u16) {
-        self.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.state.lock(|state| {
             state.acked = state.acked.wrapping_add(u32::from(count));
         });
         // The host paces by the fragments in flight, which only an
@@ -983,17 +981,14 @@ impl Shared {
     /// through [`Self::renewed_advertising`] instead.
     #[cfg(any(test, not(feature = "extended-advertising")))]
     pub(crate) fn advertising(&self) -> Option<AdvSettings> {
-        self.state.lock(|cell| {
-            let state = cell.borrow();
-            (!state.connected && state.adv_enabled).then_some(state.adv)
-        })
+        self.state.lock(|state| (!state.connected && state.adv_enabled).then_some(state.adv))
     }
 
     /// Passes a central's connection parameter request to the host, which
     /// answers with [`Link::reply_params`].
     pub(crate) fn ask_parameters(&self) {
         self.parameter_reply.reset();
-        self.state.lock(|cell| cell.borrow_mut().active_queries |= QUERY_REMOTE_PARAMETERS);
+        self.state.lock(|state| state.active_queries |= QUERY_REMOTE_PARAMETERS);
     }
 
     /// Waits until the advertising settings change.
@@ -1006,14 +1001,13 @@ impl Shared {
     }
 
     /// Releases a host query once its result is retained for delivery.
-    pub(crate) fn complete_query(&self, bit: u8) { self.state.lock(|cell| cell.borrow_mut().active_queries &= !bit); }
+    pub(crate) fn complete_query(&self, bit: u8) { self.state.lock(|state| state.active_queries &= !bit); }
 
     /// Completes a reset once the radio has stopped and the link keys are
     /// wiped.
     pub(crate) fn complete_reset(&self) {
         self.set_connected(false);
-        self.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.state.lock(|state| {
             state.forget_keys();
             *state = HostState::new(state.epoch.wrapping_add(1));
         });
@@ -1053,7 +1047,7 @@ impl Shared {
         Encrypt: FnOnce([u8; 16], [u8; 16]) -> [u8; 16],
     {
         let mut key = (private && kind.is_directed())
-            .then(|| self.state.lock(|cell| cell.borrow().adv.resolving.peer_key(peer)))
+            .then(|| self.state.lock(|state| state.adv.resolving.peer_key(peer)))
             .flatten();
         let Some(irk) = key.as_mut() else { return peer };
         let target = new_private_address(*irk, fill, encrypt);
@@ -1091,8 +1085,7 @@ impl Shared {
     /// Takes the next ACL fragment of the current link for the air, if one
     /// is waiting; fragments of a link that ended are dropped.
     pub(crate) fn next_acl_out(&self) -> Option<AclOut> {
-        let packet = self.state.lock(|cell| {
-            let state = cell.borrow();
+        let packet = self.state.lock(|state| {
             while let Ok(packet) = self.acl_out.try_receive() {
                 if state.connected && packet.epoch == state.epoch {
                     return Some(packet);
@@ -1113,37 +1106,32 @@ impl Shared {
     /// host, and whichever address is cached last is the one advertising
     /// moves to at its next event.
     fn own_address(&self, private_key: Option<[u8; 16]>) -> Peer {
-        let (fallback, lifetime) = self.state.lock(|cell| {
-            let state = cell.borrow();
-            (state.adv.address, state.private_timeout)
-        });
+        let (fallback, lifetime) = self.state.lock(|state| (state.adv.address, state.private_timeout));
         let Some(key) = private_key else { return fallback };
         let now = Instant::now();
-        if let Some(address) = self.state.lock(|cell| cell.borrow().cached_address(key, now)) {
+        if let Some(address) = self.state.lock(|state| state.cached_address(key, now)) {
             return address;
         }
         let address = new_private_address(key, rng::fill, crypto::encrypt_block);
-        self.state.lock(|cell| {
-            cell.borrow_mut().private_address = Some((address, key, now.saturating_add(lifetime)));
+        self.state.lock(|state| {
+            state.private_address = Some((address, key, now.saturating_add(lifetime)));
         });
         address
     }
 
     /// The authenticated payload timeout.
     pub(crate) fn payload_timeout(&self) -> Micros {
-        self.state.lock(|cell| Micros(u32::from(cell.borrow().payload_timeout).saturating_mul(10_000)))
+        self.state.lock(|state| Micros(u32::from(state.payload_timeout).saturating_mul(10_000)))
     }
 
     /// Default PHY preference for new connections.
     #[cfg(not(feature = "coded-phy"))]
-    pub(crate) fn preferred_phys(&self) -> [u8; 2] { self.state.lock(|cell| cell.borrow().preferred_phys) }
+    pub(crate) fn preferred_phys(&self) -> [u8; 2] { self.state.lock(|state| state.preferred_phys) }
 
     /// Default PHY preference for new connections: the host's, or LE 2M
     /// both ways.
     #[cfg(feature = "coded-phy")]
-    pub(crate) fn preferred_phys(&self) -> [u8; 2] {
-        self.state.lock(|cell| cell.borrow().preferred_phys).unwrap_or([2, 2])
-    }
+    pub(crate) fn preferred_phys(&self) -> [u8; 2] { self.state.lock(|state| state.preferred_phys).unwrap_or([2, 2]) }
 
     /// PHY preference of a new connection that starts on `start`: the
     /// default, and LE Coded alone both ways on a link that starts on LE
@@ -1153,7 +1141,7 @@ impl Shared {
     /// it to LE 2M.
     #[cfg(feature = "coded-phy")]
     pub(crate) fn preferred_phys_on(&self, start: Phy) -> [u8; 2] {
-        if start.is_coded() && self.state.lock(|cell| cell.borrow().preferred_phys.is_none()) {
+        if start.is_coded() && self.state.lock(|state| state.preferred_phys.is_none()) {
             return [start.bit(); 2];
         }
         self.preferred_phys()
@@ -1162,8 +1150,7 @@ impl Shared {
     /// The key of the resolvable private address the current advertising
     /// settings ask for, if any.
     fn private_key(&self) -> Option<[u8; 16]> {
-        self.state.lock(|cell| {
-            let state = cell.borrow();
+        self.state.lock(|state| {
             let adv = &state.adv;
             adv.resolving.local_key(adv.kind.is_directed().then_some(adv.peer)).filter(|_| adv.private)
         })
@@ -1188,7 +1175,7 @@ impl Shared {
     /// does.
     #[cfg(test)]
     pub(crate) fn queue_acl_for_test(&self, payload: &[u8]) -> bool {
-        let epoch = self.state.lock(|cell| cell.borrow().epoch);
+        let epoch = self.state.lock(|state| state.epoch);
         Link::new(self).try_send(Epoch(epoch), true, payload).is_ok()
     }
 
@@ -1198,12 +1185,11 @@ impl Shared {
     /// as [`Link::advertise`] made it. Call it before each advertising event,
     /// outside radio events.
     pub(crate) fn refresh_private_address(&self) {
-        let enabled = self.state.lock(|cell| cell.borrow().adv_enabled);
+        let enabled = self.state.lock(|state| state.adv_enabled);
         let Some(mut key) = self.private_key().filter(|_| enabled) else { return };
         let address = self.own_address(Some(key));
         crypto::wipe(&mut key);
-        self.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.state.lock(|state| {
             if state.adv_enabled && state.adv.private && state.adv.own != address {
                 state.adv.set_own(address);
                 info!("new private address");
@@ -1229,8 +1215,7 @@ impl Shared {
     pub(crate) async fn renewed_advertising_with(&self, mut fill: impl AsyncFnMut(&mut [u8])) -> Option<AdvSettings> {
         loop {
             // No copy of the settings lives across the wait.
-            let step = self.state.lock(|cell| {
-                let mut state = cell.borrow_mut();
+            let step = self.state.lock(|state| {
                 if state.connected || !state.adv_enabled {
                     return ControlFlow::Break(None);
                 }
@@ -1247,15 +1232,14 @@ impl Shared {
             }
             let mut random = [0; RENEWAL_LEN];
             fill(&mut random).await;
-            self.state.lock(|cell| cell.borrow_mut().adv.renew(random));
+            self.state.lock(|state| state.adv.renew(random));
         }
     }
 
     /// Queues a key request and authorizes one answer of the host. Returns
     /// false if there is no room for the event.
     pub(crate) fn request_ltk(&self, rand: [u8; 8], ediv: [u8; 2]) -> bool {
-        self.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.state.lock(|state| {
             if !state.connected || state.ltk_pending {
                 return false;
             }
@@ -1274,7 +1258,7 @@ impl Shared {
 
     /// Queues host information queries in state machine tests.
     #[cfg(test)]
-    pub(crate) fn request_queries(&self, bits: u8) { self.state.lock(|cell| cell.borrow_mut().queries |= bits); }
+    pub(crate) fn request_queries(&self, bits: u8) { self.state.lock(|state| state.queries |= bits); }
 
     /// Waits for a reset, also while radio clean-up waits for the host.
     pub(crate) async fn reset_requested(&self) { self.reset.wait().await; }
@@ -1285,8 +1269,7 @@ impl Shared {
     /// Records the start or end of the connection. Advertising stops when a
     /// connection starts.
     pub(crate) fn set_connected(&self, connected: bool) {
-        let changed = self.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        let changed = self.state.lock(|state| {
             let changed = state.connected != connected;
             if changed {
                 state.epoch = state.epoch.wrapping_add(1);
@@ -1333,9 +1316,7 @@ impl Shared {
 
     /// Records the counters of the link, every 10 s while it runs and once
     /// when it ended. One copy under the lock.
-    pub(crate) fn set_counters(&self, counters: Counters) {
-        self.state.lock(|cell| cell.borrow_mut().counters = counters);
-    }
+    pub(crate) fn set_counters(&self, counters: Counters) { self.state.lock(|state| state.counters = counters); }
 
     /// Records what the host learns about the link that just started, from
     /// the central's address on the air, our own, the parameters, the
@@ -1347,8 +1328,7 @@ impl Shared {
         params: ConnectionParams,
         (central_accuracy, directed): (u8, bool),
     ) -> Epoch {
-        self.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.state.lock(|state| {
             let epoch = Epoch(state.epoch);
             state.info = Some(Info { central_accuracy, directed, epoch, identity, local, params, peer });
             state.counters = Counters::NONE;
@@ -1362,8 +1342,7 @@ impl Shared {
     /// lock; the conversion waits for the host.
     #[cfg(feature = "event-timing")]
     pub(crate) fn set_next_event(&self, at: Instant, ahead: i32, lead: Micros, interval: Micros) {
-        self.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.state.lock(|state| {
             state.next_event = Some(Planned { ahead, at, epoch: state.epoch, interval: interval.0, lead: lead.0 });
         });
     }
@@ -1372,16 +1351,16 @@ impl Shared {
     /// [`Link::set_payload_timeout`] does for a link.
     #[cfg(test)]
     pub(crate) fn set_payload_timeout_for_test(&self, timeout: u16) {
-        self.state.lock(|cell| cell.borrow_mut().payload_timeout = timeout);
+        self.state.lock(|state| state.payload_timeout = timeout);
     }
 
     /// Publishes the current receive and transmit PHY.
-    pub(crate) fn set_phys(&self, rx: u8, tx: u8) { self.state.lock(|cell| cell.borrow_mut().phys = [rx, tx]); }
+    pub(crate) fn set_phys(&self, rx: u8, tx: u8) { self.state.lock(|state| state.phys = [rx, tx]); }
 
     /// Records the first feature byte of the central, which decides whether
     /// the connection parameters request procedure can be used.
     pub(crate) fn set_remote_features(&self, features: u8) {
-        self.state.lock(|cell| cell.borrow_mut().remote_features = features);
+        self.state.lock(|state| state.remote_features = features);
     }
 
     /// Publishes the averaged signal strength of the link.
@@ -1398,10 +1377,10 @@ impl Shared {
     }
 
     /// Ends advertising that ran out of time.
-    pub(crate) fn stop_advertising(&self) { self.state.lock(|cell| cell.borrow_mut().adv_enabled = false); }
+    pub(crate) fn stop_advertising(&self) { self.state.lock(|state| state.adv_enabled = false); }
 
     /// Data length new links start with: payload octets and time.
-    pub(crate) fn suggested_length(&self) -> [u16; 2] { self.state.lock(|cell| cell.borrow().suggested_length) }
+    pub(crate) fn suggested_length(&self) -> [u16; 2] { self.state.lock(|state| state.suggested_length) }
 
     /// Takes the next received fragment for the host.
     #[cfg(test)]
@@ -1425,8 +1404,7 @@ impl Shared {
     /// none came. The answer kept here is overwritten; the copy returned is
     /// the caller's to wipe.
     pub(crate) fn take_ltk(&self) -> Option<LtkAnswer> {
-        self.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.state.lock(|state| {
             let answer = match state.ltk_answer {
                 Some(true) => Some(LtkAnswer::Key(state.ltk_key)),
                 Some(false) => Some(LtkAnswer::Missing),
@@ -1440,9 +1418,7 @@ impl Shared {
     /// Takes the number of connection updates that were part of the host's
     /// answer to a central's request, each owed a completion now that the
     /// central's procedure ended.
-    pub(crate) fn take_merged_updates(&self) -> u8 {
-        self.state.lock(|cell| mem::take(&mut cell.borrow_mut().merged_updates))
-    }
+    pub(crate) fn take_merged_updates(&self) -> u8 { self.state.lock(|state| mem::take(&mut state.merged_updates)) }
 
     /// Takes connection parameters the host asks the central for.
     pub(crate) fn take_param_request(&self) -> Option<[u16; 4]> { self.param_request.try_take() }
@@ -1451,12 +1427,10 @@ impl Shared {
     pub(crate) fn take_parameter_reply(&self) -> Option<Result<[u16; 4], u8>> { self.parameter_reply.try_take() }
 
     /// Takes a transmit and receive PHY preference the host asked for.
-    pub(crate) fn take_phy_request(&self) -> Option<[u8; 2]> {
-        self.state.lock(|cell| cell.borrow_mut().phy_pending.take())
-    }
+    pub(crate) fn take_phy_request(&self) -> Option<[u8; 2]> { self.state.lock(|state| state.phy_pending.take()) }
 
     /// Takes the host's queries for the central's features and version.
-    pub(crate) fn take_queries(&self) -> u8 { self.state.lock(|cell| mem::take(&mut cell.borrow_mut().queries)) }
+    pub(crate) fn take_queries(&self) -> u8 { self.state.lock(|state| mem::take(&mut state.queries)) }
 
     /// Takes a pending host reset at a radio-safe boundary.
     pub(crate) fn take_reset(&self) -> bool { self.reset.try_take().is_some() }
@@ -1532,7 +1506,7 @@ impl<'shared> Link<'shared> {
     /// from the start of the link and wrapping.
     #[inline]
     #[must_use = "the count is only read"]
-    pub fn acked(&self) -> u32 { self.shared.state.lock(|cell| cell.borrow().acked) }
+    pub fn acked(&self) -> u32 { self.shared.state.lock(|state| state.acked) }
 
     /// Adds a peer to the resolving list, or replaces its keys: its
     /// identity, its identity resolving key, which may be zero, and our
@@ -1547,17 +1521,16 @@ impl<'shared> Link<'shared> {
     #[inline]
     pub fn add_peer(&self, identity: Peer, peer_irk: [u8; 16], local_irk: [u8; 16]) -> Result<(), Error> {
         self.check_resolving_change()?;
-        if !self.shared.state.lock(|cell| cell.borrow().adv.resolving.can_add(identity)) {
+        if !self.shared.state.lock(|state| state.adv.resolving.can_add(identity)) {
             return Err(Error::Full);
         }
         let needs_address = local_irk != [0; 16]
-            && self.shared.state.lock(|cell| {
-                let state = cell.borrow();
-                state.adv_enabled && state.adv.private && state.adv.own == state.adv.address
-            });
+            && self
+                .shared
+                .state
+                .lock(|state| state.adv_enabled && state.adv.private && state.adv.own == state.adv.address);
         let own = needs_address.then(|| self.shared.own_address(Some(local_irk)));
-        let added = self.shared.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        let added = self.shared.state.lock(|state| {
             // Advertising that started before the key arrived moves to a
             // private address now.
             if let Some(address) = own {
@@ -1619,7 +1592,7 @@ impl<'shared> Link<'shared> {
         Fill: FnMut(&mut [u8]),
         Encrypt: Fn([u8; 16], [u8; 16]) -> [u8; 16] + Copy,
     {
-        let identity = self.shared.state.lock(|cell| cell.borrow().adv.address);
+        let identity = self.shared.state.lock(|state| state.adv.address);
         self.advertise_with(params, adv, scan, |key| OnAir {
             own:    key.map_or(identity, |private_key| new_private_address(private_key, &mut fill, encrypt)),
             target: self.shared.directed_target_with((params.private, params.kind, params.peer), &mut fill, encrypt),
@@ -1644,10 +1617,7 @@ impl<'shared> Link<'shared> {
         if !params.is_valid() || adv.len() > params.kind.data_max() || scan.len() > SCAN_DATA_MAX {
             return Err(Error::Invalid);
         }
-        let (address, connected) = self.shared.state.lock(|cell| {
-            let state = cell.borrow();
-            (state.adv.address, state.connected)
-        });
+        let (address, connected) = self.shared.state.lock(|state| (state.adv.address, state.connected));
         if address.address == [0; 6] {
             return Err(Error::Invalid);
         }
@@ -1659,17 +1629,16 @@ impl<'shared> Link<'shared> {
         let mut key = params
             .private
             .then(|| {
-                self.shared.state.lock(|cell| {
-                    cell.borrow().adv.resolving.local_key(params.kind.is_directed().then_some(params.peer))
-                })
+                self.shared
+                    .state
+                    .lock(|state| state.adv.resolving.local_key(params.kind.is_directed().then_some(params.peer)))
             })
             .flatten();
         let addresses = on_air(key);
         if let Some(octets) = key.as_mut() {
             crypto::wipe(octets);
         }
-        let result = self.shared.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        let result = self.shared.state.lock(|state| {
             if state.connected {
                 return Err(Error::Disallowed);
             }
@@ -1704,10 +1673,7 @@ impl<'shared> Link<'shared> {
 
     /// Refuses resolving list changes while advertising resolves addresses.
     fn check_resolving_change(self) -> Result<(), Error> {
-        let busy = self.shared.state.lock(|cell| {
-            let state = cell.borrow();
-            state.adv_enabled && state.adv.resolution_enabled
-        });
+        let busy = self.shared.state.lock(|state| state.adv_enabled && state.adv.resolution_enabled);
         if busy { Err(Error::Disallowed) } else { Ok(()) }
     }
 
@@ -1719,7 +1685,7 @@ impl<'shared> Link<'shared> {
     #[inline]
     pub fn clear_peers(&self) -> Result<(), Error> {
         self.check_resolving_change()?;
-        self.shared.state.lock(|cell| cell.borrow_mut().forget_keys());
+        self.shared.state.lock(HostState::forget_keys);
         Ok(())
     }
 
@@ -1731,7 +1697,7 @@ impl<'shared> Link<'shared> {
     /// keeps for its statistics log anyway.
     #[inline]
     #[must_use = "the counters are only read"]
-    pub fn counters(&self) -> Counters { self.shared.state.lock(|cell| cell.borrow().counters) }
+    pub fn counters(&self) -> Counters { self.shared.state.lock(|state| state.counters) }
 
     /// Ends the link with `reason`: authentication failure (0x05), remote
     /// user (0x13), low resources (0x14), power off (0x15), unsupported
@@ -1747,8 +1713,8 @@ impl<'shared> Link<'shared> {
     pub fn disconnect(&self, epoch: Epoch, reason: u8) -> Result<(), Error> {
         // Signalled under the lock of the check, so the request cannot
         // outlive the link it was meant for.
-        self.shared.state.lock(|cell| {
-            cell.borrow().current(epoch)?;
+        self.shared.state.lock(|state| {
+            state.current(epoch)?;
             if !DISCONNECT_REASONS.contains(&reason) {
                 return Err(Error::Invalid);
             }
@@ -1773,8 +1739,7 @@ impl<'shared> Link<'shared> {
     #[inline]
     #[must_use = "the count is only read"]
     pub fn in_flight(&self, epoch: Epoch) -> usize {
-        self.shared.state.lock(|cell| {
-            let state = cell.borrow();
+        self.shared.state.lock(|state| {
             if state.current(epoch).is_err() {
                 return 0;
             }
@@ -1785,7 +1750,7 @@ impl<'shared> Link<'shared> {
     /// What the host learns about the current link, `None` without one.
     #[inline]
     #[must_use = "the information is only read"]
-    pub fn info(&self) -> Option<Info> { self.shared.state.lock(|cell| cell.borrow().info) }
+    pub fn info(&self) -> Option<Info> { self.shared.state.lock(|state| state.info) }
 
     /// Answers [`Event::LtkRequest`] with the long term key, least
     /// significant octet first as the link layer takes it, or with `None`
@@ -1799,8 +1764,7 @@ impl<'shared> Link<'shared> {
     /// [`Error::Disallowed`] if no request waits for an answer.
     #[inline]
     pub fn ltk_reply(&self, epoch: Epoch, mut key: Option<[u8; 16]>) -> Result<(), Error> {
-        let result = self.shared.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        let result = self.shared.state.lock(|state| {
             state.current(epoch)?;
             if !state.ltk_pending {
                 return Err(Error::Disallowed);
@@ -1859,8 +1823,7 @@ impl<'shared> Link<'shared> {
     #[inline]
     #[must_use = "the time is only read"]
     pub fn next_connection_event(&self, epoch: Epoch) -> Option<NextEvent> {
-        let planned = self.shared.state.lock(|cell| {
-            let state = cell.borrow();
+        let planned = self.shared.state.lock(|state| {
             state.current(epoch).ok()?;
             state.next_event.filter(|planned| planned.epoch == epoch.0)
         })?;
@@ -1874,8 +1837,7 @@ impl<'shared> Link<'shared> {
     /// [`Error::Gone`] if the link ended.
     #[inline]
     pub fn payload_timeout(&self, epoch: Epoch) -> Result<u16, Error> {
-        self.shared.state.lock(|cell| {
-            let state = cell.borrow();
+        self.shared.state.lock(|state| {
             state.current(epoch)?;
             Ok(state.payload_timeout)
         })
@@ -1889,8 +1851,7 @@ impl<'shared> Link<'shared> {
     /// [`Error::Gone`] if the link ended.
     #[inline]
     pub fn phy(&self, epoch: Epoch) -> Result<[u8; 2], Error> {
-        self.shared.state.lock(|cell| {
-            let state = cell.borrow();
+        self.shared.state.lock(|state| {
             state.current(epoch)?;
             Ok(state.phys)
         })
@@ -1898,8 +1859,7 @@ impl<'shared> Link<'shared> {
 
     /// Starts a query of the central's features or version.
     fn query(self, epoch: Epoch, bit: u8) -> Result<(), Error> {
-        self.shared.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.shared.state.lock(|state| {
             state.current(epoch)?;
             if state.active_queries & bit != 0 {
                 return Err(Error::Disallowed);
@@ -1938,8 +1898,7 @@ impl<'shared> Link<'shared> {
     #[inline]
     pub fn remove_peer(&self, identity: Peer) -> Result<(), Error> {
         self.check_resolving_change()?;
-        self.shared.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.shared.state.lock(|state| {
             state.adv.resolving.remove(identity);
             state.forget_address();
         });
@@ -1960,8 +1919,7 @@ impl<'shared> Link<'shared> {
         if reply.is_ok_and(|range| !range.is_valid()) {
             return Err(Error::Invalid);
         }
-        self.shared.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.shared.state.lock(|state| {
             state.current(epoch)?;
             if state.active_queries & QUERY_REMOTE_PARAMETERS == 0 {
                 return Err(Error::Disallowed);
@@ -1992,8 +1950,7 @@ impl<'shared> Link<'shared> {
         let valid = range.is_valid();
         // Checked and signalled under one lock, so the request cannot
         // outlive the link it was meant for.
-        self.shared.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.shared.state.lock(|state| {
             state.current(epoch)?;
             if !valid {
                 return Err(Error::Invalid);
@@ -2037,7 +1994,7 @@ impl<'shared> Link<'shared> {
     #[inline]
     #[must_use = "the strength is only read"]
     pub fn rssi(&self, epoch: Epoch) -> Option<i8> {
-        let current = self.shared.state.lock(|cell| cell.borrow().current(epoch).is_ok());
+        let current = self.shared.state.lock(|state| state.current(epoch).is_ok());
         let rssi = self.shared.rssi.load(Ordering::Relaxed);
         (current && rssi != RSSI_UNKNOWN).then_some(rssi)
     }
@@ -2098,8 +2055,8 @@ impl<'shared> Link<'shared> {
     #[inline]
     pub fn set_data_length(&self, epoch: Epoch, octets: u16, time: u16) -> Result<(), Error> {
         let value = data_length(octets, time)?;
-        self.shared.state.lock(|cell| {
-            cell.borrow().current(epoch)?;
+        self.shared.state.lock(|state| {
+            state.current(epoch)?;
             self.shared.data_length.signal(value);
             Ok(())
         })?;
@@ -2126,9 +2083,9 @@ impl<'shared> Link<'shared> {
     pub fn set_default_phy(&self, tx: Option<u8>, rx: Option<u8>) -> Result<(), Error> {
         let preferences = phy_preferences(tx, rx)?;
         #[cfg(not(feature = "coded-phy"))]
-        self.shared.state.lock(|cell| cell.borrow_mut().preferred_phys = preferences);
+        self.shared.state.lock(|state| state.preferred_phys = preferences);
         #[cfg(feature = "coded-phy")]
-        self.shared.state.lock(|cell| cell.borrow_mut().preferred_phys = Some(preferences));
+        self.shared.state.lock(|state| state.preferred_phys = Some(preferences));
         Ok(())
     }
 
@@ -2193,8 +2150,7 @@ impl<'shared> Link<'shared> {
         if timeout == 0 {
             return Err(Error::Invalid);
         }
-        self.shared.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.shared.state.lock(|state| {
             state.current(epoch)?;
             state.payload_timeout = timeout;
             Ok(())
@@ -2211,8 +2167,7 @@ impl<'shared> Link<'shared> {
     #[inline]
     pub fn set_phy(&self, epoch: Epoch, tx: Option<u8>, rx: Option<u8>) -> Result<(), Error> {
         let preferences = phy_preferences(tx, rx)?;
-        self.shared.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.shared.state.lock(|state| {
             state.current(epoch)?;
             if state.active_queries & QUERY_PHY != 0 {
                 return Err(Error::Disallowed);
@@ -2251,7 +2206,7 @@ impl<'shared> Link<'shared> {
         if !(1..=PRIVATE_ADDRESS_TIMEOUT_MAX).contains(&seconds) {
             return Err(Error::Invalid);
         }
-        self.shared.state.lock(|cell| cell.borrow_mut().private_timeout = Duration::from_secs(u64::from(seconds)));
+        self.shared.state.lock(|state| state.private_timeout = Duration::from_secs(u64::from(seconds)));
         Ok(())
     }
 
@@ -2264,14 +2219,14 @@ impl<'shared> Link<'shared> {
     #[inline]
     pub fn set_suggested_length(&self, octets: u16, time: u16) -> Result<(), Error> {
         let value = data_length(octets, time)?;
-        self.shared.state.lock(|cell| cell.borrow_mut().suggested_length = value);
+        self.shared.state.lock(|state| state.suggested_length = value);
         Ok(())
     }
 
     /// Ends advertising.
     #[inline]
     pub fn stop_advertising(&self) {
-        let was = self.shared.state.lock(|cell| mem::take(&mut cell.borrow_mut().adv_enabled));
+        let was = self.shared.state.lock(|state| mem::take(&mut state.adv_enabled));
         if was {
             self.shared.changed.signal(());
             info!("advertising stopped");
@@ -2307,8 +2262,7 @@ impl<'shared> Link<'shared> {
         let len: u8 = fragment.len().saturating_cast();
         // Queued under the lock of the check, so a fragment cannot reach the
         // next link.
-        self.shared.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.shared.state.lock(|state| {
             state.current(epoch)?;
             self.shared.acl_out.try_send(AclOut { data, epoch: epoch.0, len, llid }).map_err(|_full| Error::Full)?;
             state.sent = state.sent.wrapping_add(1);
@@ -2332,8 +2286,7 @@ impl<'shared> Link<'shared> {
     /// Runs `change` on the advertising settings unless advertising filters
     /// on the accept list.
     fn with_filter_list(self, change: impl FnOnce(&mut AdvSettings) -> Result<(), Error>) -> Result<(), Error> {
-        self.shared.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.shared.state.lock(|state| {
             if state.adv_enabled && state.adv.filter_policy != 0 {
                 return Err(Error::Disallowed);
             }
@@ -2343,8 +2296,7 @@ impl<'shared> Link<'shared> {
 
     /// Runs `change` on the advertising settings unless advertising runs.
     fn with_idle_advertising(self, change: impl FnOnce(&mut AdvSettings) -> Result<(), Error>) -> Result<(), Error> {
-        self.shared.state.lock(|cell| {
-            let mut state = cell.borrow_mut();
+        self.shared.state.lock(|state| {
             if state.adv_enabled {
                 return Err(Error::Disallowed);
             }

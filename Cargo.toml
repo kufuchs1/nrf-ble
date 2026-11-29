@@ -67,6 +67,7 @@ embassy-sync = { git = "https://github.com/embassy-rs/embassy", branch = "main" 
 embassy-time = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
 embassy-time-driver = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
 embassy-time-queue-utils = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+mutex-traits = { git = "https://github.com/tosc-rs/scoped-mutex", branch = "main" }
 p256 = { git = "https://github.com/RustCrypto/elliptic-curves", branch = "master" }
 primefield = { git = "https://github.com/RustCrypto/elliptic-curves", branch = "master" }
 primeorder = { git = "https://github.com/RustCrypto/elliptic-curves", branch = "master" }

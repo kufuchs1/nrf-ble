@@ -1,7 +1,7 @@
 //! One fresh encryption response prefetched while radio scheduling continues.
 
 use crate::{crypto, rng};
-use core::{cell::RefCell, ops::AsyncFnMut};
+use core::ops::AsyncFnMut;
 use embassy_sync::{
     blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
     signal::Signal,
@@ -23,14 +23,14 @@ impl Drop for Material {
 /// material.
 pub(super) struct Prefetch {
     /// Ready material is moved out once, never copied back into the slot.
-    ready:  Mutex<CriticalSectionRawMutex, RefCell<Option<Material>>>,
+    ready:  Mutex<CriticalSectionRawMutex, Option<Material>>,
     /// Taking the ready block requests exactly one replacement.
     refill: Signal<CriticalSectionRawMutex, ()>,
 }
 
 impl Prefetch {
     /// Starts empty: no prior connection's material can be inherited.
-    pub(super) const fn new() -> Self { Self { ready: Mutex::new(RefCell::new(None)), refill: Signal::new() } }
+    pub(super) const fn new() -> Self { Self { ready: Mutex::new(None), refill: Signal::new() } }
 
     /// Produces at most one spare response, yielding to the radio between
     /// bytes.
@@ -43,14 +43,14 @@ impl Prefetch {
             self.refill.reset();
             let mut material = Material([0; 12]);
             fill(&mut material.0).await;
-            self.ready.lock(|slot| *slot.borrow_mut() = Some(material));
+            self.ready.lock(|slot| *slot = Some(material));
             self.refill.wait().await;
         }
     }
 
     /// Takes ownership without waiting; an empty slot never starts hardware.
     pub(super) fn take(&self) -> Option<Material> {
-        let material = self.ready.lock(|slot| slot.borrow_mut().take());
+        let material = self.ready.lock(Option::take);
         if material.is_some() {
             self.refill.signal(());
         }

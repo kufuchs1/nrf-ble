@@ -12,7 +12,6 @@
 //! flash run while it is not.
 
 use crate::{clock::Clock, health, radio::Radio};
-use core::cell::Cell;
 use embassy_sync::{
     blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
     signal::Signal,
@@ -23,7 +22,7 @@ static READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// The flash owner finished or gave up its request.
 static RESUME: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// The request of the flash owner and whether the link layer is parked.
-static STATE: Mutex<CriticalSectionRawMutex, Cell<State>> = Mutex::new(Cell::new(State::IDLE));
+static STATE: Mutex<CriticalSectionRawMutex, State> = Mutex::new(State::IDLE);
 /// Wakes an idle link layer for a request.
 static WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
@@ -34,7 +33,7 @@ pub struct Guard;
 impl Drop for Guard {
     #[inline]
     fn drop(&mut self) {
-        STATE.lock(|state| state.set(State { requested: false, ..state.get() }));
+        STATE.lock(|state| state.requested = false);
         RESUME.signal(());
     }
 }
@@ -60,11 +59,11 @@ impl State {
 pub async fn acquire() -> Guard {
     // Created first, so a cancelled request is withdrawn as well.
     let guard = Guard;
-    STATE.lock(|state| state.set(State { requested: true, ..state.get() }));
+    STATE.lock(|state| state.requested = true);
     WAKE.signal(());
     loop {
         READY.reset();
-        if STATE.lock(|state| state.get().parked) {
+        if STATE.lock(|state| state.parked) {
             return guard;
         }
         READY.wait().await;
@@ -76,9 +75,8 @@ async fn park() {
     loop {
         RESUME.reset();
         let parked = STATE.lock(|state| {
-            let current = state.get();
-            state.set(State { parked: current.requested, ..current });
-            current.requested
+            state.parked = state.requested;
+            state.requested
         });
         if !parked {
             return;
@@ -91,7 +89,7 @@ async fn park() {
 /// Whether a flash owner waits for the link layer to park.
 #[inline]
 #[must_use = "a request has to be served"]
-pub fn pending() -> bool { STATE.lock(|state| state.get().requested) }
+pub fn pending() -> bool { STATE.lock(|state| state.requested) }
 
 /// Wakes an idle link layer when flash maintenance is requested.
 #[inline]
