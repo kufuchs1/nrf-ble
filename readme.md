@@ -614,9 +614,10 @@ LE 2M, the fast ramp-up and the TIMER1 turnarounds, as described above. What dif
 - **Errata:** the workarounds of nRF52832 anomalies 182 and 192, which write registers that the nRF52833 does not
   document, do not run. Of the nRF52833's errata on the link layer's peripherals, 78 (TIMER) is handled as on the
   nRF52832, 36 (CLOCK) and 66 (TEMP) are covered, and 225, the RSSI's dependence on the temperature by up to 3 dB
-  (4 dB above 85 °C), is not corrected. The chip module names the sources (nrfx's errata table, Nordic's and Zephyr's
-  code) and the errata whose subject is still to be read in Nordic's errata document, which could not be read for this
-  port.
+  (4 dB above 85 °C), is not corrected. The chip module names the sources (nrfx's errata table, Nordic's errata
+  document of Revision 2, Nordic's and Zephyr's code) and goes through every erratum with an nRF52833 branch in nrfx:
+  none concerns receiving or sending on LE 1M or LE 2M, nor the turnaround between them. 243 and 279 concern LE Coded,
+  whose workarounds are still to be checked for the feature `coded-phy`.
 - **Turnaround timing:** from Zephyr's `radio_nrf52833.h`: 40.9 µs from TXEN to the first bit on air on LE 1M and
   40.0 µs on LE 2M, and a receive chain of 9.4 µs on LE 1M and 5.0 µs on LE 2M. Against the nRF52832 only the answer on
   LE 1M to a packet received on LE 2M moves, 104 µs after the END event instead of 103 µs, and an extended advertising

@@ -17,9 +17,11 @@
 //!
 //! Which errata apply to the nRF52833 comes from Nordic's nrfx
 //! (`bsp/stable/mdk/nrf52/nrf52_erratas.h`, release v4.7.1), which lists each
-//! erratum for the chips and revisions it concerns; the titles come from
-//! Nordic's code that works around them, as Nordic's errata document for the
-//! nRF52833 could not be read for this port.
+//! erratum for the chips and revisions it concerns, and their subjects from
+//! Nordic's errata document for the nRF52833 (Revision 2, anomalies 20 to
+//! 279) and Nordic's code that works around them. None of them concerns
+//! receiving or sending on LE 1M or LE 2M, nor the turnaround between the
+//! two.
 //!
 //! - **182** ("RADIO: Fixes for anomalies #102, #106, and #107 do not take
 //!   effect", nrfx `system_nrf52.c`), **102**, **106** and **107**: nRF52832
@@ -43,24 +45,38 @@
 //! - **66** ("TEMP: Linearity specification not met with default settings",
 //!   nrfx `system_nrf52.c`): applies. embassy-nrf's `init` loads the TEMP
 //!   coefficients from FICR on every nRF52.
+//! - **20** (RTC registers invalid after the RTC was idle): applies.
+//!   embassy-nrf's `init` starts the low frequency clock and waits for it
+//!   before an RTC is used, as the workaround does.
 //! - **225** (the RSSI depends on the temperature; Nordic's 802.15.4 driver,
 //!   hal_nordic `nrf_802154_rssi.c`, corrects a sample by +3 dB at -30 °C or
 //!   below down to -3 dB at 85 °C, and -4 dB above): applies, not corrected.
 //!   Zephyr's Bluetooth controller does not correct it either; the power
 //!   control's 12 dB between stepping down and up absorbs a few dB, and
 //!   `Link::rssi` reports the uncorrected value.
+//! - The radio's others: **228** (no interrupt for the SYNC event, which the
+//!   link layer does not take), **245** (a wrong CRC with `SKIPADDR` set to
+//!   include the address; `Radio::new` writes `Skip`), **248** (`DTX` of
+//!   MODECNF0 read back; [`super::fast_ramp_up`] writes it and only `RU` is
+//!   read), **258** and **263** (PHYEND and the CCM with direction finding,
+//!   which the link layer does not use), **267** (the 802.15.4 energy
+//!   detection) and **243** and **279** (LE Coded alone, which only the feature
+//!   `coded-phy` uses; their workarounds are still to be checked for it).
+//!   Configuration **255** is for an external front-end module, which the link
+//!   layer does not drive.
+//! - **87** (the CPU woken from System ON Idle after the FPU was used): the
+//!   link layer does no float arithmetic, which Clippy's `float_arithmetic`
+//!   denies, so it leaves no FPU exception pending.
 //! - Outside the link layer: the other errata with an nRF52833 branch in nrfx
 //!   concern peripherals this crate does not use, according to nrfx's
-//!   `doc/errata.dox` and the code that works around them: I2S (55, 194, 196),
-//!   GPIO and GPIOTE (173, 210), TWIM (219), SAADC (212, 237, 241), NFCT (190,
-//!   218), USBD (187, 211, 223), NVMC (233), RESETREAS (136) and the system
-//!   (246).
-//! - Open: the errata with an nRF52833 branch in nrfx whose subject the sources
-//!   above do not name, 20, 87, 170, 176, 183, 184, 228, 236 (first revision
-//!   only), 243, 245, 248, 250, 251, 252, 258, 259, 263, 266, 267, 268 and 271
-//!   (20, 87, 176, 183, 245, 252 and 266 also concern the nRF52832). Whether
-//!   one of them touches RADIO, TIMER, RTC, CLOCK, PPI or CCM is to be read in
-//!   Nordic's errata document.
+//!   `doc/errata.dox`, the errata document and the code that works around them:
+//!   I2S (55, 170, 194, 196), GPIO and GPIOTE (173, 210), TWIM (219), PWM
+//!   (183), SAADC (212, 237, 241, 252, 266), NFCT (190, 218), USBD (187, 211,
+//!   223, 268), SPIS (271), NVMC (233), the debugger's access to the flash
+//!   (176, 184, 251), RESETREAS (136) and the system (246, which the firmware
+//!   works around).
+//! - Not in the errata document of Revision 2: 236, which nrfx has for the
+//!   first revision alone, and 250 and 259, which nrfx lists for the nRF52833.
 
 use crate::radio::Phy;
 use embassy_nrf::pac::RADIO;
