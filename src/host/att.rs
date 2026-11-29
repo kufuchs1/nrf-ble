@@ -93,7 +93,9 @@
 //! makes, as after a firmware update with another table. The engine marks
 //! that client change-unaware once the link is encrypted with the bond's key
 //! ([`Server::set_change_unaware`]); it becomes change-aware when it confirms
-//! the Service Changed indication. With the feature `eatt`, a change-unaware
+//! the Service Changed indication, but for a client with Robust Caching
+//! while an enhanced bearer is open ([`Server::confirm_service_changed`]).
+//! With the feature `eatt`, a change-unaware
 //! client that set Robust Caching (bit 0 of its Client Supported Features)
 //! gets Database Out Of Sync (0x12) for each request that names attribute
 //! handles, as Zephyr's ATT server answers it: Read, Read Blob, Read Multiple
@@ -383,7 +385,7 @@ impl Server {
     /// part G, section 2.5.2.1): true on a new link, false for a bonded
     /// client whose bond keeps another layout ([`Self::set_change_unaware`])
     /// until it confirms the Service Changed indication
-    /// ([`Self::set_change_aware`]) or, with Robust Caching, until it
+    /// ([`Self::confirm_service_changed`]) or, with Robust Caching, until it
     /// reads the Database Hash, or gets Database Out Of Sync on the fixed
     /// channel as its only bearer, and then sends another request.
     #[inline]
@@ -396,6 +398,25 @@ impl Server {
     #[inline]
     #[must_use = "the features are only read"]
     pub const fn client_features(&self) -> u8 { self.client_features }
+
+    /// Takes the client's confirmation of the Service Changed indication,
+    /// which makes it change-aware (Core specification, volume 3, part G,
+    /// section 2.5.2.1) where it uses the fixed channel alone. A client that
+    /// set Robust Caching while an enhanced bearer is open
+    /// ([`Self::set_enhanced_open`]) stays change-unaware until it reads the
+    /// Database Hash, as Zephyr's `sc_indicate_rsp` counts the confirmation
+    /// only with `bt_att_fixed_chan_only`: a request on the bearer that the
+    /// client sent before it learned of the change would otherwise run
+    /// against the new table. Returns whether the client is change-aware.
+    #[inline]
+    pub const fn confirm_service_changed(&mut self) -> bool {
+        #[cfg(feature = "eatt")]
+        if self.client_features & ROBUST_CACHING != 0 && self.caching.enhanced_open {
+            return false;
+        }
+        self.set_aware();
+        true
+    }
 
     /// Answers an Exchange MTU Request: always [`ATT_MAX`].
     const fn exchange_mtu(params: &[u8], out: &mut [u8]) -> Answer {
@@ -936,8 +957,8 @@ impl Server {
         }
     }
 
-    /// Notes that the client is change-aware: it confirmed the Service
-    /// Changed indication, or a pairing on the link made a new bond.
+    /// Notes that the client is change-aware: a pairing on the link made a
+    /// new bond.
     #[inline]
     pub const fn set_change_aware(&mut self) { self.set_aware(); }
 

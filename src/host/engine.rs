@@ -681,8 +681,11 @@ impl Engine {
             && confirmed.service_changed == Indication::Sent
         {
             confirmed.service_changed = Indication::Idle;
-            self.att.set_change_aware();
-            self.learn_layout();
+            #[cfg(feature = "eatt")]
+            self.att.set_enhanced_open(BearerId::all().any(|bearer| self.ecfc.is_open(bearer)));
+            if self.att.confirm_service_changed() {
+                self.learn_layout();
+            }
         }
         if pdu.first().is_some_and(|&opcode| att::is_request(opcode)) && self.slot(slot).is_some() {
             // A client waits for each response before its next request on

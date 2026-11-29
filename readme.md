@@ -121,8 +121,9 @@ encrypted with the bond's key and the bond keeps another layout than the table's
   characteristic declarations or the whole range), and its Write Commands are ignored, as in Zephyr; discovery by
   group, Find Information and the Database Hash's read over the whole range, as BlueZ makes it, are served.
 
-The client becomes change-aware when it confirms the indication or, with Robust Caching, when it read the Database
-Hash or got the error on the fixed channel alone and then sends another request. The bond then records the table's
+The client becomes change-aware when it confirms the indication, which counts for a client with Robust Caching only
+while no enhanced bearer is open, as in Zephyr, or, with Robust Caching, when it read the Database Hash or got the
+error on the fixed channel alone and then sends another request. The bond then records the table's
 layout and `ConnEvent::BondUpdated` hands it to the firmware to store. A bond made under a table without Service
 Changed is taken as change-unaware, its subscriptions moved to the places the new descriptor gives them
 (`Bond::for_table`), so existing bonds keep working. BlueZ also reads the Database Hash on each reconnection and

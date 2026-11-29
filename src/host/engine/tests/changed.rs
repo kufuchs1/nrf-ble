@@ -253,3 +253,53 @@ fn without_robust_caching_a_change_unaware_client_is_served() {
     assert_eq!(att_pdus(&drain(&mut engine, 4, at(20))), [[0x0B, 90]]);
     assert_eq!(engine.take_event(epoch), None, "still change-unaware");
 }
+
+/// A client with Robust Caching that confirms the Service Changed
+/// indication on the fixed channel while an enhanced bearer is open stays
+/// change-unaware, as Zephyr counts the confirmation only for a client on
+/// the fixed channel alone: a request on the bearer still gets Database Out
+/// Of Sync, and the bond keeps its old layout, until the client reads the
+/// Database Hash.
+#[cfg(feature = "eatt")]
+#[test]
+fn the_confirmation_leaves_a_robust_caching_client_with_a_bearer_open_change_unaware() {
+    use super::sim::{Kernel, On, Sim};
+    let mut sim = Sim::reconnect(Engine::new(&DB, example::CONFIG), bond(true, 0x03, true), Kernel::linux());
+    sim.encrypt();
+    assert!(sim.kernel.notifications.iter().any(|entry| entry.0 == On::Fixed && entry.1.as_slice() == INDICATION));
+    sim.kernel.connect_eatt(2);
+    sim.pump();
+    let bearers = sim.kernel.bearers();
+    let bearer = *assert_some!(bearers.first());
+    let now = sim.at();
+    receive_as(&mut sim.engine, &mut sim.device, 4, &[0x1E], true, now);
+    sim.pump();
+    sim.kernel.request_on(On::Chan(bearer), &read_battery());
+    sim.pump();
+    let [handle0, handle1] = BATTERY.handle().to_le_bytes();
+    let refused = assert_some!(sim.kernel.responses.last());
+    assert_eq!((refused.0, refused.2.clone()), (On::Chan(bearer), vec![0x01, 0x0A, handle0, handle1, 0x12]));
+    assert!(!assert_some!(sim.engine.bond()).layout_known(&DB));
+    // Reading the hash makes it change-aware at its next request.
+    sim.kernel.request_on(On::Chan(bearer), &[0x08, 0x01, 0x00, 0xFF, 0xFF, 0x2A, 0x2B]);
+    sim.pump();
+    sim.kernel.request_on(On::Chan(bearer), &read_battery());
+    sim.pump();
+    let served = assert_some!(sim.kernel.responses.last());
+    assert_eq!((served.0, served.2.clone()), (On::Chan(bearer), vec![0x0B, 90]));
+    assert!(assert_some!(sim.engine.bond()).layout_known(&DB));
+}
+
+/// Without an enhanced bearer the confirmation makes a client with Robust
+/// Caching change-aware.
+#[cfg(feature = "eatt")]
+#[test]
+fn the_confirmation_on_the_only_bearer_makes_a_robust_caching_client_change_aware() {
+    let mut device = Device(9);
+    let (mut engine, epoch) = reconnect(bond(true, 0x03, true));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(10))), [INDICATION]);
+    receive_as(&mut engine, &mut device, 4, &[0x1E], true, at(20));
+    assert!(updated(&mut engine, epoch).layout_known(&DB));
+    receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(30));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(30))), [[0x0B, 90]]);
+}
