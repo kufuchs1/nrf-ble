@@ -360,6 +360,11 @@ pub struct Stats {
     /// Receptions the radio wrote into a TX slot, past the longest PDU it
     /// holds: the radio pointed at the slot when a reception started.
     pub slot_overruns:     u32,
+    /// Answers with different PHYs per direction that were not sent: their
+    /// start from TIMER0, within the interframe space after the central's
+    /// packet, had passed once they were in place. The central sends its
+    /// packet again.
+    pub unsent:            u32,
 }
 
 impl Stats {
@@ -368,7 +373,7 @@ impl Stats {
     #[inline]
     pub fn log_answers(&self, label: defmt::Str) {
         info!(
-            "{=istr}: {} retx ({} with ack), {} acked ({} data), {} late ({} on ack), answer max {} us (ack {} us), {} fallback, prepare max {} us, setup max {} us",
+            "{=istr}: {} retx ({} with ack), {} acked ({} data), {} late ({} on ack), {} unsent, answer max {} us (ack {} us), {} fallback, prepare max {} us, setup max {} us",
             label,
             self.retx,
             self.retx_with_ack,
@@ -376,6 +381,7 @@ impl Stats {
             self.acked_data,
             self.late_ack.wrapping_add(self.late_noack),
             self.late_ack,
+            self.unsent,
             self.answer_us_max,
             self.answer_ack_us_max,
             self.fallback,
@@ -1789,20 +1795,22 @@ impl Connection {
                     radio.wait_disabled();
                     radio.set_phy(self.tx_phy);
                     #[cfg(not(feature = "coded-phy"))]
-                    if !clock.transmit_at(clock.end_time().after(Micros(self.tx_phy.response_offset_us(self.phy)))) {
-                        crypto::disarm();
-                        self.abort = Some(ERROR_HARDWARE_FAILURE);
-                        return None;
-                    }
+                    let received = self.phy;
                     // On LE Coded the receive chain's delay depends on the
                     // coding the central chose for its packet.
                     #[cfg(feature = "coded-phy")]
-                    if !clock.transmit_at(
-                        clock.end_time().after(Micros(self.tx_phy.response_offset_us(radio.received(self.phy)))),
-                    ) {
+                    let received = radio.received(self.phy);
+                    if !clock.transmit_at(clock.end_time().after(Micros(self.tx_phy.response_offset_us(received)))) {
+                        // The start passed while the answer was put in
+                        // place. A start that raced the check may have
+                        // enabled the radio, which stops here; the central's
+                        // packet was heard and sets the anchor.
+                        clock.cancel_start();
+                        radio.disable();
                         crypto::disarm();
-                        self.abort = Some(ERROR_HARDWARE_FAILURE);
-                        return None;
+                        self.stop_decryption();
+                        self.unsent_answer();
+                        return Some(anchor);
                     }
                 }
             } else {
@@ -2912,7 +2920,7 @@ impl Connection {
             self.drift.1.0
         );
         info!(
-            "10 s: {} retx ({} with ack), {} acked ({} data), {} late ({} on ack), answer max {} us (ack {} us), {} fallback, prepare max {} us",
+            "10 s: {} retx ({} with ack), {} acked ({} data), {} late ({} on ack), {} unsent, answer max {} us (ack {} us), {} fallback, prepare max {} us",
             self.stats.retx.wrapping_sub(last.retx),
             self.stats.retx_with_ack.wrapping_sub(last.retx_with_ack),
             self.stats.acked.wrapping_sub(last.acked),
@@ -2922,6 +2930,7 @@ impl Connection {
                 .wrapping_add(self.stats.late_noack)
                 .wrapping_sub(last.late_ack.wrapping_add(last.late_noack)),
             self.stats.late_ack.wrapping_sub(last.late_ack),
+            self.stats.unsent.wrapping_sub(last.unsent),
             self.peaks.answer.0,
             self.peaks.answer_ack.0,
             self.stats.fallback.wrapping_sub(last.fallback),
@@ -3545,6 +3554,18 @@ impl Connection {
             Some(phy) => now.min(payload_within(phy, self.length.tx_time(time_floor(phy)), octets, mic)),
             None => now,
         }
+    }
+
+    /// Counts an answer that was not sent, as its start from TIMER0 with
+    /// different PHYs per direction had passed once it was in place. The
+    /// link goes on as after an answer lost on the air: the central sends
+    /// its packet again and gets our PDU again. Its next packet does not
+    /// acknowledge ours, which, as after a late answer, is a loss of ours
+    /// and not of the path, for the power control.
+    #[cfg(feature = "_nrf52")]
+    const fn unsent_answer(&mut self) {
+        self.late_answer = true;
+        self.stats.unsent = self.stats.unsent.wrapping_add(1);
     }
 
     /// Sleeps until an access address arrives or `deadline` passes, woken by

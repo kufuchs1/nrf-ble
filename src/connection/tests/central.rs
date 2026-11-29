@@ -633,6 +633,34 @@ fn a_loss_after_a_late_answer_is_not_the_path() {
     assert!(!link.late_answer);
 }
 
+/// An answer whose start from TIMER0 passed, with different PHYs per
+/// direction, is not sent and keeps the link: the central sends its packet
+/// again, which does not acknowledge ours, and that loss is ours, not the
+/// path's, so the power stays.
+#[cfg(feature = "_nrf52")]
+#[test]
+fn an_unsent_answer_keeps_the_link_and_the_power() {
+    let shared = Shared::new();
+    let mut link = connection();
+    link.establishment_deadline = None;
+    link.start_slots(&shared);
+    link.prepare_room(&shared);
+    let level = for_phy_mut(&mut link.power, link.tx_phy).level();
+    let packet = Some((Llid::Continuation.bits() | NESN, 0, true));
+    let first = assert_some!(link.decide(packet, At(1000), true, &shared));
+    link.after_answer(first, &PacketBuffer::ZERO, (None, false, Micros(0)), &shared);
+    link.unsent_answer();
+    assert_eq!(link.abort, None);
+    assert!(link.ended(At(1000)).is_none());
+    assert_eq!(link.stats.unsent, 1);
+    // The central sends its packet again, as it heard nothing.
+    let again = assert_some!(link.decide(packet, At(2000), true, &shared));
+    assert!(again.duplicate && again.nacked);
+    link.after_answer(again, &PacketBuffer::ZERO, (None, false, Micros(0)), &shared);
+    assert_eq!(for_phy_mut(&mut link.power, link.tx_phy).level(), level);
+    assert_eq!(link.abort, None);
+}
+
 /// The signal strength read with a late answer may be our own packet's:
 /// the power control and the receiver's counts take only that of an answer
 /// in place before the radio started sending.

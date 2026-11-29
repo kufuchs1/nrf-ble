@@ -707,8 +707,8 @@ a central that supports it (BlueZ with a Bluetooth 5 controller that has LE Code
 - the interframe space of our answers to packets sent with S=8 and with S=2, 150 ± 2 µs, which tests the ready time,
   both receive chains (S=2's 24.6 or 19.6 µs) and the END event's place relative to TERM2;
 - the access address event's time after a coded packet's start, 376 µs, against the anchor and the receive windows;
-- the CPU's time from END until TIMER0 is armed, within 78 µs (a late one ends the link with 0x03, Hardware Failure),
-  in the 10 s report's answer times;
+- the CPU's time from END until TIMER0 is armed, within 78 µs (a late answer is not sent and counted as `unsent`, and
+  the central sends its packet again), in the 10 s report's answer times;
 - decryption of packets sent with S=2 (RATEBOOST to RATEOVERRIDE) and with S=8, without MIC failures, and the
   seal at 2 Mbit/s;
 - reception of S=8 packets in the mode of S=2 (the advertiser's listen), and the `AUX_CONNECT_RSP`'s timing and the
@@ -771,8 +771,10 @@ nrf-pac's build script with "Multiple nrfxx Cargo features enabled", as both chi
   previous PDU with its previous flags (see [What it does](#what-it-does)). The answer takes about 400 to 600 cycles
   from the start of `Connection::respond` to the packet pointer, and about 100 more from the wake-up at the END
   (emulated on an nRF51 firmware's release build). The 10 s report and the end of each link log its counters: `R retx (A
-  with ack), K acked (D data), L late (La on ack), answer max X us (ack Y us), F fallback, prepare max P us, setup max S
-  us`, where `late` counts answers in place only after the radio started sending, `answer max` the time from the END
+  with ack), K acked (D data), L late (La on ack), U unsent, answer max X us (ack Y us), F fallback, prepare max P us,
+  setup max S us`, where `late` counts answers in place only after the radio started sending, `unsent` on the nRF52
+  chips the answers with different PHYs per direction whose start from TIMER0 had passed once they were in place,
+  which are not sent, so that the central sends its packet again, `answer max` the time from the END
   until the answer was in place, `retx with ack` the central's retransmissions that acknowledged ours, which also follow
   late answers without an acknowledgement (`late` less `on ack`), as those sent our PDU with its previous flags, so that
   only a count beyond those points to an answer the central did not take, such as an echo of its packet, `prepare max`
