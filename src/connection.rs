@@ -2034,20 +2034,22 @@ impl Connection {
     fn handle_control(&mut self, payload: &[u8], encrypted: bool) {
         let Some((&code, params)) = payload.split_first() else { return };
         // While encryption starts or pauses, the central may only take the
-        // procedure on or end the link (`Phase::control_rule`).
+        // procedure on, end the link (`Phase::control_rule`) or reject a
+        // procedure of ours that runs.
         let (allowed, can_answer) = self.encryption.phase.control_rule(code);
-        if !allowed {
-            self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+        if !allowed && !self.rejects_ours(code, params) {
+            self.refuse();
             return;
         }
         if control_len(code).is_some_and(|len| params.len() != len) {
             // A PDU of the wrong length counts as one this side does not
             // know, as in other controllers, unless an answer would get
-            // in the way of a running encryption procedure.
+            // in the way of a running encryption procedure: there it is as
+            // unexpected as any other.
             if can_answer {
                 self.enqueue(Llid::Control, &[OP_UNKNOWN_RSP, code]);
             } else {
-                self.abort = Some(ERROR_INVALID_PARAMETERS);
+                self.refuse();
             }
             return;
         }
@@ -2111,7 +2113,7 @@ impl Connection {
             OP_ENC_REQ => {
                 let refresh = self.encryption.phase == Phase::Paused;
                 if !refresh && self.encryption.phase != Phase::Plain {
-                    self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+                    self.refuse();
                     return;
                 }
                 self.encryption.procedure = if refresh { Procedure::Refresh } else { Procedure::First };
@@ -2124,7 +2126,7 @@ impl Connection {
             },
             OP_START_ENC_RSP => {
                 if !encrypted || self.encryption.phase != Phase::AwaitingStartResponse {
-                    self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+                    self.refuse();
                     return;
                 }
                 self.encryption.phase = Phase::Encrypted;
@@ -2136,7 +2138,7 @@ impl Connection {
             },
             OP_PAUSE_ENC_REQ => {
                 if !encrypted || self.encryption.phase != Phase::Encrypted {
-                    self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+                    self.refuse();
                     return;
                 }
                 self.procedure_deadline = Some(self.last_valid.after(PROCEDURE_TIMEOUT_US));
@@ -2145,7 +2147,7 @@ impl Connection {
             },
             OP_PAUSE_ENC_RSP => {
                 if encrypted || self.encryption.phase != Phase::AwaitingPauseResponse {
-                    self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+                    self.refuse();
                     return;
                 }
                 // PDUs prepared from now on stay plain. Only an empty PDU can
@@ -2896,6 +2898,40 @@ impl Connection {
     fn publish_event(&self, clock: &Clock<'_>, start: At, shared: &Shared) {
         let ahead = start.offset_from(clock.now());
         shared.set_next_event(embassy_time::Instant::now(), ahead, queue_lead(clock.crystal().lead), self.interval);
+    }
+
+    /// Ends the link for a control PDU of the central that is not allowed
+    /// now. While an encryption procedure runs, from the central's
+    /// `LL_ENC_REQ` or `LL_PAUSE_ENC_REQ` on, any unexpected PDU ends it as a
+    /// MIC failure (0x3D, Core, Vol 6, Part B, 5.1.3.1 and 5.1.3.2), as data
+    /// does there ([`Self::classify`]) and as Zephyr's `llcp_rp_enc_rx` does;
+    /// otherwise as not allowed (0x24).
+    const fn refuse(&mut self) {
+        self.abort = Some(if self.encryption.phase.is_idle() { ERROR_PDU_NOT_ALLOWED } else { ERROR_MIC_FAILURE });
+    }
+
+    /// Whether the control PDU `code` with `params` rejects a procedure of
+    /// ours that runs: an `LL_REJECT_EXT_IND` naming its request, or an
+    /// `LL_REJECT_IND`, which can only answer a connection parameter
+    /// request ([`Self::handle_rejection`]). The central may send either
+    /// while it starts or pauses encryption (Core, Vol 6, Part B, 5.1.3.1),
+    /// for a request of ours that crossed its own, and Zephyr hands a
+    /// rejection to the local procedure then (`ull_cp_rx`). Nothing answers
+    /// it, so no PDU goes in front of the encryption procedure's.
+    const fn rejects_ours(&self, code: u8, params: &[u8]) -> bool {
+        let opcode = match (code, params) {
+            (OP_REJECT_EXT_IND, &[opcode, _]) => opcode,
+            (OP_REJECT_IND, &[_]) => OP_CONNECTION_PARAM_REQ,
+            _ => return false,
+        };
+        match opcode {
+            OP_CONNECTION_PARAM_REQ => self.param_request.is_some(),
+            OP_LENGTH_REQ => matches!(self.length_request, Request::Requested(_)),
+            OP_PERIPHERAL_FEATURE_REQ => matches!(self.features_request, Request::Requested(_)),
+            OP_PHY_REQ => matches!(self.phy_request, Request::Requested(_)),
+            OP_PING_REQ => self.ping_request.is_some(),
+            _ => false,
+        }
     }
 
     /// Logs the counters since the last call and tells the host the link's

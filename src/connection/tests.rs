@@ -292,7 +292,7 @@ fn start_response_requires_an_encrypted_received_packet() {
     link.encryption.phase = Phase::AwaitingStartResponse;
     link.handle_control(&[OP_START_ENC_RSP], false);
     assert!(link.encryption.phase == Phase::AwaitingStartResponse);
-    assert_eq!(link.abort, Some(ERROR_PDU_NOT_ALLOWED));
+    assert_eq!(link.abort, Some(ERROR_MIC_FAILURE));
 }
 
 #[test]
@@ -314,7 +314,10 @@ fn repeated_encryption_requests_cannot_reset_session_state() {
         link.encryption.phase = phase;
         link.encryption.rx_counter = 42;
         link.handle_control(&[OP_ENC_REQ; 23], true);
-        assert_eq!(link.abort, Some(ERROR_PDU_NOT_ALLOWED));
+        // On an encrypted link as not allowed, during a start as unexpected
+        // there.
+        let error = if phase == Phase::Encrypted { ERROR_PDU_NOT_ALLOWED } else { ERROR_MIC_FAILURE };
+        assert_eq!(link.abort, Some(error));
         assert_eq!(link.encryption.rx_counter, 42);
     }
 }
@@ -445,7 +448,7 @@ fn controls_require_exact_lengths_and_valid_parameters() {
     let mut link = connection();
     link.encryption.phase = Phase::Starting;
     link.handle_control(&[OP_START_ENC_RSP, 0], false);
-    assert_eq!(link.abort, Some(ERROR_INVALID_PARAMETERS));
+    assert_eq!(link.abort, Some(ERROR_MIC_FAILURE));
     assert!(link.queue.is_empty());
     link = connection();
     link.handle_control(&[OP_CHANNEL_MAP_IND, 0, 0, 0, 0, 0, 6, 0], false);
@@ -554,7 +557,7 @@ fn central_controls_other_than_finishing_are_refused_while_encryption_starts() {
             let mut link = connection();
             link.encryption.phase = phase;
             link.handle_control(payload, phase.rx_on());
-            assert_eq!(link.abort, Some(ERROR_PDU_NOT_ALLOWED));
+            assert_eq!(link.abort, Some(ERROR_MIC_FAILURE));
             assert!(link.queue.is_empty());
         }
         let mut link = connection();
@@ -817,8 +820,65 @@ fn a_pause_needs_an_encrypted_request_and_a_plain_answer() {
     link = encrypted();
     link.encryption.phase = Phase::AwaitingPauseResponse;
     link.handle_control(&[OP_PAUSE_ENC_RSP], true);
-    assert_eq!(link.abort, Some(ERROR_PDU_NOT_ALLOWED));
+    assert_eq!(link.abort, Some(ERROR_MIC_FAILURE));
     assert!(link.encryption.phase == Phase::AwaitingPauseResponse);
+}
+
+/// While encryption starts or pauses, the central may reject a procedure of
+/// ours that crossed its request (Core, Vol 6, Part B, 5.1.3.1): the
+/// rejection ends our procedure, nothing answers it, and the link and the
+/// encryption procedure go on. A rejection of a procedure that does not run
+/// is as unexpected as any other PDU there and ends the link with a MIC
+/// failure.
+#[test]
+fn a_rejection_of_our_procedure_is_taken_while_encryption_starts_or_pauses() {
+    let lookup = KeyLookup { ediv: [0; 2], rand: [0; 8] };
+    let phases = [
+        Phase::AwaitingEntropy(lookup),
+        Phase::AwaitingKey(lookup, true),
+        Phase::Starting,
+        Phase::AwaitingStartResponse,
+        Phase::Pausing,
+        Phase::AwaitingPauseResponse,
+        Phase::Paused,
+    ];
+    for phase in phases {
+        // Our parameter request, rejected either way.
+        for rejection in [&[OP_REJECT_EXT_IND, OP_CONNECTION_PARAM_REQ, 0x3B][..], &[OP_REJECT_IND, 0x3B][..]] {
+            let mut requested = connection();
+            requested.encryption.phase = phase;
+            requested.param_request = Some(At(1_000_000));
+            requested.handle_control(rejection, phase.rx_on());
+            assert_eq!(requested.abort, None);
+            assert!(requested.queue.is_empty());
+            assert!(requested.encryption.phase == phase);
+            assert_eq!((requested.param_request, requested.param_status), (None, Some(0x3B)));
+        }
+        // Our PHY and feature requests.
+        let mut link = connection();
+        link.encryption.phase = phase;
+        link.phy_request = Request::Requested(At(1_000_000));
+        link.features_request = Request::Requested(At(1_000_000));
+        link.handle_control(&[OP_REJECT_EXT_IND, OP_PHY_REQ, 0x1A], phase.rx_on());
+        link.handle_control(&[OP_REJECT_EXT_IND, OP_PERIPHERAL_FEATURE_REQ, 0x1A], phase.rx_on());
+        assert_eq!(link.abort, None);
+        assert!(link.queue.is_empty());
+        assert!(link.phy_request == Request::Done && link.features_request == Request::Done);
+        // A rejection of nothing that runs, or of the wrong length.
+        for (running, rejection) in [
+            (false, &[OP_REJECT_EXT_IND, OP_PHY_REQ, 0x1A][..]),
+            (false, &[OP_REJECT_IND, 0x3B][..]),
+            (true, &[OP_REJECT_EXT_IND, OP_CONNECTION_PARAM_REQ][..]),
+            (true, &[OP_REJECT_EXT_IND, OP_CONNECTION_PARAM_RSP, 0x3B][..]),
+        ] {
+            let mut stray = connection();
+            stray.encryption.phase = phase;
+            stray.param_request = running.then_some(At(1_000_000));
+            stray.handle_control(rejection, phase.rx_on());
+            assert_eq!(stray.abort, Some(ERROR_MIC_FAILURE));
+            assert_eq!(stray.param_request.is_some(), running);
+        }
+    }
 }
 
 #[test]
@@ -826,7 +886,7 @@ fn while_paused_only_a_new_encryption_request_or_termination_is_accepted() {
     let mut link = encrypted();
     link.encryption.phase = Phase::Paused;
     link.handle_control(&[OP_FEATURE_REQ, 0, 0, 0, 0, 0, 0, 0, 0], false);
-    assert_eq!(link.abort, Some(ERROR_PDU_NOT_ALLOWED));
+    assert_eq!(link.abort, Some(ERROR_MIC_FAILURE));
 }
 
 #[cfg(feature = "_nrf52")]
@@ -1723,7 +1783,7 @@ fn while_the_host_looks_up_the_key_only_a_termination_is_accepted() {
             updated.encryption.procedure = procedure;
             updated.encryption.phase = Phase::AwaitingKey(lookup, requested);
             updated.handle_control(&update_to(24), false);
-            assert_eq!(updated.abort, Some(ERROR_PDU_NOT_ALLOWED));
+            assert_eq!(updated.abort, Some(ERROR_MIC_FAILURE));
             assert!(updated.param_update.is_none());
             assert!(updated.queue.is_empty());
             // Other PDUs alike, unknown ones and those of a wrong length too:
@@ -1732,7 +1792,7 @@ fn while_the_host_looks_up_the_key_only_a_termination_is_accepted() {
                 let mut refused = connection();
                 refused.encryption.phase = Phase::AwaitingKey(lookup, requested);
                 refused.handle_control(payload, false);
-                assert!(refused.abort.is_some());
+                assert_eq!(refused.abort, Some(ERROR_MIC_FAILURE));
                 assert!(refused.queue.is_empty());
             }
             // The central may end the link.
@@ -1819,13 +1879,13 @@ fn a_control_pdu_longer_than_27_octets_is_answered_after_its_acknowledgement() {
         assert!(link.central_features.is_none() && link.remote_request.is_none() && link.terminated.is_none());
     }
     // While encryption pauses, where an answer would get in the way: a PDU
-    // the procedure allows ends the link as one of the wrong length, any
-    // other as not allowed.
-    for (opcode, error) in [(OP_ENC_REQ, ERROR_INVALID_PARAMETERS), (OP_PING_REQ, ERROR_PDU_NOT_ALLOWED)] {
+    // the procedure allows but of the wrong length, and any other, are
+    // unexpected there and end the link as a MIC failure.
+    for opcode in [OP_ENC_REQ, OP_PING_REQ] {
         let mut link = connection();
         link.encryption.phase = Phase::Paused;
         receive_long_control(&mut link, opcode, &shared);
-        assert_eq!(link.abort, Some(error));
+        assert_eq!(link.abort, Some(ERROR_MIC_FAILURE));
         assert!(link.queue.is_empty());
         assert!(link.encryption.phase == Phase::Paused);
     }

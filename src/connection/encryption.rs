@@ -73,8 +73,10 @@ impl Phase {
     /// the wrong length may be answered as unknown. While encryption starts
     /// or pauses, the central may only take the procedure on or end the link
     /// (Core, Vol 6, Part B, 5.1.3), for the first start as for a key
-    /// refresh, also while the host looks up the key. Any other answer would
-    /// be queued in front of the next step.
+    /// refresh, also while the host looks up the key, or reject a procedure
+    /// of ours, which the connection checks against its own procedures
+    /// (`Connection::rejects_ours`). Any other answer would be queued in
+    /// front of the next step.
     pub(super) const fn control_rule(self, code: u8) -> (bool, bool) {
         match self {
             Self::AwaitingEntropy(_) | Self::AwaitingKey(..) => (code == OP_TERMINATE_IND, false),
