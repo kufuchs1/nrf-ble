@@ -536,6 +536,8 @@ impl<'peripherals> Radio<'peripherals> {
         #[cfg(feature = "_nrf52")] ppi: Ppi<'peripherals>,
         rng: Peri<'peripherals, RNG>,
     ) -> Self {
+        #[cfg(feature = "defmt")]
+        chip::log_identity();
         sleep::enable();
         REGS.power().write(|w| w.set_power(true));
         chip::radio_trim();
@@ -687,7 +689,7 @@ impl<'peripherals> Radio<'peripherals> {
     /// Measures the signal strength on the channel now, in -dBm, while the
     /// radio receives without an access address: the energy a reception that
     /// timed out found, for the log. Polls the measurement's end at most
-    /// [`RSSI_POLLS`] times; it takes about 0.25 us.
+    /// `RSSI_POLLS` times, 200; it takes about 0.25 us.
     #[inline]
     #[must_use = "the signal strength is only measured"]
     pub fn sample_rssi(&mut self) -> Option<u8> {

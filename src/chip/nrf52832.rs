@@ -21,6 +21,11 @@ pub const LEVELS_DBM: [i8; 8] = [-20, -16, -12, -8, -4, 0, 3, 4];
 /// after a time the chip fixes.
 pub const HFXO_DEBOUNCE: Option<(usize, u32)> = None;
 
+/// Logs nothing more at boot: the nRF52832 has neither the nRF52833's
+/// debounce register nor its anomaly 246.
+#[cfg(feature = "defmt")]
+pub const fn log_registers() {}
+
 /// Time in ns from RXEN until the receiver is ready on `phy`, with the fast
 /// ramp-up: 40 us on LE 1M and LE 2M, the fast ramp-up of the product
 /// specification. Zephyr's `radio_nrf52832.h` has 40.3 us on both

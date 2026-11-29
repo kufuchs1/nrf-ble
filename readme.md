@@ -814,6 +814,11 @@ its `DEFMT_LOG`.
 
 The radio's logs tell a receiver that is not ready in time from losses on the air and from a peer that sent nothing:
 
+- **Boot:** `Radio::new` logs `nrf-ble <commit>: part, variant, package`, the commit of this crate the firmware was
+  built with (`git describe --always --dirty` in the crate's directory, through a local path or Cargo's checkout of the
+  git dependency; `unknown` without git) and the chip from FICR, and on the nRF52833 `HFXODEBOUNCE` and the register
+  of the firmware's workaround for anomaly 246 (2 once it ran).
+
 - **Extended advertising:** after a request's access address, or every 128 listens, `aux 2M: L listens, A address,
   C crc errors, P not a request (header), R refused (V with valid parameters), D late, T timeouts, N not ready; ready
   min..max us, address min..max us after the end, rssi heard, at timeout, state`. Each listen for an

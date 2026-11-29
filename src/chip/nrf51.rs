@@ -175,6 +175,14 @@ pub fn disable_channel(channel: usize) {
 #[must_use = "the time is only computed"]
 pub const fn rx_ready_ns(_phy: Phy) -> u32 { RX_READY_NS }
 
+/// Logs, once at boot, the commit of the link layer the firmware was built
+/// with (`NRF_BLE_COMMIT`, which the build script takes from git) and the
+/// chip's configuration from FICR.
+#[cfg(feature = "defmt")]
+pub fn log_identity() {
+    info!("nrf-ble {=str}: CONFIGID {=u32:#010x}", env!("NRF_BLE_COMMIT"), FICR.configid().read().0);
+}
+
 /// Nothing to set: the nRF51 has no HFXO debounce register.
 #[inline]
 pub const fn crystal_debounce() {}

@@ -56,6 +56,8 @@ use crate::{
     radio::{LENGTH_BITS, Phy},
 };
 use core::ptr::{read_volatile, with_exposed_provenance_mut, write_volatile};
+#[cfg(feature = "defmt")]
+use embassy_nrf::pac::FICR;
 #[cfg(feature = "coded-phy")]
 use embassy_nrf::pac::ccm::vals::Rateoverride;
 use embassy_nrf::pac::{
@@ -230,6 +232,24 @@ pub fn fast_ramp_up() {
 #[inline]
 #[must_use = "the setting is only read"]
 pub fn fast_ramp_up_on() -> bool { RADIO.modecnf0().read().ru() == Ru::Fast }
+
+/// Logs, once at boot, the commit of the link layer the firmware was built
+/// with (`NRF_BLE_COMMIT`, which the build script takes from git), the
+/// chip's part, variant and package from FICR, and the registers of the
+/// chip built for that the hardware logs are read against
+/// ([`variant::log_registers`]).
+#[cfg(feature = "defmt")]
+pub fn log_identity() {
+    let info = FICR.info();
+    info!(
+        "nrf-ble {=str}: part {=u32:x}, variant {=u32:#010x}, package {=u32:#x}",
+        env!("NRF_BLE_COMMIT"),
+        info.part().read().0,
+        info.variant().read().0,
+        info.package().read().0
+    );
+    variant::log_registers();
+}
 
 /// Applies the fix for anomaly 182, which covers anomalies 102, 106 and 107,
 /// after the radio was powered, on the chip it concerns: the nRF52832, not

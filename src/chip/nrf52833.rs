@@ -79,7 +79,14 @@
 //!   first revision alone, and 250 and 259, which nrfx lists for the nRF52833.
 
 use crate::radio::Phy;
+#[cfg(feature = "defmt")]
+use core::ptr::{read_volatile, with_exposed_provenance};
 use embassy_nrf::pac::RADIO;
+
+/// The register the errata document's workaround for anomaly 246 writes,
+/// which the firmware applies; only logged here ([`log_registers`]).
+#[cfg(feature = "defmt")]
+const ANOMALY_246: usize = 0x4007_AC84;
 
 /// No fix for anomaly 182: it and the anomalies 102, 106 and 107 it covers
 /// are nRF52832 errata, and the register its fix writes is not documented
@@ -153,6 +160,23 @@ pub const fn rx_ready_ns(phy: Phy) -> u32 {
         #[cfg(feature = "coded-phy")]
         Phy::CodedS8 | Phy::CodedS2 => 40_000,
     }
+}
+
+/// Logs, once at boot, CLOCK `HFXODEBOUNCE` (0x40 for 1024 us, see
+/// [`HFXO_DEBOUNCE`]) and the register of the firmware's workaround for
+/// anomaly 246 ("System: Intermittent extra current consumption when going
+/// to sleep", Nordic's errata document for the nRF52833, Revision 2), which
+/// the link layer does not apply: 2 once the firmware's workaround ran. The
+/// register is read, never written, here.
+#[cfg(feature = "defmt")]
+pub fn log_registers() {
+    // SAFETY: CLOCK `HFXODEBOUNCE`, a word-aligned register; reading it has
+    // no effect.
+    let debounce = HFXO_DEBOUNCE.map(|(address, _)| unsafe { read_volatile(with_exposed_provenance::<u32>(address)) });
+    // SAFETY: the word-aligned register the errata document's workaround for
+    // anomaly 246 writes; reading it has no effect.
+    let anomaly_246 = unsafe { read_volatile(with_exposed_provenance::<u32>(ANOMALY_246)) };
+    info!("nRF52833: HFXODEBOUNCE {}, anomaly 246 register {=u32:#x}", debounce, anomaly_246);
 }
 
 /// Delay of the receive chain in ns on `phy`, from the last bit on air to

@@ -361,7 +361,7 @@ impl Counters {
     /// Logs what changed since the last call: the advertising set as sent,
     /// the late counters, the timing of a sampled event, every 1024th, and
     /// what the listens for a request came to, after a request's access
-    /// address or every [`LISTENS_LOGGED_EVERY`] listens.
+    /// address or every 128 listens (`LISTENS_LOGGED_EVERY`).
     #[inline]
     pub fn log(&mut self) {
         if self.sent != self.shown {
