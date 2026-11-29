@@ -192,10 +192,6 @@ const OP_PHY_REQ: u8 = 0x16;
 const OP_PHY_RSP: u8 = 0x17;
 /// PHY change at an instant.
 const OP_PHY_UPDATE_IND: u8 = 0x18;
-/// Bits of a PHY bit field that name a PHY this side has, from bit 0: LE
-/// 1M and LE 2M, and with the feature `coded-phy` LE Coded. A central's PHY
-/// preferences without any of them are refused.
-const PHY_BITS: u32 = if cfg!(feature = "coded-phy") { 3 } else { 2 };
 /// PHYs this side prefers for both directions: LE 2M where the radio has
 /// it.
 const PREFERRED_PHYS: u8 = if chip::PHY_2M { 0x02 } else { 0x01 };
@@ -2238,13 +2234,12 @@ impl Connection {
                 self.enqueue(Llid::Control, &[OP_UNKNOWN_RSP, OP_PHY_REQ]);
                 return;
             }
-            if field::<2>(params, 0)
-                .is_none_or(|[tx, rx]| tx.trailing_zeros() >= PHY_BITS || rx.trailing_zeros() >= PHY_BITS)
-            {
-                self.enqueue(Llid::Control, &[OP_REJECT_EXT_IND, OP_PHY_REQ, ERROR_UNSUPPORTED_VALUE]);
-                return;
-            }
-            // The central's procedure takes the place of ours.
+            // Answered with our preferences whatever PHYs the central names,
+            // also none this side supports: the central picks the PHYs from
+            // both and ends the procedure, if none is common with an update
+            // that changes nothing (Core, Vol 6, Part B, 5.1.10; Zephyr's
+            // `rp_pu_send_phy_rsp`). The central's procedure takes the place
+            // of ours.
             self.phy_request = Request::Requested(self.last_valid.after(PROCEDURE_TIMEOUT_US));
             let [tx, rx] = self.preferred_phys;
             // The central may send to us on LE Coded if both name it.

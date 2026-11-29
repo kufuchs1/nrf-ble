@@ -921,6 +921,28 @@ fn the_peripheral_asks_for_2m_once_encrypted_and_answers_a_central_request() {
     assert!(matches!(link.phy_request, Request::Requested(_)));
 }
 
+/// A central's `LL_PHY_REQ` is answered with an `LL_PHY_RSP` of our
+/// preferences also when it names no PHY this side has, or none at all: the
+/// central picks the PHYs from both (Core, Vol 6, Part B, 5.1.10).
+#[test]
+fn a_phy_request_without_a_phy_of_ours_gets_our_preferences() {
+    // LE Coded's bit without the feature, a reserved bit, no bit.
+    let unknown = if cfg!(feature = "coded-phy") { 0x08 } else { 0x04 };
+    for [tx, rx] in [[unknown, unknown], [0x80, 0x80], [0, 0], [unknown, 0x01]] {
+        let mut link = encrypted();
+        link.preferred_phys = [2, 2];
+        link.handle_control(&[OP_PHY_REQ, tx, rx], true);
+        assert_eq!(link.abort, None);
+        let answer = assert_some!(link.queue.front()).data;
+        if chip::PHY_2M {
+            assert_eq!(answer[..3], [OP_PHY_RSP, 2, 2]);
+            assert!(matches!(link.phy_request, Request::Requested(_)));
+        } else {
+            assert_eq!(answer[..2], [OP_UNKNOWN_RSP, OP_PHY_REQ]);
+        }
+    }
+}
+
 #[cfg(feature = "coded-phy")]
 #[test]
 fn le_coded_is_a_feature_and_a_phy_the_peripheral_offers_and_takes() {
