@@ -228,8 +228,10 @@ fn on_channel(
         if answer {
             radio.wait_switched();
             radio.set_turnaround(Turnaround::None);
-            radio.wait_end();
-            radio.wait_disabled();
+            // By the radio's state: after a late decision the scan response
+            // may have ended, and its events been cleared by
+            // `wait_switched`, before, and no second one follows it.
+            radio.wait_stopped();
             return None;
         }
         radio.disable();

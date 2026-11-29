@@ -1787,7 +1787,7 @@ impl Connection {
                 self.stop_decryption();
                 return None;
             };
-            if asymmetric {
+            let listen_on = if asymmetric {
                 // The other PHY is set while the radio is disabled, and the
                 // answer started from TIMER0 in its place.
                 #[cfg(feature = "_nrf52")]
@@ -1813,13 +1813,11 @@ impl Connection {
                         return Some(anchor);
                     }
                 }
+                more
             } else {
                 // The switch started the answer; the next turnaround follows
                 // its end. On the nRF51 the answer set it already.
-                if !TURNAROUND_IN_ANSWER {
-                    radio.wait_switched();
-                    radio.set_turnaround(if more { Turnaround::Receive } else { Turnaround::None });
-                }
+                let listen_on = if TURNAROUND_IN_ANSWER { more } else { radio.turn_after_answer(more) };
                 // Our answer took its buffer when it started: the reception
                 // after it gets `rx` now, not once our answer ended. A CPU
                 // held up by the preparation below would otherwise leave the
@@ -1828,19 +1826,20 @@ impl Connection {
                 // reads `rx`, and noise with a long length overruns the slot.
                 // Not once our answer ended: a turnaround still armed to send
                 // would then start a second answer from `rx`.
-                if more && radio.wait_tx_started(chip::DECRYPT_WAIT) && !radio.is_end() {
+                if listen_on && radio.wait_tx_started(chip::DECRYPT_WAIT) && !radio.is_end() {
                     // SAFETY: as for `prepare` above.
                     unsafe { radio.set_buffer(rx) }
                 }
                 // While ours goes out, the next PDU, into the slot the radio
                 // does not send: not after a late answer, which sends it.
-                if chip::PREPARE_IN_EVENT && more && !late && !self.next_ready {
+                if chip::PREPARE_IN_EVENT && listen_on && !late && !self.next_ready {
                     self.prepare_next(shared);
                 }
-            }
+                listen_on
+            };
             radio.wait_end();
             clock.cancel_start();
-            if !more {
+            if !listen_on {
                 break;
             }
             // The switch starts receiving one interframe space after the
@@ -1865,7 +1864,10 @@ impl Connection {
             }
             self.point_at_current(radio);
         }
-        radio.wait_disabled();
+        // By the radio's state: a late answer may have ended, and its
+        // disabled event been cleared by `wait_switched`, before, and no
+        // second packet follows it.
+        radio.wait_stopped();
         crypto::disarm();
         Some(anchor)
     }

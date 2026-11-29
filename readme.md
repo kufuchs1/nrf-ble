@@ -544,9 +544,11 @@ The cost: one multiplication more after each pairing that showed our public key 
 On the nRF52 chips the radio uses the fast ramp-up of 40 µs instead of 140 µs, which shortens every receive window and
 turnaround by 100 µs. The radio's own interframe timing works only with the slow ramp-up, so TIMER1 times the 150 µs
 between two packets as in Zephyr's software switch: PPI channel 4 starts it at the end of a packet, and its compare
-enables the radio through PPI channel 5. Pass `TIMER1` to `Radio::new` and keep the `TIMER1` interrupt disabled in the
+enables the radio through PPI channel 5, once for each turnaround the link layer arms: channel group 4 holds channel 5
+alone and its compare disables it, as Zephyr's switch disables its group, so the end of the packet a turnaround started
+never enables the radio a second time. Pass `TIMER1` to `Radio::new` and keep the `TIMER1` interrupt disabled in the
 NVIC. The link layer uses the programmable PPI channels 0, 1, 3, 4 and 5 (and 18 with `coded-phy`), the fixed channels
-20, 21, 25, 26 and 27 and the channel groups 0 and 1; leave them to it. `nrf_ble::PPI_CHANNELS` and
+20, 21, 25, 26 and 27 and the channel groups 0, 1 and 4; leave them to it. `nrf_ble::PPI_CHANNELS` and
 `nrf_ble::PPI_GROUPS` hold them as bit masks for the chip built for, so a firmware that uses PPI checks its own
 channels and groups against them in a const assert. TIMER0 and TIMER1 are shut down, not only stopped, between uses,
 which avoids the standby current of anomaly 78 of the nRF52832 and the nRF52833. The nRF51 differs: see
@@ -554,13 +556,13 @@ which avoids the standby current of anomaly 78 of the nRF52832 and the nRF52833.
 
 The link layer also takes Embassy's tokens of its PPI channels and groups, so no Embassy driver can have them:
 `clock::Ppi` for `Clock::new` (channels 0, 1, 20, 21, 26 and 27 and group 1), `clock::CalibrationPpi` for
-`clock::calibrate_rc` (channel 3 and group 0) and `radio::Ppi` for `Radio::new` (channels 4, 5 and 25, and 18 with
-the feature `coded-phy`, see [LE Coded](#le-coded)). `Radio::new`
+`clock::calibrate_rc` (channel 3 and group 0) and `radio::Ppi` for `Radio::new` (channels 4, 5 and 25 and group 4,
+and 18 with the feature `coded-phy`, see [LE Coded](#le-coded)). `Radio::new`
 takes the `RNG` too, which `rng` drives for the link layer and the host:
 
 ```rust
 use nrf_ble::{clock::{self, Clock}, radio::{self, Radio}};
-let radio_ppi = radio::Ppi::new(p.PPI_CH4, p.PPI_CH5, p.PPI_CH25);
+let radio_ppi = radio::Ppi::new(p.PPI_CH4, p.PPI_CH5, p.PPI_GROUP4, p.PPI_CH25);
 let radio = Radio::new(p.RADIO, p.TIMER1, radio_ppi, p.RNG);
 let clock_ppi = clock::Ppi::new(p.PPI_CH0, p.PPI_CH1, p.PPI_CH20, p.PPI_CH21, p.PPI_CH26, p.PPI_CH27, p.PPI_GROUP1);
 let clock = Clock::new(p.TIMER0, p.RTC0, clock_ppi);
@@ -676,7 +678,7 @@ the specification's, not measured with this crate.
   in the same instant as EVENTS_END"; PHYEND is not used.
 - **Encryption:** the CCM decrypts at 125 kbit/s and PPI channel 18 routes the radio's RATEBOOST to the CCM's
   RATEOVERRIDE task, with `RATEOVERRIDE` at 500 kbit/s, as Zephyr does with its channel 14; the PDUs sealed ahead of
-  their event are encrypted at 2 Mbit/s. `radio::Ppi::new` takes `PPI_CH18` as its fourth token, and
+  their event are encrypted at 2 Mbit/s. `radio::Ppi::new` takes `PPI_CH18` as its fifth token, and
   `nrf_ble::PPI_CHANNELS` holds channel 18.
 - **Data length:** on LE Coded each direction's effective time is at least 2704 µs, 27 octets with a MIC with S=8
   (Core, Vol 6, Part B, 4.5.10), the link layer announces the time of its longest reception with S=8, and with
@@ -731,8 +733,8 @@ nrf-pac's build script with "Multiple nrfxx Cargo features enabled", as both chi
 - **Turnarounds:** the radio's own interframe timing, with the shortcuts from the end of a packet over the disabled
   state to the next TXEN or RXEN, as Nordic's nRF51 SoftDevices and Zephyr do. `Radio::new` takes only `RADIO` and
   `RNG`; TIMER1, TIMER2 and the PPI channels 4 and 5 stay free. The link layer uses the programmable PPI channels 0, 1
-  and 3, and 9 and 11 in place of the FORK registers the nRF51 lacks, beside the same fixed channels and groups as on
-  the nRF52832; `nrf_ble::PPI_CHANNELS` includes 9 and 11. `clock::Ppi::new` takes the channels 0, 1 and 9 and group
+  and 3, and 9 and 11 in place of the FORK registers the nRF51 lacks, beside the same fixed channels as on the
+  nRF52832, and the channel groups 0 and 1; `nrf_ble::PPI_CHANNELS` includes 9 and 11, and group 4 stays free. `clock::Ppi::new` takes the channels 0, 1 and 9 and group
   1, `clock::CalibrationPpi::new` channels 3 and 11 and group 0. Embassy has no tokens for the nRF51's fixed channels,
   so only `nrf_ble::PPI_CHANNELS` covers them.
 - **Ramp-up:** about 140 µs. Each receive window opens about 100 µs earlier than on the nRF52832, which costs a little
