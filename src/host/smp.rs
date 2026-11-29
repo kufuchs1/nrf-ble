@@ -191,11 +191,12 @@
 //!
 //! The pairing's bond is then authenticated (`Bonded::authenticated`). No
 //! passkey (`Responder::passkey` with `None`) fails it with Passkey Entry
-//! Failed (0x01). The timer pauses while the device waits for the user
-//! before the central's first confirm value: the central may wait for its own
-//! user too. It runs again from that confirm value and from the passkey, so
-//! the user has [`TIMEOUT`] from the central's first confirm value; the
-//! advertising schedule's security deadline still bounds the whole pairing.
+//! Failed (0x01). The timer runs while the user types, as the Core
+//! specification (volume 3, part H, section 3.4) restarts it only when a PDU
+//! is queued and Zephyr keeps it running while it waits for the user: the
+//! user has [`TIMEOUT`] from our public key, the PDU queued last. The
+//! central's own timer, which runs from its last PDU, bounds it alike, and on
+//! a link that is already encrypted no security deadline would.
 //! Keypress Notifications are never asked for; one the central sends during
 //! Passkey Entry is ignored.
 //!
@@ -1167,10 +1168,10 @@ impl Responder {
         Some(Outcome::TimedOut)
     }
 
-    /// Takes the central's confirm value of a round of Passkey Entry, at
-    /// `now`, and answers it with ours once the passkey is there.
+    /// Takes the central's confirm value of a round of Passkey Entry, and
+    /// answers it with ours once the passkey is there.
     #[cfg(feature = "passkey")]
-    fn pairing_confirm<C>(&mut self, crypto: &mut C, params: &[u8], now: Instant) -> Result<Option<Outcome>, Reason>
+    fn pairing_confirm<C>(&mut self, crypto: &mut C, params: &[u8]) -> Result<Option<Outcome>, Reason>
     where
         C: Aes + Random,
     {
@@ -1183,9 +1184,7 @@ impl Responder {
         self.peer_confirm =
             reversed(params.try_into().map_err(|_error: TryFromSliceError| Reason::INVALID_PARAMETERS)?);
         if self.passkey == NO_PASSKEY {
-            // The user has the time of the timer from now.
             self.state = State::Input;
-            self.deadline = Some(now.checked_add(TIMEOUT).unwrap_or(Instant::MAX));
         } else {
             self.send_confirm(crypto, round);
         }
@@ -1303,7 +1302,6 @@ impl Responder {
             return Err(PasskeyError::Invalid);
         }
         self.passkey = value;
-        self.deadline = Some(now.checked_add(TIMEOUT).unwrap_or(Instant::MAX));
         if self.state == State::Input {
             self.send_confirm(crypto, 0);
         }
@@ -1355,12 +1353,6 @@ impl Responder {
         self.latched = 0;
         if self.is_pairing() {
             self.deadline = Some(now.checked_add(TIMEOUT).unwrap_or(Instant::MAX));
-        }
-        #[cfg(feature = "passkey")]
-        if self.state == State::Confirm(0) && self.passkey == NO_PASSKEY {
-            // Both sides may wait for their users: the timer runs again
-            // from the central's first confirm value or the passkey.
-            self.deadline = None;
         }
         if self.keys_exchanged() && self.dh == Dh::Unasked && !self.queued(OUT_PUBLIC_KEY | OUT_CONFIRM) {
             self.dh = Dh::Asked;
@@ -1442,7 +1434,7 @@ impl Responder {
             PAIRING_REQUEST => self.pairing_request(params, now),
             PAIRING_PUBLIC_KEY => self.public_key(crypto, params),
             #[cfg(feature = "passkey")]
-            PAIRING_CONFIRM if self.authenticating => self.pairing_confirm(crypto, params, now),
+            PAIRING_CONFIRM if self.authenticating => self.pairing_confirm(crypto, params),
             #[cfg(feature = "passkey")]
             PAIRING_RANDOM if self.authenticating => self.passkey_random(&*crypto, params),
             #[cfg(feature = "passkey")]

@@ -124,14 +124,14 @@ Each is off by default, so a device without it builds exactly as without the fea
   the six digits the central displays, which the firmware gives with `Conn::enter_passkey(Some(passkey))`, or
   `enter_passkey(None)` to refuse (Passkey Entry Failed, 0x01). The twenty rounds of commitments follow the Core
   specification, volume 3, part H, section 2.3.5.6.3: a wrong passkey fails with Confirm Value Failed (0x04) in the
-  round of its first wrong bit. The Diffie-Hellman job runs while the user types. The 30 s timer pauses while the
-  device waits for its user before the central's first confirm value, then gives the user 30 s from it; the schedule's
-  security deadline still bounds the pairing. The bond of a Passkey Entry pairing is `authenticated`, and a link
-  encrypted with it, or with that pairing's key, has `Sec::Authenticated`: the table may then hold attributes that need
-  it (`authenticated` in `gatt!`), which `Host::new` refuses with a configuration that cannot pair with Passkey Entry.
-  Keypress Notifications are never asked for; those of a central are ignored. It is tested against the reference
-  central with known passkeys, end to end through the host, with every failure, the timer and the toolbox's sample
-  data of f4, f5 and f6.
+  round of its first wrong bit. The Diffie-Hellman job runs while the user types. The 30 s timer runs while the user
+  types, from our public key, the PDU queued last (the Core specification, volume 3, part H, section 3.4, restarts it
+  only when a PDU is queued), so it bounds the pairing also on a link that is already encrypted. The bond of a Passkey
+  Entry pairing is `authenticated`, and a link encrypted with it, or with that pairing's key, has
+  `Sec::Authenticated`: the table may then hold attributes that need it (`authenticated` in `gatt!`), which
+  `Host::new` refuses with a configuration that cannot pair with Passkey Entry. Keypress Notifications are never asked
+  for; those of a central are ignored. It is tested against the reference central with known passkeys, end to end
+  through the host, with every failure, the timer and the toolbox's sample data of f4, f5 and f6.
 - **`directed-advertising`**: a reconnection schedule may start with `Phase::directed(adv::DIRECTED_MAX)`, high duty
   cycle directed advertising to the bonded central, to a resolvable private address made with its key if it sent one
   (see [A device](#a-device)), or with `extended-advertising` low duty cycle directed advertising every 20 ms. Each

@@ -1611,24 +1611,25 @@ fn a_central_without_input_or_output_is_refused_or_pairs_just_works() {
 
 #[cfg(feature = "passkey")]
 #[test]
-fn the_timer_pauses_for_the_user_until_the_central_s_first_confirm() {
-    // Our public key went out at START + 20: the timer pauses while both
-    // sides may wait for their users.
+fn the_timer_runs_while_the_user_types() {
+    // Our public key went out at START + 20: the user has 30 s from it, on
+    // a link already encrypted too, where no security deadline runs.
     let (mut responder, mut device, mut central) = passkey_pairing(0x02);
-    assert_eq!(responder.deadline(), None);
-    assert_eq!(responder.on_time(at(START + 100_000)), None);
-    // The central's first confirm value starts it: the user has 30 s.
-    responder.receive(&mut device, &central.round_confirm(0, 42), false, at(START + 100_000));
-    assert_eq!(responder.deadline(), Some(at(START + 130_000)));
-    assert_eq!(responder.on_time(at(START + 129_999)), None);
-    assert_eq!(responder.on_time(at(START + 130_000)), Some(Outcome::TimedOut));
+    assert_eq!(responder.deadline(), Some(at(START + 30_020)));
+    // The central's first confirm value is received, not queued: the timer
+    // goes on.
+    responder.receive(&mut device, &central.round_confirm(0, 42), false, at(START + 10_000));
+    assert_eq!(responder.deadline(), Some(at(START + 30_020)));
+    assert_eq!(responder.on_time(at(START + 30_019)), None);
+    assert_eq!(responder.on_time(at(START + 30_020)), Some(Outcome::TimedOut));
     assert!(!responder.is_pairing());
-    assert_eq!(responder.passkey(&mut device, Some(42), at(START + 130_001)), Err(PasskeyError::NotWaiting));
+    assert_eq!(responder.passkey(&mut device, Some(42), at(START + 30_021)), Err(PasskeyError::NotWaiting));
 
-    // The passkey restarts it, then each PDU queued does.
+    // Nor does the passkey restart it; our confirm value queued does, as
+    // each PDU queued does.
     (responder, device, central) = passkey_pairing(0x04);
     assert_eq!(responder.passkey(&mut device, Some(42), at(START + 5_000)), Ok(None));
-    assert_eq!(responder.deadline(), Some(at(START + 35_000)));
+    assert_eq!(responder.deadline(), Some(at(START + 30_020)));
     responder.receive(&mut device, &central.round_confirm(0, 42), false, at(START + 6_000));
     out(&mut responder, at(START + 7_000));
     assert_eq!(responder.deadline(), Some(at(START + 37_000)));
