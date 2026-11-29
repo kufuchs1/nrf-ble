@@ -1,7 +1,7 @@
 //! Shared entropy for async tasks and preempting radio events.
 
 use crate::sleep;
-use core::{cell::Cell, future::poll_fn, task::Poll};
+use core::{future::poll_fn, task::Poll};
 use embassy_nrf::pac::RNG as REGS;
 use embassy_sync::{
     blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
@@ -37,7 +37,7 @@ struct Generator<Peripheral> {
     /// Wakes the current async consumer.
     ready:        AtomicWaker,
     /// Number of synchronous and async callers still collecting entropy.
-    users:        Mutex<CriticalSectionRawMutex, Cell<usize>>,
+    users:        Mutex<CriticalSectionRawMutex, usize>,
 }
 
 impl<Peripheral: Backend> Generator<Peripheral> {
@@ -45,10 +45,10 @@ impl<Peripheral: Backend> Generator<Peripheral> {
     /// cancels.
     fn acquire(&self) -> Lease<'_, Peripheral> {
         self.users.lock(|users| {
-            if users.get() == 0 {
+            if *users == 0 {
                 self.peripheral.start();
             }
-            users.set(users.get().saturating_add(1));
+            *users = users.saturating_add(1);
         });
         Lease { generator: self }
     }
@@ -94,12 +94,7 @@ impl<Peripheral: Backend> Generator<Peripheral> {
 
     /// Initializes a generator without touching the hardware.
     const fn new(peripheral: Peripheral) -> Self {
-        Self {
-            asynchronous: AsyncMutex::new(()),
-            peripheral,
-            ready: AtomicWaker::new(),
-            users: Mutex::new(Cell::new(0)),
-        }
+        Self { asynchronous: AsyncMutex::new(()), peripheral, ready: AtomicWaker::new(), users: Mutex::new(0) }
     }
 
     /// Atomically samples or arms the level-triggered data-ready interrupt.
@@ -154,8 +149,8 @@ struct Lease<'generator, Peripheral: Backend> {
 impl<Peripheral: Backend> Drop for Lease<'_, Peripheral> {
     fn drop(&mut self) {
         self.generator.users.lock(|users| {
-            users.set(users.get().saturating_sub(1));
-            if users.get() == 0 {
+            *users = users.saturating_sub(1);
+            if *users == 0 {
                 self.generator.peripheral.stop();
             }
         });
@@ -192,7 +187,7 @@ mod tests {
         armed:  AtomicBool,
         starts: AtomicUsize,
         stops:  AtomicUsize,
-        value:  Mutex<CriticalSectionRawMutex, Cell<Option<u8>>>,
+        value:  Mutex<CriticalSectionRawMutex, Option<u8>>,
         /// How often a synchronous fill waited for a byte, which the tests
         /// always have ready. A wait supplies a zero so that the fill ends.
         waits:  AtomicUsize,
@@ -210,11 +205,11 @@ mod tests {
             self.stops.fetch_add(1, Ordering::Relaxed);
         }
 
-        fn try_read(&self) -> Option<u8> { self.value.lock(Cell::take) }
+        fn try_read(&self) -> Option<u8> { self.value.lock(Option::take) }
 
         fn wait(&self) {
             self.waits.fetch_add(1, Ordering::Relaxed);
-            self.value.lock(|value| value.set(Some(0)));
+            self.value.lock(|value| *value = Some(0));
         }
     }
 
@@ -223,7 +218,7 @@ mod tests {
             armed:  AtomicBool::new(false),
             starts: AtomicUsize::new(0),
             stops:  AtomicUsize::new(0),
-            value:  Mutex::new(Cell::new(None)),
+            value:  Mutex::new(None),
             waits:  AtomicUsize::new(0),
         })
     }
@@ -237,7 +232,7 @@ mod tests {
             let mut future = pin!(rng.fill_async(&mut bytes));
             assert!(future.as_mut().poll(&mut context).is_pending());
             assert!(rng.peripheral.armed.load(Ordering::Relaxed));
-            rng.peripheral.value.lock(|value| value.set(Some(0xA5)));
+            rng.peripheral.value.lock(|value| *value = Some(0xA5));
             rng.interrupt();
             future.as_mut().poll(&mut context).is_pending()
         };
@@ -248,7 +243,7 @@ mod tests {
         let mut next = [0];
         let mut future = pin!(rng.fill_async(&mut next));
         assert!(future.as_mut().poll(&mut context).is_pending());
-        rng.peripheral.value.lock(|value| value.set(Some(0x3C)));
+        rng.peripheral.value.lock(|value| *value = Some(0x3C));
         rng.interrupt();
         assert!(future.as_mut().poll(&mut context).is_ready());
         assert_eq!(rng.peripheral.starts.load(Ordering::Relaxed), 2);
@@ -268,7 +263,7 @@ mod tests {
             waiter.as_mut().poll(&mut context).is_pending()
         };
         assert!(waiter_pending);
-        rng.peripheral.value.lock(|value| value.set(Some(7)));
+        rng.peripheral.value.lock(|value| *value = Some(7));
         let mut synchronous = [0];
         rng.fill(&mut synchronous);
         assert_eq!(synchronous, [7]);
@@ -276,7 +271,7 @@ mod tests {
         assert_eq!(rng.peripheral.starts.load(Ordering::Relaxed), 1);
         assert_eq!(rng.peripheral.stops.load(Ordering::Relaxed), 0);
         assert!(owner.as_mut().poll(&mut context).is_pending());
-        rng.peripheral.value.lock(|value| value.set(Some(8)));
+        rng.peripheral.value.lock(|value| *value = Some(8));
         rng.interrupt();
         assert!(owner.as_mut().poll(&mut context).is_ready());
         assert_eq!(rng.peripheral.stops.load(Ordering::Relaxed), 1);

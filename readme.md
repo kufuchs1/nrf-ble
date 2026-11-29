@@ -63,8 +63,9 @@ What it holds:
   pairing's key or the bond's for the bonded central, restores the bond's client characteristic configuration only once
   the link is encrypted with the bond's key, builds the bond from the pairing and keeps its subscriptions up to date,
   and ends a link that is not encrypted in time, whose pairing failed or timed out.
-- The async glue (`host::Host`, `host::Conn`): a static `Host` whose engine sits behind a thread mode mutex, never a
-  critical section. `Host::run` waits for the link layer, the next deadline, room in the link layer's queue while output
+- The async glue (`host::Host`, `host::Conn`): a static `Host` whose engine sits behind a mutex that holds no
+  interrupts off, never a critical section: Embassy's `PanicRawMutex`, which panics when it is locked again from inside
+  its own lock, or from an interrupt handler that preempts the thread holding it. `Host::run` waits for the link layer, the next deadline, room in the link layer's queue while output
   waits, or a wake-up; `Host::crypto` runs the P-256 jobs with the firmware's watchdog hook before each multiplication
   and a yield between jobs, only where a pairing needs them (see [Pairing timing](#pairing-timing)); `Host::advertise`
   waits for the key pair before pairable advertising, runs the schedule's phases and keeps or ends a link that arrives

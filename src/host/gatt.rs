@@ -640,7 +640,7 @@ pub struct AttError(u8);
 /// The host calls it from [`crate::host::Host::run`] while it holds its own
 /// state, so an implementation must not call into the host: no
 /// [`crate::host::Conn`] method, no [`crate::host::Battery::update`] and no
-/// other [`crate::host::Host`] method, or the second borrow of the state
+/// other [`crate::host::Host`] method, or the second lock of the state
 /// panics. It may read and write atomics and signal other tasks, which then
 /// call the host.
 pub trait Handler {

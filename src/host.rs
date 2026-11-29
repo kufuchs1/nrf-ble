@@ -60,12 +60,14 @@
 //! # Thread mode
 //!
 //! Every call into the host comes from thread mode, as its state sits behind
-//! a thread mode mutex ([`StateMutex`]) rather than a critical section, which
-//! would hold off the link layer for the whole of the longer AES computations
-//! of pairing. Each AES block on the ECB still holds a critical section for
-//! that one block, as [`crate::crypto::encrypt_block`] shares the ECB with the
-//! link layer: f5, which runs three CMACs, takes 13 AES blocks and so holds
-//! interrupts off 13 times, each for about 7 us on the nRF52832.
+//! a mutex that holds no interrupts off ([`StateMutex`]) rather than a
+//! critical section, which would hold off the link layer for the whole of
+//! the longer AES computations of pairing. Each AES block on the ECB still
+//! holds a critical section for that one block, as
+//! [`crate::crypto::encrypt_block`] shares the ECB with the link layer: f5,
+//! which runs three CMACs, takes 13 AES blocks and so holds interrupts off 13
+//! times, each for about 7 us on the nRF52832. The mutex is not reentrant: a
+//! second lock from inside the first panics.
 //!
 //! # Advertising
 //!
@@ -386,7 +388,6 @@ use crate::{
     rng,
 };
 use core::{
-    cell::RefCell,
     fmt,
     future::{Future, pending},
     sync::atomic::{AtomicU8, Ordering},
@@ -395,21 +396,24 @@ use embassy_futures::{
     select::{Either, Either4, select, select4},
     yield_now,
 };
-#[cfg(not(all(target_arch = "arm", target_os = "none")))]
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-use embassy_sync::blocking_mutex::raw::ThreadModeRawMutex;
-use embassy_sync::{blocking_mutex::Mutex, mutex::Mutex as AsyncMutex, signal::Signal};
+use embassy_sync::{
+    blocking_mutex::{Mutex, raw::PanicRawMutex},
+    mutex::Mutex as AsyncMutex,
+    signal::Signal,
+};
 use embassy_time::{Instant, Timer};
 
-/// The mutex around the host's state: a thread mode mutex on the chip, so no
-/// critical section ever holds off the link layer for the engine's work.
-#[cfg(all(target_arch = "arm", target_os = "none"))]
-pub type StateMutex = ThreadModeRawMutex;
-/// The mutex around the host's state: a critical section on the PC, which
-/// has no thread mode, for the host tests.
-#[cfg(not(all(target_arch = "arm", target_os = "none")))]
-pub type StateMutex = CriticalSectionRawMutex;
+/// The mutex around the host's state and its signals, on the chip and in the
+/// host tests alike.
+///
+/// Every call into the host comes from thread mode, and the mutex never
+/// holds interrupts off: a critical section would hold off the link layer
+/// for all of the engine's work, the longer AES computations of pairing
+/// among it. It is not reentrant: a lock from inside its own lock panics, as
+/// does a lock from an interrupt handler that preempts the thread holding
+/// it. Embassy's `NoopRawMutex` would hold no interrupts off either, but it
+/// is not [`Sync`], so a `static` [`Host`] could not hold it.
+pub type StateMutex = PanicRawMutex;
 
 /// An event of the host for the application, with [`Engine::take_event`]
 /// or [`Conn::next`].
@@ -653,7 +657,7 @@ pub struct Ecb;
 #[non_exhaustive]
 pub struct Hardware;
 
-/// The host: the [`Engine`] behind a thread mode mutex, the [`Port`] to the
+/// The host: the [`Engine`] behind its [`StateMutex`], the [`Port`] to the
 /// link layer and the signals between the tasks. See the module
 /// documentation.
 #[non_exhaustive]
@@ -676,7 +680,7 @@ pub struct Host<P> {
     /// Room returned to the link layer's queue, for [`Conn::notify`].
     room:       Signal<StateMutex, ()>,
     /// The engine and the glue's own state.
-    state:      Mutex<StateMutex, RefCell<State>>,
+    state:      Mutex<StateMutex, State>,
     /// Wakes [`Host::run`].
     wake:       Signal<StateMutex, ()>,
 }
@@ -1214,7 +1218,7 @@ where
             notifier: AsyncMutex::new(()),
             port,
             room: Signal::new(),
-            state: Mutex::new(RefCell::new(State { engine: Engine::new(db, config), notify_waiting: false })),
+            state: Mutex::new(State { engine: Engine::new(db, config), notify_waiting: false }),
             wake: Signal::new(),
         }
     }
@@ -1265,7 +1269,7 @@ where
     ///
     /// `app` runs inside the host's state, so it must not call into the
     /// host: no [`Conn`] method, no [`Battery::update`] and no other
-    /// [`Host`] method, or the second borrow of the state panics. It may read
+    /// [`Host`] method, or the second lock of the state panics. It may read
     /// and write atomics and signal other tasks, as [`Battery::read`] does.
     #[inline]
     pub async fn run<C>(&self, app: &(dyn Handler + Sync), crypto: &mut C) -> !
@@ -1347,10 +1351,10 @@ where
         })
     }
 
-    /// Runs `change` on the state behind the mutex.
-    fn with<R>(&self, change: impl FnOnce(&mut State) -> R) -> R {
-        self.state.lock(|cell| change(&mut cell.borrow_mut()))
-    }
+    /// Runs `change` on the state behind the mutex. `change` must not call
+    /// into the host: the mutex panics when it is locked again from inside
+    /// its own lock.
+    fn with<R>(&self, change: impl FnOnce(&mut State) -> R) -> R { self.state.lock(change) }
 }
 
 impl Port for Link<'_> {
