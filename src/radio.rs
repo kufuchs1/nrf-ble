@@ -79,6 +79,9 @@ const _: () = assert!(
     Phy::M1.listen_offset_us() > TX_DISABLE_US && Phy::M2.listen_offset_us() > TX_DISABLE_US,
     "the receiver is enabled before the transmitter is disabled"
 );
+/// Polls of a signal strength measurement's end: far more than its 0.25 us
+/// at 64 MHz, and at 16 MHz on the nRF51.
+const RSSI_POLLS: u32 = 200;
 /// Whitening initial value bit that the radio requires to be set.
 const WHITENING_BIT6: u8 = 0x40;
 
@@ -510,6 +513,15 @@ impl<'peripherals> Radio<'peripherals> {
     #[must_use = "the event is only read"]
     pub fn is_end(&self) -> bool { REGS.events_end().read() != 0 }
 
+    /// Whether the radio ramped up since [`Self::clear_ready`]: its READY
+    /// event, for the log of the receiver's ready time.
+    #[inline]
+    #[must_use = "the event is only read"]
+    pub fn is_ready(&self) -> bool {
+        compiler_fence(Ordering::SeqCst);
+        REGS.events_ready().read() != 0
+    }
+
     /// Powers the radio and configures it for BLE 1 Mbit: on the nRF52832 and
     /// the nRF52833 with the fast ramp-up and TIMER1 timing the turnarounds
     /// through the channels of `ppi`, on the nRF51 with the radio's own
@@ -670,6 +682,26 @@ impl<'peripherals> Radio<'peripherals> {
     #[must_use = "the signal strength is only read"]
     pub fn rssi(&self) -> Option<u8> {
         (REGS.events_rssiend().read() != 0).then(|| REGS.rssisample().read().rssisample())
+    }
+
+    /// Measures the signal strength on the channel now, in -dBm, while the
+    /// radio receives without an access address: the energy a reception that
+    /// timed out found, for the log. Polls the measurement's end at most
+    /// [`RSSI_POLLS`] times; it takes about 0.25 us.
+    #[inline]
+    #[must_use = "the signal strength is only measured"]
+    pub fn sample_rssi(&mut self) -> Option<u8> {
+        REGS.events_rssiend().write_value(0);
+        compiler_fence(Ordering::SeqCst);
+        REGS.tasks_rssistart().write_value(1);
+        let mut remaining = RSSI_POLLS;
+        while REGS.events_rssiend().read() == 0 {
+            if remaining == 0 {
+                return None;
+            }
+            remaining = remaining.saturating_sub(1);
+        }
+        Some(REGS.rssisample().read().rssisample())
     }
 
     /// Sets the access address of the following packets.

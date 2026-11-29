@@ -530,3 +530,36 @@ fn an_event_on_le_coded_points_to_the_auxiliary_packet_on_le_coded() {
     // with S=2.
     assert_eq!([decision_budget_us(Phy::CodedS8), decision_budget_us(Phy::CodedS2)], [1766, 836]);
 }
+
+/// The times of the listens' log keep the earliest and the latest value.
+#[test]
+fn a_span_keeps_the_earliest_and_the_latest() {
+    assert_eq!(widen(None, 141), (141, 141));
+    assert_eq!(widen(Some((141, 141)), 81), (81, 141));
+    assert_eq!(widen(Some((81, 141)), 175), (81, 175));
+    assert_eq!(widen(Some((81, 175)), 100), (81, 175));
+}
+
+/// The listens are logged once a request's access address came, or every
+/// `LISTENS_LOGGED_EVERY` listens, and the times start again after each
+/// log; the counts go on.
+#[test]
+fn the_listens_are_logged_after_an_address_or_every_128() {
+    let mut counters = Counters::new();
+    counters.listens.started = LISTENS_LOGGED_EVERY.strict_sub(1);
+    counters.listens.ready_us = Some((141, 142));
+    counters.log();
+    assert_eq!(counters.listens_logged, (0, 0));
+    assert_eq!(counters.listens.ready_us, Some((141, 142)));
+    counters.listens.started = LISTENS_LOGGED_EVERY;
+    counters.log();
+    assert_eq!(counters.listens_logged, (LISTENS_LOGGED_EVERY, 0));
+    assert_eq!(counters.listens.ready_us, None);
+    counters.listens.started = LISTENS_LOGGED_EVERY.strict_add(1);
+    counters.listens.address = 1;
+    counters.listens.address_us = Some((175, 175));
+    counters.log();
+    assert_eq!(counters.listens_logged, (LISTENS_LOGGED_EVERY.strict_add(1), 1));
+    assert_eq!(counters.listens.address_us, None);
+    assert_eq!(counters.listens.started, LISTENS_LOGGED_EVERY.strict_add(1));
+}
