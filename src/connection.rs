@@ -152,6 +152,11 @@ const OP_START_ENC_REQ: u8 = 0x05;
 const OP_START_ENC_RSP: u8 = 0x06;
 /// Answer to an unsupported control PDU.
 const OP_UNKNOWN_RSP: u8 = 0x07;
+/// The opcode an `LL_UNKNOWN_RSP` names for a control PDU without payload,
+/// which has none: 0xFF, no opcode the specification assigns, as Zephyr's
+/// `PDU_DATA_LLCTRL_TYPE_UNUSED` that `pdu_is_valid` (`ull_llcp.c`) gives
+/// such a PDU before answering it as unknown.
+const OP_NONE: u8 = 0xFF;
 /// Feature exchange request from the central.
 const OP_FEATURE_REQ: u8 = 0x08;
 /// Feature exchange response.
@@ -1310,27 +1315,38 @@ impl Connection {
     /// the previous CCM counter and must not be delivered or consume another
     /// nonce, as in the Core receive sequence and Zephyr. Returns whether it
     /// is a duplicate, or `None` if it ends the link.
+    ///
+    /// A PDU with the reserved LLID 0b00 is acknowledged and dropped, as
+    /// Zephyr drops it (`ull_conn_rx`). A Start or Control PDU without
+    /// payload is taken like any other: the Start goes to the host, which
+    /// starts a new L2CAP PDU with it, as Zephyr's does, and the Control is
+    /// answered as unknown ([`Self::handle_control`]). On an encrypted link
+    /// only the empty PDU, a Continuation without payload, goes without a
+    /// MIC, so any other PDU without one ends the link as a MIC failure.
     const fn classify(&mut self, header: u8, len: u8, mic_ok: bool, address: At) -> Option<bool> {
         let llid = header & LLID_MASK;
         let maximum = ACL_MAX.saturating_add(if self.encryption.phase.rx_on() { MIC_LEN } else { 0 });
-        if llid == 0 || usize::from(len) > maximum || (len == 0 && llid != Llid::Continuation.bits()) {
+        if usize::from(len) > maximum {
             self.abort = Some(ERROR_INVALID_PARAMETERS);
             return None;
         }
+        // Anything but the empty PDU: a payload, or an LLID that carries one.
+        let substantial = len != 0 || llid != Llid::Continuation.bits();
         let duplicate = (header & SN != 0) != self.seq.nesn;
         if duplicate && self.encryption.phase.rx_on() {
             self.last_valid = address;
             return Some(true);
         }
-        if self.encryption.phase.rx_on() && len != 0 && (usize::from(len) <= MIC_LEN || !mic_ok) {
+        if self.encryption.phase.rx_on() && substantial && (usize::from(len) <= MIC_LEN || !mic_ok) {
             self.abort = Some(ERROR_MIC_FAILURE);
             return None;
         }
         // Once the central asked to start or pause encryption, it sends no
-        // data until encryption runs again (Core, Vol 6, Part B, 5.1.3). Data
-        // now could be plain text injected into a link the host trusts as
-        // encrypted: end the link before acknowledging it.
-        if llid != Llid::Control.bits() && len != 0 && !self.encryption.phase.is_idle() {
+        // data until encryption runs again (Core, Vol 6, Part B, 5.1.3), nor
+        // a PDU of the reserved LLID, which Zephyr ends the link for then
+        // too. Data now could be plain text injected into a link the host
+        // trusts as encrypted: end the link before acknowledging it.
+        if llid != Llid::Control.bits() && substantial && !self.encryption.phase.is_idle() {
             self.abort = Some(ERROR_MIC_FAILURE);
             return None;
         }
@@ -1344,7 +1360,8 @@ impl Connection {
         }
         // A control PDU waits for processing after the event; data goes to
         // the host at once and needs room there, counted before the event.
-        if len != 0 {
+        // A PDU of the reserved LLID is dropped and needs none.
+        if substantial && llid != 0 {
             let room = if llid == Llid::Control.bits() { &mut self.room.control } else { &mut self.room.acl };
             if *room == 0 {
                 // No room for it: the central sends it again.
@@ -2030,9 +2047,10 @@ impl Connection {
         self.length.time_floor = [time_floor(self.next_tx_phy), time_floor(receive)];
     }
 
-    /// Answers a control PDU from the central.
+    /// Answers a control PDU from the central. One without payload has no
+    /// opcode and counts as an unknown PDU of the opcode [`OP_NONE`].
     fn handle_control(&mut self, payload: &[u8], encrypted: bool) {
-        let Some((&code, params)) = payload.split_first() else { return };
+        let (code, params) = payload.split_first().map_or((OP_NONE, payload), |(&code, params)| (code, params));
         // While encryption starts or pauses, the central may only take the
         // procedure on, end the link (`Phase::control_rule`) or reject a
         // procedure of ours that runs.
@@ -3515,7 +3533,9 @@ impl Connection {
         if (len != 0 && !ping) || header & MD != 0 {
             self.skipped = self.latency;
         }
-        if len == 0 {
+        // Nothing to take from the empty PDU or one of the reserved LLID,
+        // which is dropped (`classify`).
+        if (len == 0 && header & LLID_MASK == Llid::Continuation.bits()) || header & LLID_MASK == 0 {
             return;
         }
         let payload = source.get(DATA_HEADER_LEN..DATA_HEADER_LEN.saturating_add(usize::from(len))).unwrap_or_default();

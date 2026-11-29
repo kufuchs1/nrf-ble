@@ -284,7 +284,10 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   alone and completes when the central's procedure ends, with the update or with the reason it ended. Every packet
   from the central gets an answer, also one with a CRC error, and sets the anchor; a control PDU of the wrong length
   is answered as unknown, except while encryption starts or pauses (see below), when it ends the link. A central's
-  `LL_PHY_REQ` is answered with `LL_PHY_RSP` and our preferences also when it names no PHY this side has.
+  `LL_PHY_REQ` is answered with `LL_PHY_RSP` and our preferences also when it names no PHY this side has. As in
+  Zephyr, a PDU of the reserved LLID 0b00 is acknowledged and dropped, a Start PDU without payload goes to the host
+  and a Control PDU without payload is answered as unknown; on an encrypted link, where only the empty PDU goes
+  without a MIC, any PDU without payload but that one ends the link as a MIC failure.
 - **Link end:** a link whose central sends nothing in its first six connection intervals ends with Connection Failed
   to be Established (0x3E); the supervision timeout runs from the central's first packet on, also where it is shorter
   than those six intervals (Core, Vol 6, Part B, 4.5.2), and starts again at the instant of a connection update, with

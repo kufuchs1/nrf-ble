@@ -387,12 +387,84 @@ fn new_authenticated_packet_acknowledges_acl() {
 fn malformed_data_packets_fail_closed() {
     // Payloads up to 251 octets fit the receive buffer, whatever the
     // negotiated length; with a MIC no length field can exceed it.
-    for (header, len, encrypted) in [(0, 1, false), (2, 0, false), (3, 0, true), (2, 252, false)] {
+    let plain = ACL_MAX.strict_add(1);
+    let sealed = plain.strict_add(MIC_LEN);
+    for (header, octets, encrypted) in [(2, plain, false), (0, plain, false), (3, plain, false), (2, sealed, true)] {
+        // A sealed length the length field cannot hold cannot arrive.
+        let Ok(len) = u8::try_from(octets) else { continue };
         let mut link = connection();
         link.encryption.phase = if encrypted { Phase::Encrypted } else { Phase::Plain };
         assert_eq!(link.receive(header, len, true, 999, &Shared::new()), None);
         assert_eq!(link.abort, Some(ERROR_INVALID_PARAMETERS));
         assert!(!link.seq.received && !link.seq.sn && !link.seq.nesn);
+    }
+}
+
+/// Receives the PDU of `header` and `payload` on `link` and processes it.
+/// Returns whether it was taken as new.
+fn receive_pdu(link: &mut Connection, header: u8, payload: &[u8], shared: &Shared) -> Option<bool> {
+    let mut rx = PacketBuffer::ZERO;
+    rx.0[0] = header;
+    rx.0[1] = u8::try_from(payload.len()).ok()?;
+    rx.0.get_mut(DATA_HEADER_LEN..DATA_HEADER_LEN.strict_add(payload.len()))?.copy_from_slice(payload);
+    let taken = link.receive(header, rx.0[1], true, 999, shared)?;
+    if link.seq.received {
+        link.stash(&rx, false, shared);
+    }
+    link.process(shared);
+    Some(taken)
+}
+
+/// A PDU of the reserved LLID 0b00 is acknowledged and dropped, a Start
+/// without payload goes to the host, and a Control without payload is
+/// answered as unknown, as Zephyr does: none ends the link. While encryption
+/// starts or pauses, the first two end it as a MIC failure, as data does
+/// there, and the last as any unexpected PDU; on an encrypted link, where
+/// only the empty PDU has no MIC, all three do.
+#[test]
+fn reserved_and_empty_start_and_control_pdus_keep_the_link() {
+    // Reserved, with and without payload.
+    for payload in [&[0x5A][..], &[][..]] {
+        let shared = Shared::new();
+        let mut link = connection();
+        assert_eq!(receive_pdu(&mut link, 0, payload, &shared), Some(true));
+        assert_eq!(link.abort, None);
+        assert!(link.seq.nesn, "acknowledged");
+        assert!(shared.take_acl_in().is_none() && link.queue.is_empty());
+    }
+    // A Start without payload.
+    let shared = Shared::new();
+    let mut start = connection();
+    assert_eq!(receive_pdu(&mut start, Llid::Start.bits(), &[], &shared), Some(true));
+    assert_eq!(start.abort, None);
+    let acl = assert_some!(shared.take_acl_in());
+    assert!(acl.start() && acl.payload().is_empty());
+    // A Control without payload.
+    let mut control = connection();
+    assert_eq!(receive_pdu(&mut control, Llid::Control.bits(), &[], &shared), Some(true));
+    assert_eq!(control.abort, None);
+    assert_eq!(assert_some!(control.queue.front()).data[..2], [OP_UNKNOWN_RSP, OP_NONE]);
+    // Encrypted with a valid MIC, a reserved one uses its packet counter.
+    let mut sealed = encrypted();
+    let mut rx = PacketBuffer::ZERO;
+    rx.0[1] = 5;
+    sealed.rx_plain.bytes_mut()[..4].copy_from_slice(&[0, 1, 0, 0x42]);
+    assert_eq!(sealed.receive(0, 5, true, 999, &shared), Some(true));
+    sealed.stash(&rx, true, &shared);
+    sealed.process(&shared);
+    assert_eq!((sealed.abort, sealed.encryption.rx_counter), (None, 1));
+    assert!(shared.take_acl_in().is_none() && sealed.queue.is_empty());
+    // While encryption starts, and on an encrypted link.
+    let lookup = KeyLookup { ediv: [0; 2], rand: [0; 8] };
+    for phase in [Phase::AwaitingKey(lookup, true), Phase::Paused, Phase::Encrypted] {
+        for header in [0, Llid::Start.bits(), Llid::Control.bits()] {
+            let mut ending = connection();
+            ending.encryption.phase = phase;
+            _ = receive_pdu(&mut ending, header, &[], &shared);
+            assert_eq!(ending.abort, Some(ERROR_MIC_FAILURE));
+            assert!(ending.queue.is_empty());
+            assert!(shared.take_acl_in().is_none());
+        }
     }
 }
 
