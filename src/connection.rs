@@ -1330,12 +1330,13 @@ impl Connection {
     /// is a duplicate, or `None` if it ends the link.
     ///
     /// A PDU with the reserved LLID 0b00 is acknowledged and dropped, as
-    /// Zephyr drops it (`ull_conn_rx`). A Start or Control PDU without
-    /// payload is taken like any other: the Start goes to the host, which
-    /// starts a new L2CAP PDU with it, as Zephyr's does, and the Control is
-    /// answered as unknown ([`Self::handle_control`]). On an encrypted link
-    /// only the empty PDU, a Continuation without payload, goes without a
-    /// MIC, so any other PDU without one ends the link as a MIC failure.
+    /// Zephyr drops it (`ull_conn_rx`). So is any PDU without payload,
+    /// whatever its LLID: a PDU with a zero-length payload carries no MIC on
+    /// an encrypted link (Core, Vol 6, Part B, 2.4), uses no CCM counter and
+    /// takes no room, and Zephyr's `isr_rx_pdu` acknowledges it and enqueues
+    /// only a PDU whose length is not zero, so an empty Start never reaches
+    /// the host and an empty Control is not answered. That holds in every
+    /// encryption phase, also while encryption starts or pauses.
     const fn classify(&mut self, header: u8, len: u8, mic_ok: bool, address: At) -> Option<bool> {
         let llid = header & LLID_MASK;
         let maximum = ACL_MAX.saturating_add(if self.encryption.phase.rx_on() { MIC_LEN } else { 0 });
@@ -1343,8 +1344,9 @@ impl Connection {
             self.abort = Some(ERROR_INVALID_PARAMETERS);
             return None;
         }
-        // Anything but the empty PDU: a payload, or an LLID that carries one.
-        let substantial = len != 0 || llid != Llid::Continuation.bits();
+        // A PDU with a payload. Without one it has no MIC, whatever its
+        // LLID, and is acknowledged and dropped.
+        let substantial = len != 0;
         let duplicate = (header & SN != 0) != self.seq.nesn;
         if duplicate && self.encryption.phase.rx_on() {
             self.last_valid = address;
@@ -1363,7 +1365,7 @@ impl Connection {
             self.abort = Some(ERROR_MIC_FAILURE);
             return None;
         }
-        if self.encryption.phase.rx_on() && len != 0 && self.payload_timer.is_some() {
+        if self.encryption.phase.rx_on() && substantial && self.payload_timer.is_some() {
             self.payload_timer = Some((address, false));
         }
         self.last_valid = address;
@@ -1510,8 +1512,9 @@ impl Connection {
             central_more = header & MD != 0;
             if self.seq.received {
                 // A control PDU can change what the next packets mean: it
-                // is handled before the central sends more.
-                open &= header & LLID_MASK != Llid::Control.bits();
+                // is handled before the central sends more. One without
+                // payload is dropped and changes nothing.
+                open &= header & LLID_MASK != Llid::Control.bits() || len == 0;
             } else if !decision.duplicate {
                 // No room for it: the central sends it again next event.
                 open = false;
@@ -3561,9 +3564,9 @@ impl Connection {
         if (len != 0 && !ping) || header & MD != 0 {
             self.skipped = self.latency;
         }
-        // Nothing to take from the empty PDU or one of the reserved LLID,
-        // which is dropped (`classify`).
-        if (len == 0 && header & LLID_MASK == Llid::Continuation.bits()) || header & LLID_MASK == 0 {
+        // Nothing to take from a PDU without payload or one of the reserved
+        // LLID, which are dropped (`classify`).
+        if len == 0 || header & LLID_MASK == 0 {
             return;
         }
         let payload = source.get(DATA_HEADER_LEN..DATA_HEADER_LEN.saturating_add(usize::from(len))).unwrap_or_default();
