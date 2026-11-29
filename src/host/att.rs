@@ -887,8 +887,10 @@ impl Server {
         }
     }
 
-    /// Takes the client characteristic configuration a bond restores. It
-    /// counts as written on no link yet.
+    /// Takes the client characteristic configuration a bond restores, but
+    /// for the descriptors the client already wrote on this link, which keep
+    /// the values it wrote ([`Subscriptions::keep_written`]). The bond's
+    /// values count as written on no link yet.
     ///
     /// The engine calls it only once the link is encrypted with the bond's
     /// key, never at the connection: a value whose characteristic is open,
@@ -896,7 +898,9 @@ impl Server {
     /// encryption, which `BlueZ` does not expect, and would take a link layer
     /// buffer that pairing needs.
     #[inline]
-    pub const fn restore(&mut self, subscriptions: Subscriptions) { self.subscriptions = subscriptions; }
+    pub const fn restore(&mut self, subscriptions: Subscriptions) {
+        self.subscriptions = self.subscriptions.keep_written(subscriptions);
+    }
 
     /// Adds the Client Supported Features a bond restores, `bits`, to those
     /// the client wrote on this link: a client never clears a bit, and one

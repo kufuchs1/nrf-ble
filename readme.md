@@ -65,7 +65,8 @@ What it holds:
   discovery is over (see [Discovery](#discovery)), asks for the table's preferred connection parameters
   with the L2CAP request once ATT has been idle for 1.5 s, answers a key request for EDIV 0 and Rand 0 only, with the
   pairing's key or the bond's for the bonded central, restores the bond's client characteristic configuration only once
-  the link is encrypted with the bond's key, builds the bond from the pairing and keeps its subscriptions up to date,
+  the link is encrypted with the bond's key (a descriptor the client wrote on the link before keeps what it wrote, and
+  the bond records it), builds the bond from the pairing and keeps its subscriptions up to date,
   and ends a link that is not encrypted in time, whose pairing failed or timed out, or that is not encrypted and
   got its Pairing Request refused; an encrypted link whose request is refused goes on with its key.
 - The async glue (`host::Host`, `host::Conn`): a static `Host` whose engine sits behind a mutex that holds no

@@ -1759,7 +1759,7 @@ impl Engine {
                 link.service_changed = Indication::Pending;
             }
         }
-        #[cfg(feature = "eatt")]
+        // The bond keeps what the client wrote before the restore.
         self.update_bond();
     }
 
@@ -1990,13 +1990,12 @@ impl Engine {
 
     /// Puts the live subscriptions into the bond, if the link is encrypted
     /// with its key and they changed; with the feature `eatt`, the Client
-    /// Supported Features too, and only once the bond's were restored: the
-    /// live ones are the bond's and the written ones together, so a write
-    /// before that would drop the bond's. A bond not yet reported carries
-    /// them in [`ConnEvent::Bonded`].
+    /// Supported Features too. Only once the bond's were restored: the live
+    /// ones are the bond's and the written ones together, so a write before
+    /// that would drop the bond's. A bond not yet reported carries them in
+    /// [`ConnEvent::Bonded`].
     const fn update_bond(&mut self) {
         let Some(link) = self.link.as_ref().filter(const |link| link.key == Some(Key::Bond)) else { return };
-        #[cfg(feature = "eatt")]
         if !link.discovery.restored {
             return;
         }

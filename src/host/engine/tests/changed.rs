@@ -136,6 +136,34 @@ fn the_indication_waits_for_the_client_to_enable_it() {
     assert!(updated(&mut engine, epoch).layout_known(&DB));
 }
 
+/// A client that enables Service Changed's indications before the link is
+/// encrypted, as the descriptor is open, keeps them once the bond's
+/// configuration is restored: the indication goes out, and the bond records
+/// the subscription beside the bond's own. Also where the write comes after
+/// the key went to the link layer, before the encryption.
+#[test]
+fn a_service_changed_subscription_written_before_the_encryption_survives_the_restore() {
+    let mut device = Device(9);
+    let mut engine = Engine::new(&DB, example::CONFIG);
+    // The bond keeps the battery level's notifications.
+    let mut kept = bond(false, 0, true);
+    kept.cccd = 0x0004;
+    engine.advertise(false, &identity(), Some(kept), Duration::from_secs(20));
+    engine.connected(&info(Peer::new([3; 6], true), Some(Peer::new(CENTRAL_IDENTITY, false))), at(0));
+    let epoch = assert_some!(engine.epoch());
+    engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(6));
+    assert_eq!(engine.take_command(0, at(6)), Some(Command::HoldLatency(true)));
+    assert_eq!(engine.take_command(0, at(6)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
+    receive_as(&mut engine, &mut device, 4, &[0x12, 7, 0, 0x02, 0x00], false, at(7));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(7))), [[0x13]]);
+    assert_eq!(engine.take_event(epoch), None, "nothing to store before the restore");
+    engine.on_event(&Event::Encryption { on: true, refresh: false, status: 0 }, at(10));
+    assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: true }));
+    receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(20));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(20))), [&[0x0B, 90][..], &INDICATION]);
+    assert_eq!(updated(&mut engine, epoch).cccd, 0x0006);
+}
+
 #[test]
 fn a_change_aware_client_and_a_new_bond_get_no_indication() {
     let mut device = Device(9);

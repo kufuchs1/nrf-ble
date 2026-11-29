@@ -1024,6 +1024,25 @@ impl Subscriptions {
     #[must_use = "the bit is only read"]
     pub const fn is_written(self, index: u8) -> bool { self.written.unbounded_shr(u32::from(index)) & 1 != 0 }
 
+    /// The configuration `restored` from a bond, but for the descriptors
+    /// the client wrote on this link, which keep the values it wrote: a
+    /// client may write a descriptor that is open, such as Service Changed's,
+    /// before the link is encrypted with the bond's key, and the bond's older
+    /// value would undo that write, which the client was told succeeded.
+    #[inline]
+    #[must_use = "the configuration is only built"]
+    pub const fn keep_written(self, restored: Self) -> Self {
+        let mut mask: u32 = 0;
+        let mut index: u8 = 0;
+        while index < CCCD_MAX {
+            if self.is_written(index) {
+                mask |= 3_u32.unbounded_shl(u32::from(index).saturating_mul(2));
+            }
+            index = index.saturating_add(1);
+        }
+        Self { values: (restored.values & !mask) | (self.values & mask), written: self.written }
+    }
+
     /// No subscriptions.
     #[inline]
     #[must_use = "the configuration is only built"]
