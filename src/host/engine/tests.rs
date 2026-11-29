@@ -454,6 +454,31 @@ fn an_all_zero_key_from_the_central_is_no_key() {
 }
 
 #[test]
+fn a_key_refresh_on_the_link_that_bonded_gets_the_bond_s_key_from_a_private_address() {
+    // In pairing mode the resolving list has no entry of the central, so a
+    // central on a resolvable private address has no resolved identity, and
+    // the identity it distributes is not its address on the air.
+    let mut engine = Engine::new(&example::DB, example::CONFIG);
+    let mut device = Device(9);
+    let identity = identity();
+    let rpa = Peer::new([1, 2, 3, 4, 5, 0x45], true);
+    let (epoch, ltk) = pair(&mut engine, &mut device, &identity, rpa, true);
+    assert_eq!(drain(&mut engine, 4, at(0)).len(), 2);
+    receive_as(&mut engine, &mut device, 6, &pdu::<17>(IDENTITY_INFORMATION, &[0x5A; 16]), true, at(0));
+    let mut address = [IDENTITY_ADDRESS_INFORMATION, 0x00, 0, 0, 0, 0, 0, 0];
+    address[2..].copy_from_slice(&CENTRAL_IDENTITY);
+    receive_as(&mut engine, &mut device, 6, &address, true, at(0));
+    assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
+    assert_eq!(engine.take_command(0, at(0)), None);
+    assert!(matches!(engine.take_event(epoch), Some(ConnEvent::Bonded(_))), "no bond");
+    // The central pauses the encryption and starts it again: the bond's key.
+    engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(5));
+    assert_eq!(engine.take_command(0, at(5)), Some(Command::LtkReply { epoch, key: Some(ltk) }));
+    engine.on_event(&Event::Encryption { on: true, refresh: true, status: 0 }, at(6));
+    assert_eq!(engine.security(epoch), Some(Sec::Encrypted));
+}
+
+#[test]
 fn the_input_reports_are_the_notifying_hid_reports() {
     // The keyboard's, the consumer control's and the mouse's
     // configuration, not the battery's.

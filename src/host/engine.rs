@@ -63,8 +63,10 @@
 //!   is then not made on that link.
 //! - It answers a long term key request with EDIV 0 and Rand 0 only: with the
 //!   key of the pairing under way, or with the bond's if the central is the
-//!   bonded one, by its resolved identity or its identity address on the air.
-//!   Any other request gets the negative reply. Only an encryption with the
+//!   bonded one, by its resolved identity or its identity address on the air,
+//!   or because a pairing on the link made the bond, so a key refresh on that
+//!   link gets its key also from a central on a resolvable private address. Any
+//!   other request gets the negative reply. Only an encryption with the
 //!   pairing's key completes a pairing: one with the bond's, asked for before
 //!   our `DHKey` check of a pairing on the bonded link, leaves the pairing
 //!   waiting until its timer ends it, so no bond and no authenticated level is
@@ -446,6 +448,13 @@ struct LinkState {
     asked:     bool,
     /// When our connection parameter request times out.
     asking:    Option<Instant>,
+    /// Whether a pairing on this link made the bond: its central is the
+    /// bond's, whatever its address on the air, as Zephyr binds the keys to
+    /// the connection (`conn->le.keys`). A central that paired from a
+    /// resolvable private address, with no resolving list entry of its own
+    /// in pairing mode, has no resolved identity, and its distributed
+    /// identity is not its address on the air.
+    bonded:    bool,
     /// Where the link is after the encryption.
     discovery: Discovery,
     /// Whether the link is encrypted with a key the host gave.
@@ -583,6 +592,11 @@ impl Engine {
         self.smp.set_identity(identity.irk(), identity.address());
         self.variant = identity.variant();
         self.bond = bond;
+        if let Some(link) = self.link.as_mut() {
+            // A link that waits for this call keeps no claim on the bond it
+            // replaces.
+            link.bonded = false;
+        }
         self.security = security;
         self.waiting = true;
         if pairable {
@@ -710,6 +724,7 @@ impl Engine {
             activity:  now,
             asked:     false,
             asking:    None,
+            bonded:    false,
             discovery: Discovery { .. },
             encrypted: false,
             ending:    None,
@@ -1084,12 +1099,12 @@ impl Engine {
     }
 
     /// Whether the central of the link is the bonded one, by its resolved
-    /// identity or its address on the air: the one [`Self::bond_key`] gives
-    /// the key.
+    /// identity or its address on the air, or because a pairing on the link
+    /// made the bond: the one [`Self::bond_key`] gives the key.
     const fn is_bonded_central(&self) -> bool {
         let (Some(bond), Some(link)) = (self.bond.as_ref(), self.link.as_ref()) else { return false };
         let peer = bond.peer.peer();
-        link.info.identity == Some(peer) || link.info.peer == peer
+        link.bonded || link.info.identity == Some(peer) || link.info.peer == peer
     }
 
     /// Whether the client of the link `epoch` enabled notifications of
@@ -1472,6 +1487,7 @@ impl Engine {
                     wipe(&mut identity.irk);
                 }
                 self.bond = Some(bond);
+                link.bonded = true;
                 link.key = Some(Key::Bond);
                 link.discovery.restored = true;
                 // Reported once the central has our identity: see
