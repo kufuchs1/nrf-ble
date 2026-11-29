@@ -152,11 +152,29 @@
 //! ([`Unclaimed`]): kept for the next advertising call, which returns it at
 //! once, or ended with [`REMOTE_USER`].
 //!
-//! Not served: indications, with the Service Changed indication, its ordering
-//! after the Write Response and its 30 s confirmation timer (for a table
-//! with Service Changed); the LE credit based channels of LE Credit Based Flow
-//! Control mode, and without the feature `eatt` the enhanced ones; and,
-//! without the feature `att-mtu`, an ATT MTU above 23.
+//! # Service Changed
+//!
+//! For a table with the Service Changed characteristic, the bond keeps the
+//! layout its client last learned, the client's change-aware state
+//! ([`Bond::layout`]); a bond made under a table without the characteristic
+//! is taken as the table takes it ([`Bond::for_table`]). Once the link is
+//! encrypted with the bond's key and the bond keeps another layout, the
+//! client is change-unaware ([`crate::host::att`]), and the Service Changed
+//! indication for the handles 0x0001 to 0xFFFF goes out on the fixed channel,
+//! after any ATT response waiting there, as soon as the client enabled it,
+//! restored from the bond or written on the link: once per link, as Zephyr's
+//! `sc_indicate` sends it on such a reconnection. Its confirmation, or with
+//! the feature `eatt` Robust Caching's way, makes the client change-aware;
+//! the bond then records the table's layout, and
+//! [`ConnEvent::BondUpdated`] hands it to the application to store. Without
+//! a confirmation, which `BlueZ` sends for every indication, the client stays
+//! change-unaware, and no other indication follows on the link: there is no
+//! 30 s transaction timer. A new bond keeps the table's layout and sends
+//! nothing.
+//!
+//! Not served: other indications; the LE credit based channels of LE Credit
+//! Based Flow Control mode, and without the feature `eatt` the enhanced ones;
+//! and, without the feature `att-mtu`, an ATT MTU above 23.
 
 #[cfg(feature = "passkey")]
 use crate::crypto::forget;
@@ -458,37 +476,53 @@ enum Key {
 /// The state of the link.
 struct LinkState {
     /// When ATT last received or sent a PDU, or the link became encrypted.
-    activity:  Instant,
+    activity:        Instant,
     /// Whether the connection parameters were asked for.
-    asked:     bool,
+    asked:           bool,
     /// When our connection parameter request times out.
-    asking:    Option<Instant>,
+    asking:          Option<Instant>,
     /// Whether a pairing on this link made the bond: its central is the
     /// bond's, whatever its address on the air, as Zephyr binds the keys to
     /// the connection (`conn->le.keys`). A central that paired from a
     /// resolvable private address, with no resolving list entry of its own
     /// in pairing mode, has no resolved identity, and its distributed
     /// identity is not its address on the air.
-    bonded:    bool,
+    bonded:          bool,
     /// Where the link is after the encryption.
-    discovery: Discovery,
+    discovery:       Discovery,
     /// Whether the link is encrypted with a key the host gave.
-    encrypted: bool,
+    encrypted:       bool,
     /// Ending once the link layer has no fragment in flight, or at the
     /// instant: the reason.
-    ending:    Option<(u8, Instant)>,
+    ending:          Option<(u8, Instant)>,
     /// Who holds the link, and whether it is to end.
-    fate:      Fate,
+    fate:            Fate,
     /// What the link layer said about the link.
-    info:      Info,
+    info:            Info,
     /// The configuration of the input reports on this link.
-    inputs:    Inputs,
+    inputs:          Inputs,
     /// The key the host gave for the link.
-    key:       Option<Key>,
+    key:             Option<Key>,
     /// The connection parameters.
-    params:    ConnectionParams,
+    params:          ConnectionParams,
     /// When the link has to be encrypted.
-    security:  Option<Instant>,
+    security:        Option<Instant>,
+    /// Where the link is with the Service Changed indication.
+    service_changed: Indication,
+}
+
+/// Where a link is with the Service Changed indication, which goes once to a
+/// change-unaware bonded client.
+#[derive(Clone, Copy, Debug, Eq)]
+#[derive_const(PartialEq)]
+enum Indication {
+    /// Confirmed, or never to be sent.
+    Idle,
+    /// To be sent once the client is subscribed to it, unless it became
+    /// change-aware before.
+    Pending,
+    /// Sent: its confirmation makes the client change-aware.
+    Sent,
 }
 
 /// One PDU's payload, rendered for a fragment.
@@ -540,6 +574,8 @@ enum Source {
     /// A command of the credit based channels, rendered from their state.
     #[cfg(feature = "eatt")]
     Ecfc(Signal),
+    /// The Service Changed indication, on the fixed channel.
+    Indication,
     /// Our oldest signalling reply.
     Reply,
     /// Our connection parameter request.
@@ -612,7 +648,7 @@ impl Engine {
         self.smp.set_pairable(pairable);
         self.smp.set_identity(identity.irk(), identity.address());
         self.variant = identity.variant();
-        self.bond = bond;
+        self.bond = bond.map(|kept| kept.for_table(self.db));
         if let Some(link) = self.link.as_mut() {
             // A link that waits for this call keeps no claim on the bond it
             // replaces.
@@ -639,6 +675,15 @@ impl Engine {
             self.ecfc.resolve_holds();
             self.restore();
         }
+        if pdu.first() == Some(&att::CONFIRMATION)
+            && slot == AttSlot::Fixed
+            && let Some(confirmed) = self.link.as_mut()
+            && confirmed.service_changed == Indication::Sent
+        {
+            confirmed.service_changed = Indication::Idle;
+            self.att.set_change_aware();
+            self.learn_layout();
+        }
         if pdu.first().is_some_and(|&opcode| att::is_request(opcode)) && self.slot(slot).is_some() {
             // A client waits for each response before its next request on
             // the bearer (Core specification, volume 3, part F, section
@@ -652,6 +697,8 @@ impl Engine {
         let level = self.raised(received);
         #[cfg(not(feature = "passkey"))]
         let level = received;
+        #[cfg(feature = "eatt")]
+        self.att.set_enhanced_open(BearerId::all().any(|bearer| self.ecfc.is_open(bearer)));
         let mut out: [u8; ATT_MAX] = [0; ATT_MAX];
         let answer = match slot {
             #[cfg(feature = "eatt")]
@@ -693,6 +740,7 @@ impl Engine {
         if write {
             self.update_bond();
         }
+        self.learn_layout();
     }
 
     /// Whether the link is encrypted with a key of authenticated pairing:
@@ -742,19 +790,20 @@ impl Engine {
         self.smp.connected(info);
         let security = now.checked_add(self.security).unwrap_or(Instant::MAX);
         self.link = Some(LinkState {
-            activity:  now,
-            asked:     false,
-            asking:    None,
-            bonded:    false,
-            discovery: Discovery { .. },
-            encrypted: false,
-            ending:    None,
-            fate:      Fate { .. },
-            info:      *info,
-            inputs:    Inputs::Open,
-            key:       None,
-            params:    info.params,
-            security:  Some(security),
+            activity:        now,
+            asked:           false,
+            asking:          None,
+            bonded:          false,
+            discovery:       Discovery { .. },
+            encrypted:       false,
+            ending:          None,
+            fate:            Fate { .. },
+            info:            *info,
+            inputs:          Inputs::Open,
+            key:             None,
+            params:          info.params,
+            security:        Some(security),
+            service_changed: Indication::Idle,
         });
         self.events.epoch = Some(info.epoch);
         self.events.flags = 0;
@@ -1017,6 +1066,11 @@ impl Engine {
             },
             #[cfg(feature = "eatt")]
             Source::Ecfc(signal) => self.ecfc.signal_sent(signal, now),
+            Source::Indication => {
+                if let Some(link) = self.link.as_mut() {
+                    link.service_changed = Indication::Sent;
+                }
+            },
             Source::Reply => self.sig_replies.pop(),
             Source::Request => {
                 self.sig_req = None;
@@ -1075,6 +1129,7 @@ impl Engine {
                 || self.smp.has_output()
                 || self.has_response()
                 || self.sig_replies.first().is_some()
+                || self.indication(&mut [0; MTU]).is_some()
                 || self.sig_req.is_some()
         })
     }
@@ -1094,6 +1149,16 @@ impl Engine {
             }
         }
         self.response.is_some()
+    }
+
+    /// The Service Changed indication, written into `out`, if it is to go
+    /// now: to a change-unaware bonded client that enabled it, once per link.
+    const fn indication(&self, out: &mut [u8; MTU]) -> Option<usize> {
+        let link = self.link.as_ref()?;
+        if link.service_changed != Indication::Pending || self.att.change_aware() {
+            return None;
+        }
+        self.att.service_changed_indication(out)
     }
 
     /// The link `epoch`'s information, with the parameters it has now.
@@ -1162,6 +1227,23 @@ impl Engine {
             self.att_pdu(app, AttSlot::Eatt(bearer), sdu.get(..len).unwrap_or_default(), all_encrypted, now);
         }
         self.drop_closed();
+    }
+
+    /// Records in the bond that its client knows the table's layout, once it
+    /// is change-aware on a link encrypted with the bond's key whose
+    /// subscriptions were restored, and reports the bond to store.
+    fn learn_layout(&mut self) {
+        let Some(link) = self.link.as_ref() else { return };
+        if link.key != Some(Key::Bond) || !link.discovery.restored || !self.att.change_aware() {
+            return;
+        }
+        if let Some(bond) = self.bond.as_mut()
+            && bond.learn_layout(self.db)
+            && !link.discovery.bonding
+        {
+            self.events.flags |= EV_BOND_UPDATED;
+            self.events.changed = true;
+        }
     }
 
     /// The security of the link: encrypted once it is with a key the host
@@ -1505,6 +1587,10 @@ impl Engine {
                 link.bonded = true;
                 link.key = Some(Key::Bond);
                 link.discovery.restored = true;
+                // The new bond keeps the table's layout, which the client
+                // discovers.
+                self.att.set_change_aware();
+                link.service_changed = Indication::Idle;
                 // Reported once the central has our identity: see
                 // `take_command`.
                 link.discovery.bonding = true;
@@ -1566,6 +1652,13 @@ impl Engine {
                 let mut bytes: [u8; ATT_MAX] = [0; ATT_MAX];
                 let len = command.bytes().len().min(ATT_MAX);
                 bytes.get_mut(..len)?.copy_from_slice(command.bytes().get(..len)?);
+                Some((bytes, len))
+            },
+            Source::Indication => {
+                let mut bytes: [u8; ATT_MAX] = [0; ATT_MAX];
+                let mut indication: [u8; MTU] = [0; MTU];
+                let len = self.indication(&mut indication)?;
+                bytes.get_mut(..len)?.copy_from_slice(indication.get(..len)?);
                 Some((bytes, len))
             },
             Source::Smp => {
@@ -1647,7 +1740,7 @@ impl Engine {
     /// ([`Self::directed_unanswered`]). With the feature `eatt`, adds the
     /// bond's Client Supported Features to those the client wrote before the
     /// encryption, and puts the sum into the bond if it is more.
-    const fn restore(&mut self) {
+    fn restore(&mut self) {
         #[cfg(feature = "directed-advertising")]
         self.forget_directed();
         let Some(link) = self.link.as_mut() else { return };
@@ -1659,6 +1752,12 @@ impl Engine {
             self.att.restore(bond.subscriptions(self.db));
             #[cfg(feature = "eatt")]
             self.att.restore_client_features(bond.client_features);
+            if !bond.layout_known(self.db) {
+                // A table that changed since the client last learned it:
+                // the client is change-unaware, and the indication tells it.
+                self.att.set_change_unaware();
+                link.service_changed = Indication::Pending;
+            }
         }
         #[cfg(feature = "eatt")]
         self.update_bond();
@@ -1709,8 +1808,15 @@ impl Engine {
         let signal = self.ecfc.next_signal().map(Source::Ecfc);
         #[cfg(not(feature = "eatt"))]
         let signal = None;
-        for source in
-            [Some(Source::Smp), Some(Source::Reply), signal, Some(Source::Att(AttSlot::Fixed))].into_iter().flatten()
+        for source in [
+            Some(Source::Smp),
+            Some(Source::Reply),
+            signal,
+            Some(Source::Att(AttSlot::Fixed)),
+            Some(Source::Indication),
+        ]
+        .into_iter()
+        .flatten()
         {
             if let Some(payload) = self.payload(source) {
                 let segmenter = Segmenter::new(source.channel(), payload.len)?;
@@ -1952,7 +2058,7 @@ impl Source {
         match self {
             #[cfg(feature = "eatt")]
             Self::Att(AttSlot::Eatt(bearer)) => Channel::Eatt(bearer),
-            Self::Att(AttSlot::Fixed) => Channel::Att,
+            Self::Att(AttSlot::Fixed) | Self::Indication => Channel::Att,
             #[cfg(feature = "eatt")]
             Self::Ecfc(_) => Channel::Signalling,
             Self::Reply | Self::Request => Channel::Signalling,

@@ -1,8 +1,10 @@
 //! Tests of what the feature `eatt` adds to the server: Read Multiple
 //! Variable Length, Prepare and Execute Write, the Client and Server
-//! Supported Features and Multiple Handle Value Notifications.
+//! Supported Features, Robust Caching's Database Out Of Sync and Multiple
+//! Handle Value Notifications.
 
 use super::*;
+use alloc::vec;
 
 crate::gatt! {
     /// The table of these tests.
@@ -318,4 +320,109 @@ fn multiple_notifications_need_the_client_s_bit_2_and_two_values() {
     );
     // A new link starts without the client's features.
     assert_eq!(Server::new(&DB).notify_multiple(&values, Sec::Encrypted, &mut out), Err(NotifyError::Unsupported));
+}
+
+/// A server whose client uses Robust Caching and is change-unaware.
+fn change_unaware() -> Server {
+    let mut server = Server::new(&DB);
+    server.restore_client_features(0x01);
+    server.set_change_unaware();
+    server
+}
+
+/// Whether `answer` is Database Out Of Sync.
+fn out_of_sync(answer: Option<&[u8]>) -> bool { matches!(answer, Some(&[0x01, _, _, _, 0x12])) }
+
+#[test]
+fn a_change_unaware_client_gets_database_out_of_sync_for_requests_that_name_handles() {
+    let app = App::new();
+    let [level0, level1] = LEVEL.handle().to_le_bytes();
+    // Discovery that names no handle of a value is served as it is.
+    for request in [
+        &[0x02, 0x17, 0x00][..],
+        &[0x04, 0x01, 0x00, 0xFF, 0xFF],
+        &[0x06, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x28, 0x0F, 0x18],
+        &[0x10, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x28],
+        &[0x08, 0x01, 0x00, 0x10, 0x00, 0x03, 0x28],
+        &[0x08, 0x01, 0x00, 0x10, 0x00, 0x02, 0x28],
+        &[0x08, 0x01, 0x00, 0xFF, 0xFF, 0x19, 0x2A],
+        &[0x18, 0x00],
+    ] {
+        let mut server = change_unaware();
+        assert!(!out_of_sync(exchange(&mut server, &app, request, Sec::Encrypted).as_deref()), "{request:02X?}");
+        assert!(!server.change_aware(), "{request:02X?}");
+    }
+    // Requests that name handles get the error, naming the first handle;
+    // the next request is served and makes the client change-aware.
+    for (request, handle) in [
+        (vec![0x0A, level0, level1], LEVEL.handle()),
+        (vec![0x0C, level0, level1, 0x00, 0x00], LEVEL.handle()),
+        (read_multiple(&[REPORT, LEVEL_CCC]), u16::from(REPORT)),
+        (vec![0x12, LEVEL_CCC, 0x00, 0x01, 0x00], u16::from(LEVEL_CCC)),
+        (vec![0x16, LEVEL_CCC, 0x00, 0x00, 0x00, 0x01], u16::from(LEVEL_CCC)),
+        (vec![0x08, 0x01, 0x00, 0x20, 0x00, 0x19, 0x2A], 1),
+    ] {
+        let mut server = change_unaware();
+        let [handle0, handle1] = handle.to_le_bytes();
+        let answer = exchange(&mut server, &app, &request, Sec::Encrypted);
+        assert_eq!(
+            answer.as_deref(),
+            Some(&[0x01, request.first().copied().unwrap_or_default(), handle0, handle1, 0x12][..]),
+            "{request:02X?}"
+        );
+        assert!(!server.change_aware());
+        assert!(!out_of_sync(exchange(&mut server, &app, &request, Sec::Encrypted).as_deref()), "{request:02X?}");
+        assert!(server.change_aware(), "{request:02X?}");
+    }
+}
+
+#[test]
+fn a_change_unaware_client_s_command_is_ignored() {
+    let app = App::new();
+    let mut server = change_unaware();
+    assert_eq!(exchange(&mut server, &app, &[0x52, LEVEL_CCC, 0x00, 0x01, 0x00], Sec::Encrypted), None);
+    assert!(!server.subscriptions().notifying(0));
+    // A command does not count as the request after the error.
+    let read = [0x0A, LEVEL_CCC, 0x00];
+    assert!(out_of_sync(exchange(&mut server, &app, &read, Sec::Encrypted).as_deref()));
+    assert_eq!(exchange(&mut server, &app, &[0x52, LEVEL_CCC, 0x00, 0x01, 0x00], Sec::Encrypted), None);
+    assert!(!server.change_aware());
+    assert_eq!(exchange(&mut server, &app, &read, Sec::Encrypted).as_deref(), Some(&[0x0B, 0x00, 0x00][..]));
+    assert!(server.change_aware());
+}
+
+#[test]
+fn with_enhanced_bearers_only_reading_the_hash_makes_the_client_change_aware() {
+    let app = App::new();
+    let mut server = change_unaware();
+    server.set_enhanced_open(true);
+    let read = [0x0A, LEVEL_CCC, 0x00];
+    assert!(out_of_sync(exchange(&mut server, &app, &read, Sec::Encrypted).as_deref()));
+    assert!(out_of_sync(exchange(&mut server, &app, &read, Sec::Encrypted).as_deref()));
+    let mut slot = [0; ATT_MAX];
+    let enhanced = Bearer::Enhanced { mtu: ATT_MAX };
+    assert!(out_of_sync(
+        server.handle_on(enhanced, &read, Sec::Encrypted, &app, &mut slot).and_then(|len| slot.get(..len))
+    ));
+    assert!(!server.change_aware());
+    let hash = exchange(&mut server, &app, &[0x08, 0x01, 0x00, 0xFF, 0xFF, 0x2A, 0x2B], Sec::Encrypted);
+    assert_eq!(hash, Some([&[0x09, 0x12, 0x03, 0x00][..], &DB.hash()].concat()));
+    assert!(!server.change_aware());
+    assert!(!out_of_sync(
+        server.handle_on(enhanced, &read, Sec::Encrypted, &app, &mut slot).and_then(|len| slot.get(..len))
+    ));
+    assert!(server.change_aware());
+}
+
+#[test]
+fn without_robust_caching_a_change_unaware_client_is_served() {
+    let app = App::new();
+    let mut server = Server::new(&DB);
+    server.restore_client_features(0x06);
+    server.set_change_unaware();
+    assert_eq!(
+        exchange(&mut server, &app, &[0x0A, LEVEL_CCC, 0x00], Sec::Encrypted).as_deref(),
+        Some(&[0x0B, 0x00, 0x00][..])
+    );
+    assert!(!server.change_aware());
 }

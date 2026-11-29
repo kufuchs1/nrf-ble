@@ -430,8 +430,9 @@ pub enum ConnEvent {
     /// The bonded central changed its subscriptions, or with the feature
     /// `eatt` its Client Supported Features ([`Bond::client_features`]), or
     /// with the feature `directed-advertising` did not answer directed
-    /// advertising ([`Bond::directed_works`]): the bond to store in place of
-    /// the stored one.
+    /// advertising ([`Bond::directed_works`]), or became change-aware of a
+    /// table with the Service Changed characteristic ([`Bond::layout`]): the
+    /// bond to store in place of the stored one.
     BondUpdated(Bond),
     /// A pairing made this bond, which the firmware stores: reported once
     /// the central acknowledged our identity keys. A pairing whose central

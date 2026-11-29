@@ -10,8 +10,11 @@
 //! the feature `eatt` an enhanced bearer, which serves every request but the
 //! Exchange MTU (Request Not Supported, 0x06). One request is outstanding on
 //! each bearer at a time, so the engine keeps one response slot of
-//! [`ATT_MAX`] octets for each. Indications are not sent, Service Changed's
-//! included, and a Handle Value Confirmation is ignored on any bearer.
+//! [`ATT_MAX`] octets for each. The one indication the server renders is
+//! Service Changed's ([`Server::service_changed_indication`]), which the
+//! engine sends on the fixed channel; the server itself ignores a Handle
+//! Value Confirmation on any bearer, and the engine takes the one that
+//! answers that indication.
 //!
 //! It serves exactly these requests:
 //!
@@ -80,6 +83,30 @@
 //!
 //! Notifications need the security their characteristic was declared with,
 //! also for a characteristic that can be neither read nor written.
+//!
+//! # Change-aware clients
+//!
+//! The server keeps whether its client is change-aware (Core specification,
+//! volume 3, part G, section 2.5.2.1, [`Server::change_aware`]): every client
+//! is, but for a bonded client whose bond keeps another layout than the
+//! table's, which only a table with the Service Changed characteristic
+//! makes, as after a firmware update with another table. The engine marks
+//! that client change-unaware once the link is encrypted with the bond's key
+//! ([`Server::set_change_unaware`]); it becomes change-aware when it confirms
+//! the Service Changed indication. With the feature `eatt`, a change-unaware
+//! client that set Robust Caching (bit 0 of its Client Supported Features)
+//! gets Database Out Of Sync (0x12) for each request that names attribute
+//! handles, as Zephyr's ATT server answers it: Read, Read Blob, Read Multiple
+//! Variable Length, Write Request, Prepare Write, and Read By Type, but for
+//! one of includes or characteristic declarations or one over the whole range
+//! 0x0001 to 0xFFFF, as `BlueZ` reads the Database Hash with. Its Write
+//! Commands are ignored. Discovery by group, Find Information, Find By Type
+//! Value, Exchange MTU and Execute Write are served. Such a client becomes
+//! change-aware, and its request is served, once it read the Database Hash
+//! on the link, or once the fixed channel answered it with the error while no
+//! enhanced bearer was open, and then sends another such request: as Zephyr's
+//! `bt_gatt_change_aware`, which counts the error only on the fixed channel
+//! alone.
 
 use crate::host::gatt::{
     AttError,
@@ -97,6 +124,8 @@ use crate::host::gatt::{
     Uuid,
     Value,
 };
+#[cfg(feature = "eatt")]
+use crate::host::gatt::{CHARACTERISTIC, DATABASE_HASH, INCLUDE};
 #[cfg(feature = "eatt")] use core::mem;
 
 /// The default ATT MTU.
@@ -180,6 +209,10 @@ pub const MULTIPLE_NOTIFICATION: u8 = 0x23;
 /// Notifications (2).
 #[cfg(feature = "eatt")]
 pub const CLIENT_FEATURES: u8 = 0x07;
+/// Client Supported Features bit 0: the client uses Robust Caching, and a
+/// request of it while it is change-unaware gets Database Out Of Sync (0x12).
+#[cfg(feature = "eatt")]
+pub const ROBUST_CACHING: u8 = 0x01;
 /// Client Supported Features bit 2: the client takes Multiple Handle Value
 /// Notifications.
 #[cfg(feature = "eatt")]
@@ -260,11 +293,34 @@ struct Prepared {
     offset: u16,
 }
 
+/// What Robust Caching keeps of a client on its link
+/// ([`Server::change_aware`]).
+#[cfg(feature = "eatt")]
+#[derive(Clone, Copy, Debug)]
+struct Caching {
+    /// Whether an enhanced bearer is open besides the fixed channel
+    /// ([`Server::set_enhanced_open`]): Database Out Of Sync on the fixed
+    /// channel then makes the client change-aware no more.
+    enhanced_open: bool,
+    /// Whether the client read the Database Hash on this link.
+    hash_read:     bool,
+    /// Whether the fixed channel answered a request with Database Out Of
+    /// Sync since the client was last change-aware.
+    out_of_sync:   bool,
+}
+
 /// The attribute server of one link: the table and the link's client
 /// characteristic configuration.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Server {
+    /// Whether the client is change-aware: true but for a bonded client whose
+    /// bond keeps another layout ([`Self::set_change_unaware`]), until it
+    /// becomes change-aware again.
+    aware:           bool,
+    /// What Robust Caching keeps of the client.
+    #[cfg(feature = "eatt")]
+    caching:         Caching,
     /// The client's Client Supported Features, bits 0 to 2.
     #[cfg(feature = "eatt")]
     client_features: u8,
@@ -322,6 +378,17 @@ impl Server {
                 .clamp(MTU.saturating_cast::<u16>(), ATT_MAX.saturating_cast::<u16>());
         }
     }
+
+    /// Whether the client is change-aware (Core specification, volume 3,
+    /// part G, section 2.5.2.1): true on a new link, false for a bonded
+    /// client whose bond keeps another layout ([`Self::set_change_unaware`])
+    /// until it confirms the Service Changed indication
+    /// ([`Self::set_change_aware`]) or, with Robust Caching, until it
+    /// reads the Database Hash, or gets Database Out Of Sync on the fixed
+    /// channel as its only bearer, and then sends another request.
+    #[inline]
+    #[must_use = "the state is only read"]
+    pub const fn change_aware(&self) -> bool { self.aware }
 
     /// The client's Client Supported Features, bits 0 to 2: written on this
     /// link, or restored from the bond ([`Self::restore_client_features`]).
@@ -452,6 +519,16 @@ impl Server {
             // The ATT MTU of an enhanced bearer is the channel's.
             return Some(error_response(out, opcode, 0, AttError::REQUEST_NOT_SUPPORTED));
         }
+        #[cfg(feature = "eatt")]
+        if self.out_of_sync_gate(bearer, opcode, params) {
+            // A command is ignored; a request gets the error, naming the
+            // handle it starts with.
+            if opcode & COMMAND_FLAG != 0 {
+                return None;
+            }
+            let handle = params.first_chunk::<2>().map_or(0, |&bytes| u16::from_le_bytes(bytes));
+            return Some(error_response(out, opcode, handle, AttError::DATABASE_OUT_OF_SYNC));
+        }
         let answer = match opcode {
             EXCHANGE_MTU_REQUEST => {
                 // The response goes out within the ATT MTU before it.
@@ -477,11 +554,16 @@ impl Server {
                 let _ignored: Result<(), Failure> = self.write(params, level, app, false);
                 return None;
             },
-            // Commands, and what a client sends only as a server: no
-            // indication is sent, so nothing waits for a confirmation.
+            // Commands, and what a client sends only as a server: the
+            // engine takes the confirmation of its Service Changed
+            // indication itself.
             _ if !is_request(opcode) => return None,
             _ => Err((0, AttError::REQUEST_NOT_SUPPORTED)),
         };
+        #[cfg(feature = "eatt")]
+        if answer.is_ok() && self.reads_hash(opcode, params) {
+            self.caching.hash_read = true;
+        }
         Some(answer.unwrap_or_else(|(handle, error)| error_response(out, opcode, handle, error)))
     }
 
@@ -490,9 +572,12 @@ impl Server {
     #[must_use = "the server is only built"]
     pub const fn new(db: &'static Db) -> Self {
         Self {
+            aware: true,
             #[cfg(feature = "eatt")]
             client_features: 0,
             db,
+            #[cfg(feature = "eatt")]
+            caching: Caching { enhanced_open: false, hash_read: false, out_of_sync: false },
             #[cfg(feature = "att-mtu")]
             mtu: MTU.saturating_cast(),
             #[cfg(feature = "eatt")]
@@ -555,6 +640,57 @@ impl Server {
             rest = tail;
         }
         Ok(writer.finish())
+    }
+
+    /// Whether a request with `opcode` and `params` that arrives on `bearer`
+    /// gets Database Out Of Sync, or a command is ignored: from a client that
+    /// uses Robust Caching (bit 0 of its Client Supported Features) and is
+    /// change-unaware, for a request that names attribute handles, as Zephyr's
+    /// ATT server gates them with `bt_gatt_change_aware`: Read, Read Blob,
+    /// Read Multiple Variable Length, Write Request and Command, Prepare
+    /// Write, and Read By Type, but for one of includes or characteristic
+    /// declarations or over the whole range 0x0001 to 0xFFFF, by which the
+    /// client reads the Database Hash. Such a request makes the client
+    /// change-aware instead, and is served, once it read the Database Hash
+    /// before, or once the fixed channel, its only bearer, answered one with
+    /// the error (Core specification, volume 3, part G, section 2.5.2.1).
+    #[cfg(feature = "eatt")]
+    fn out_of_sync_gate(&mut self, bearer: Bearer, opcode: u8, params: &[u8]) -> bool {
+        if self.aware || self.client_features & ROBUST_CACHING == 0 || params.len() < 2 {
+            return false;
+        }
+        let gated = match opcode {
+            READ_REQUEST
+            | READ_BLOB_REQUEST
+            | READ_MULTIPLE_VARIABLE_REQUEST
+            | WRITE_REQUEST
+            | WRITE_COMMAND
+            | PREPARE_WRITE_REQUEST => true,
+            READ_BY_TYPE_REQUEST => match *params {
+                [0x01, 0x00, 0xFF, 0xFF, ..] => false,
+                [_, _, _, _, ..] => {
+                    let kind = params.get(4..).unwrap_or_default();
+                    !Uuid::U16(INCLUDE).matches(kind) && !Uuid::U16(CHARACTERISTIC).matches(kind)
+                },
+                _ => false,
+            },
+            _ => false,
+        };
+        if !gated {
+            return false;
+        }
+        let is_request = opcode & COMMAND_FLAG == 0;
+        let caching = self.caching;
+        if is_request
+            && (caching.hash_read || (bearer == Bearer::Fixed && caching.out_of_sync && !caching.enhanced_open))
+        {
+            self.set_aware();
+            return false;
+        }
+        if is_request && bearer == Bearer::Fixed {
+            self.caching.out_of_sync = true;
+        }
+        true
     }
 
     /// The characteristic properties of the characteristic that owns the
@@ -735,6 +871,22 @@ impl Server {
         Ok(writer.finish())
     }
 
+    /// Whether a request with `opcode` and `params`, answered without an
+    /// error, read the Database Hash: a Read By Type of its type, or a Read,
+    /// Read Blob or Read Multiple Variable Length that names its handle.
+    #[cfg(feature = "eatt")]
+    fn reads_hash(&self, opcode: u8, params: &[u8]) -> bool {
+        let is_hash = |bytes: &[u8; 2]| {
+            self.db.attr(u16::from_le_bytes(*bytes)).is_some_and(|attr| attr.value_source() == Value::Hash)
+        };
+        match opcode {
+            READ_BY_TYPE_REQUEST => params.get(4..).is_some_and(|kind| Uuid::U16(DATABASE_HASH).matches(kind)),
+            READ_REQUEST | READ_BLOB_REQUEST => params.first_chunk::<2>().is_some_and(is_hash),
+            READ_MULTIPLE_VARIABLE_REQUEST => params.as_chunks::<2>().0.iter().any(is_hash),
+            _ => false,
+        }
+    }
+
     /// Takes the client characteristic configuration a bond restores. It
     /// counts as written on no link yet.
     ///
@@ -752,6 +904,52 @@ impl Server {
     #[cfg(feature = "eatt")]
     #[inline]
     pub const fn restore_client_features(&mut self, bits: u8) { self.client_features |= bits & CLIENT_FEATURES; }
+
+    /// The Service Changed indication for the whole range of handles, 0x0001
+    /// to 0xFFFF, as Zephyr's `sc_indicate` sends it when the hash changed,
+    /// written into `out`; returns its length. `None` unless the table has
+    /// the characteristic and the client enabled its indications.
+    #[inline]
+    pub const fn service_changed_indication(&self, out: &mut [u8; MTU]) -> Option<usize> {
+        let changed = self.db.service_changed()?;
+        let index = changed.cccd()?;
+        if !self.subscriptions.indicating(index) {
+            return None;
+        }
+        let mut writer = Writer::new(out, INDICATION);
+        writer.push(&changed.handle().to_le_bytes());
+        writer.push(&[0x01, 0x00, 0xFF, 0xFF]);
+        Some(writer.finish())
+    }
+
+    /// The client is change-aware again: the state of Robust Caching starts
+    /// anew.
+    const fn set_aware(&mut self) {
+        self.aware = true;
+        #[cfg(feature = "eatt")]
+        {
+            self.caching.out_of_sync = false;
+        }
+    }
+
+    /// Notes that the client is change-aware: it confirmed the Service
+    /// Changed indication, or a pairing on the link made a new bond.
+    #[inline]
+    pub const fn set_change_aware(&mut self) { self.set_aware(); }
+
+    /// Notes that the bonded client of the link, encrypted with its key, is
+    /// change-unaware: its bond keeps another layout than the table's
+    /// ([`crate::host::bond::Bond::layout_known`]).
+    #[inline]
+    pub const fn set_change_unaware(&mut self) { self.aware = false; }
+
+    /// Notes whether an enhanced bearer is open besides the fixed channel:
+    /// while one is, Database Out Of Sync on the fixed channel and a further
+    /// request make the client change-aware no more, as Zephyr's
+    /// `bt_gatt_change_aware` counts that only on the fixed channel alone.
+    #[cfg(feature = "eatt")]
+    #[inline]
+    pub const fn set_enhanced_open(&mut self, open: bool) { self.caching.enhanced_open = open; }
 
     /// The link's client characteristic configuration.
     #[inline]

@@ -104,6 +104,30 @@ regardless, as the HID Device may not persist them"), so the bond's restored sub
 a shorter idle for them would gain nothing with BlueZ. The 1 s fallback is for a table without input reports or a
 central that writes none of their descriptors.
 
+### Service Changed
+
+A table whose layout can change, as a firmware update may change it, declares the Service Changed characteristic
+(0x2A05, indicate only, no value, open, with its client characteristic configuration) first in the GATT service, after
+only services whose layout never changes, so its handles never move; `gatt::Db::new` refuses it anywhere else. The
+host then keeps each bonded client's change-aware state (Core, Vol 3, Part G, 2.5.2.1) in its bond, as the first four
+octets of the Database Hash the client last learned (`Bond::layout`, stored in octets 46 to 49). Once a reconnection is
+encrypted with the bond's key and the bond keeps another layout than the table's, the client is change-unaware:
+
+- the Service Changed indication for handles 0x0001 to 0xFFFF goes out on the fixed channel as soon as the client
+  enabled it, restored from the bond or written on the link, once per link, as Zephyr sends it on such a reconnection;
+- with `eatt`, a client that set Robust Caching gets Database Out Of Sync (0x12) for each request that names attribute
+  handles (Read, Read Blob, Read Multiple Variable Length, Write, Prepare Write, Read By Type but for includes,
+  characteristic declarations or the whole range), and its Write Commands are ignored, as in Zephyr; discovery by
+  group, Find Information and the Database Hash's read over the whole range, as BlueZ makes it, are served.
+
+The client becomes change-aware when it confirms the indication or, with Robust Caching, when it read the Database
+Hash or got the error on the fixed channel alone and then sends another request. The bond then records the table's
+layout and `ConnEvent::BondUpdated` hands it to the firmware to store. A bond made under a table without Service
+Changed is taken as change-unaware, its subscriptions moved to the places the new descriptor gives them
+(`Bond::for_table`), so existing bonds keep working. BlueZ also reads the Database Hash on each reconnection and
+discovers again when it changed; the indication tells any other client. There is no 30 s confirmation timer: without
+a confirmation the client stays change-unaware, and the next link sends the indication again.
+
 ## Optional features
 
 Each is off by default, so a device without it builds exactly as without the feature:
@@ -204,9 +228,8 @@ Each is off by default, so a device without it builds exactly as without the fea
   Variable Length (0x20), Prepare and Execute Write for one value of up to 22 octets (`att::PREPARE_MAX`; anything else
   gets Prepare Queue Full, 0x09), and `Conn::notify_multiple` sends a Multiple Handle Value Notification (0x23) of two
   values or more in one PDU of 23 octets to a client that set bit 2 of its features (`NotifyError::Unsupported`
-  otherwise). Robust Caching (bit 0) is stored, not acted on: the server never answers Database Out Of Sync (0x12). That
-  is enough for a table without Service Changed; a table with both Service Changed and the Database Hash would have to
-  serve Robust Caching (GATT 2.5.2.1), which the host does not do.
+  otherwise). Robust Caching (bit 0) matters only for a table with Service Changed (see
+  [Service Changed](#service-changed)): a change-unaware client that set it gets Database Out Of Sync (0x12).
 - **`event-timing`**: `Link::next_connection_event(epoch)` tells when the link layer listens next and until when a
   fragment queued then still goes out at that event (see [The typed link API](#the-typed-link-api)), for a firmware
   that takes its input just before an event, such as a mouse that reads its sensor in time for the report to ride

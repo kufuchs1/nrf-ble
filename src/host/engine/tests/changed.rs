@@ -1,0 +1,227 @@
+//! The Service Changed characteristic and the change-aware state of the
+//! bonded client: the indication to a change-unaware client, the bond that
+//! records the layout once the client is change-aware, and with the feature
+//! `eatt` Robust Caching's Database Out Of Sync (0x12).
+
+use super::*;
+use crate::host::gatt::{CCC_INDICATE, Uuid, Value};
+
+/// The battery level the handler reads.
+const LEVEL: ValueId = ValueId::new(0);
+
+crate::gatt! {
+    /// A table with Service Changed first in its GATT service.
+    const DB;
+    service 0x1800 {
+        char 0x2A00 [read] = Value::Const(b"Test");
+    }
+    service 0x1801 {
+        /// The Service Changed characteristic.
+        char SERVICE_CHANGED: 0x2A05 [indicate] = Value::Empty;
+        ccc;
+        char 0x2B2A [read] = Value::Hash;
+        #[cfg(feature = "eatt")]
+        char 0x2B29 [read, write] = Value::ClientFeatures;
+        #[cfg(feature = "eatt")]
+        char 0x2B3A [read] = Value::ServerFeatures;
+    }
+    service 0x180F {
+        /// The battery level.
+        char BATTERY: 0x2A19 [read, notify] = Value::Dynamic(LEVEL);
+        ccc;
+    }
+}
+
+/// The handle of the Client Supported Features' value.
+#[cfg(feature = "eatt")]
+const CLIENT_FEATURES: u16 = 11;
+/// The Service Changed indication for the whole range.
+const INDICATION: [u8; 7] = [0x1D, 6, 0, 0x01, 0x00, 0xFF, 0xFF];
+
+/// The bond of the central of [`reconnect`] on [`DB`], with Service
+/// Changed's indications enabled if `indicating`, the Client Supported
+/// Features `features`, and a layout that is not the table's, as after a
+/// firmware update, if `stale`.
+fn bond(indicating: bool, features: u8, stale: bool) -> Bond {
+    let mut bond = Bond::new(
+        IdentityAddress::valid(Peer::new(CENTRAL_IDENTITY, false)),
+        None,
+        [0x77; 16],
+        identity().variant(),
+        &DB,
+    );
+    if indicating {
+        bond.cccd = u32::from(CCC_INDICATE);
+    }
+    bond.client_features = features;
+    if stale {
+        bond.layout = bond.layout.map(|layout| !layout);
+    }
+    bond
+}
+
+/// A reconnection of the bonded central of `bond`, encrypted with its key;
+/// returns the engine and the link's epoch, its encryption event taken.
+fn reconnect(bond: Bond) -> (Engine, Epoch) {
+    let mut engine = Engine::new(&DB, example::CONFIG);
+    engine.advertise(false, &identity(), Some(bond), Duration::from_secs(20));
+    engine.connected(&info(Peer::new([3; 6], true), Some(Peer::new(CENTRAL_IDENTITY, false))), at(0));
+    let connected = engine.epoch();
+    assert!(connected.is_some(), "connected");
+    let epoch = connected.unwrap_or(Epoch::for_test(0));
+    engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(0));
+    assert_eq!(engine.take_command(0, at(0)), Some(Command::HoldLatency(true)));
+    assert_eq!(engine.take_command(0, at(0)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
+    engine.on_event(&Event::Encryption { on: true, refresh: false, status: 0 }, at(10));
+    assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: true }));
+    (engine, epoch)
+}
+
+/// The next event, which is to be a [`ConnEvent::BondUpdated`]: its bond.
+fn updated(engine: &mut Engine, epoch: Epoch) -> Bond {
+    let event = engine.take_event(epoch);
+    assert!(matches!(event, Some(ConnEvent::BondUpdated(_))), "no update");
+    match event {
+        Some(ConnEvent::BondUpdated(bond)) => bond,
+        _ => bond(false, 0, true),
+    }
+}
+
+/// A Read Request of the battery level.
+fn read_battery() -> [u8; 3] {
+    let [handle0, handle1] = BATTERY.handle().to_le_bytes();
+    [0x0A, handle0, handle1]
+}
+
+#[test]
+fn the_table_keeps_service_changed_first_in_its_gatt_service() {
+    let changed = assert_some!(DB.service_changed());
+    assert_eq!((changed.handle(), changed.cccd()), (6, Some(0)));
+    assert_eq!(SERVICE_CHANGED, changed);
+    assert_eq!(assert_some!(DB.attr(5)).uuid(), Uuid::U16(0x2A05));
+}
+
+#[test]
+fn a_change_unaware_client_gets_the_indication_once_and_its_confirmation_stores_the_layout() {
+    let mut device = Device(9);
+    let (mut engine, epoch) = reconnect(bond(true, 0, true));
+    assert!(engine.has_output());
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(10))), [INDICATION]);
+    assert_eq!(engine.take_event(epoch), None, "nothing to store before the confirmation");
+    assert!(!assert_some!(engine.bond()).layout_known(&DB));
+    receive_as(&mut engine, &mut device, 4, &[0x1E], true, at(20));
+    let stored = updated(&mut engine, epoch);
+    assert!(stored.layout_known(&DB));
+    assert!(assert_some!(Bond::from_bytes(&stored.to_bytes())).layout_known(&DB));
+    // Once per link: a second confirmation, or any later traffic, sends
+    // nothing more.
+    receive_as(&mut engine, &mut device, 4, &[0x1E], true, at(30));
+    assert_eq!(drain(&mut engine, 4, at(30)), []);
+    assert_eq!(engine.take_event(epoch), None);
+}
+
+#[test]
+fn the_indication_waits_for_the_client_to_enable_it() {
+    let mut device = Device(9);
+    let (mut engine, epoch) = reconnect(bond(false, 0, true));
+    assert_eq!(drain(&mut engine, 4, at(10)), []);
+    // The client discovers the table again and enables the indication: the
+    // Write Response, then the indication.
+    receive_as(&mut engine, &mut device, 4, &[0x12, 7, 0, 0x02, 0x00], true, at(20));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(20))), [&[0x13][..], &INDICATION]);
+    let stored = updated(&mut engine, epoch);
+    assert_eq!(stored.cccd, u32::from(CCC_INDICATE));
+    assert!(!stored.layout_known(&DB));
+    receive_as(&mut engine, &mut device, 4, &[0x1E], true, at(30));
+    assert!(updated(&mut engine, epoch).layout_known(&DB));
+}
+
+#[test]
+fn a_change_aware_client_and_a_new_bond_get_no_indication() {
+    let mut device = Device(9);
+    let (mut engine, epoch) = reconnect(bond(true, 0, false));
+    assert_eq!(drain(&mut engine, 4, at(10)), []);
+    receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(20));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(20))), [[0x0B, 90]]);
+    assert_eq!(engine.take_event(epoch), None);
+    // A link not yet encrypted with the bond's key is no bonded client's.
+    let mut fresh = Engine::new(&DB, example::CONFIG);
+    fresh.advertise(false, &identity(), Some(bond(true, 0, true)), Duration::from_secs(20));
+    fresh.connected(&info(Peer::new([3; 6], true), Some(Peer::new(CENTRAL_IDENTITY, false))), at(0));
+    assert_eq!(drain(&mut fresh, 4, at(0)), []);
+}
+
+#[test]
+fn a_bond_from_a_table_without_service_changed_moves_its_subscriptions_and_learns_the_layout() {
+    let mut device = Device(9);
+    // The battery level's notifications, at its index before the table had
+    // Service Changed, and no layout.
+    let mut old = bond(false, 0, false);
+    old.layout = None;
+    old.cccd = 0x0001;
+    let (mut engine, epoch) = reconnect(old);
+    assert!(engine.is_subscribed(epoch, BATTERY));
+    assert_eq!(drain(&mut engine, 4, at(10)), []);
+    receive_as(&mut engine, &mut device, 4, &[0x12, 7, 0, 0x02, 0x00], true, at(20));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(20))), [&[0x13][..], &INDICATION]);
+    assert_eq!(updated(&mut engine, epoch).cccd, 0x0006);
+    receive_as(&mut engine, &mut device, 4, &[0x1E], true, at(30));
+    let stored = updated(&mut engine, epoch);
+    assert!(stored.layout_known(&DB));
+    assert_eq!(stored.cccd, 0x0006);
+}
+
+/// A client that uses Robust Caching gets Database Out Of Sync while it is
+/// change-unaware, and is change-aware at its next request.
+#[cfg(feature = "eatt")]
+#[test]
+fn a_change_unaware_client_with_robust_caching_gets_database_out_of_sync_once() {
+    let mut device = Device(9);
+    let (mut engine, epoch) = reconnect(bond(false, 0x01, true));
+    let [handle0, handle1] = BATTERY.handle().to_le_bytes();
+    // Discovery by group and by type of characteristic declarations is not
+    // held back.
+    receive_as(&mut engine, &mut device, 4, &[0x10, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x28], true, at(20));
+    let groups = att_pdus(&drain(&mut engine, 4, at(20)));
+    assert_eq!(groups.first().and_then(|pdu| pdu.first()), Some(&0x11));
+    receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(30));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(30))), [[0x01, 0x0A, handle0, handle1, 0x12]]);
+    assert_eq!(engine.take_event(epoch), None);
+    receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(40));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(40))), [[0x0B, 90]]);
+    assert!(updated(&mut engine, epoch).layout_known(&DB));
+}
+
+/// Reading the Database Hash over the whole range is served while the
+/// client is change-unaware, and makes it change-aware at its next request;
+/// a command in between is ignored.
+#[cfg(feature = "eatt")]
+#[test]
+fn reading_the_hash_makes_a_client_with_robust_caching_change_aware() {
+    let mut device = Device(9);
+    let (mut engine, epoch) = reconnect(bond(false, 0x01, true));
+    receive_as(&mut engine, &mut device, 4, &[0x08, 0x01, 0x00, 0xFF, 0xFF, 0x2A, 0x2B], true, at(20));
+    let hash = [&[0x09, 0x12, 0x09, 0x00][..], &DB.hash()].concat();
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(20))), [hash]);
+    assert_eq!(engine.take_event(epoch), None);
+    let [ccc0, ccc1] = BATTERY.handle().strict_add(1).to_le_bytes();
+    receive_as(&mut engine, &mut device, 4, &[0x52, ccc0, ccc1, 0x01, 0x00], true, at(30));
+    assert!(!engine.is_subscribed(epoch, BATTERY), "a command of a change-unaware client is ignored");
+    receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(40));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(40))), [[0x0B, 90]]);
+    assert!(updated(&mut engine, epoch).layout_known(&DB));
+    let [features0, features1] = CLIENT_FEATURES.to_le_bytes();
+    receive_as(&mut engine, &mut device, 4, &[0x0A, features0, features1], true, at(50));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(50))), [[0x0B, 0x01]]);
+}
+
+/// Without Robust Caching a change-unaware client is served as any other.
+#[cfg(feature = "eatt")]
+#[test]
+fn without_robust_caching_a_change_unaware_client_is_served() {
+    let mut device = Device(9);
+    let (mut engine, epoch) = reconnect(bond(false, 0x02, true));
+    receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(20));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(20))), [[0x0B, 90]]);
+    assert_eq!(engine.take_event(epoch), None, "still change-unaware");
+}

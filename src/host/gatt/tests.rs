@@ -453,3 +453,61 @@ fn with_eatt_the_features_are_checked() {
     ]);
     assert!(catch_unwind(|| Db::new(attrs.leak())).err().is_some());
 }
+
+/// A table of the GATT service with Service Changed declared with `props`,
+/// `sec` and `value` and its configuration, after the Database Hash if
+/// `late`, in the service `service`.
+fn changed_table(service: u16, late: bool, props: u8, sec: Sec, value: Value) -> Db {
+    let mut attrs: Vec<Attr> = Vec::from([Attr::service(Uuid::U16(service))]);
+    let hash = [
+        Attr::characteristic(Uuid::U16(DATABASE_HASH), PROP_READ),
+        Attr::value(Uuid::U16(DATABASE_HASH), PROP_READ, Sec::Open, Value::Hash),
+    ];
+    if late {
+        attrs.extend_from_slice(&hash);
+    }
+    attrs.push(Attr::characteristic(Uuid::U16(SERVICE_CHANGED), props));
+    attrs.push(Attr::value(Uuid::U16(SERVICE_CHANGED), props, sec, value));
+    attrs.push(Attr::cccd(sec, 0));
+    if !late {
+        attrs.extend_from_slice(&hash);
+    }
+    Db::new(attrs.leak())
+}
+
+#[test]
+fn service_changed_first_in_the_gatt_service_is_taken() {
+    let db = changed_table(GATT_SERVICE, false, PROP_INDICATE, Sec::Open, Value::Empty);
+    let changed = assert_some!(db.service_changed());
+    assert_eq!((changed.handle(), changed.cccd()), (3, Some(0)));
+}
+
+#[test]
+#[should_panic(expected = "the Service Changed characteristic is declared once, first in the GATT service")]
+fn service_changed_in_another_service_is_refused() {
+    changed_table(0x180F, false, PROP_INDICATE, Sec::Open, Value::Empty);
+}
+
+#[test]
+#[should_panic(expected = "the Service Changed characteristic is declared once, first in the GATT service")]
+fn service_changed_after_another_characteristic_is_refused() {
+    changed_table(GATT_SERVICE, true, PROP_INDICATE, Sec::Open, Value::Empty);
+}
+
+#[test]
+#[should_panic(expected = "with indicate only")]
+fn service_changed_that_can_be_read_is_refused() {
+    changed_table(GATT_SERVICE, false, PROP_INDICATE | PROP_READ, Sec::Open, Value::Empty);
+}
+
+#[test]
+#[should_panic(expected = "the Service Changed characteristic is open and holds no value")]
+fn service_changed_that_needs_encryption_is_refused() {
+    changed_table(GATT_SERVICE, false, PROP_INDICATE, Sec::Encrypted, Value::Empty);
+}
+
+#[test]
+#[should_panic(expected = "the Service Changed characteristic is open and holds no value")]
+fn service_changed_with_a_value_is_refused() {
+    changed_table(GATT_SERVICE, false, PROP_INDICATE, Sec::Open, Value::Const(&[1, 0, 0xFF, 0xFF]));
+}

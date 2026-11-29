@@ -13,6 +13,18 @@
 //! no layout: [`Bond::new`] takes it from the table, and
 //! [`Bond::layout_known`] holds for such a table whatever the bond keeps.
 //!
+//! For a table with it, the layout is the bonded client's change-aware state
+//! (Core specification, volume 3, part G, section 2.5.2.1), which persists
+//! across its connections: the client is change-aware while the bond keeps
+//! the table's current layout, and change-unaware once a firmware with
+//! another table runs. The host then sends it the Service Changed indication
+//! and serves its Robust Caching (see [`crate::host::att`]), and records the
+//! current layout once the client is change-aware again
+//! ([`crate::host::ConnEvent::BondUpdated`]). A bond made under a table
+//! without the characteristic keeps no layout and, restored on a table with
+//! it, is change-unaware; [`Bond::for_table`] also moves its subscriptions
+//! to the places they have there.
+//!
 //! The firmware stores a bond in flash as [`BOND_LEN`] octets
 //! ([`Bond::to_bytes`] and [`Bond::from_bytes`]); this module knows nothing
 //! about flash. The first octet is a version, [`BOND_VERSION`], so erased
@@ -103,8 +115,8 @@ pub struct Bond {
     /// the firmware itself, sets it again.
     pub directed_works:  bool,
     /// The first four octets of the table's Database Hash, least significant
-    /// octet first, as the central last learned the table; only for a table
-    /// with the Service Changed characteristic.
+    /// octet first, as the central last learned the table: its change-aware
+    /// state, only for a table with the Service Changed characteristic.
     pub layout:          Option<u32>,
     /// Our identity's variant at the pairing.
     pub local:           Variant,
@@ -118,6 +130,28 @@ pub struct Bond {
 }
 
 impl Bond {
+    /// The bond as the table `db` takes it. A bond made under a table
+    /// without the Service Changed characteristic, which keeps no layout,
+    /// restored on a table with it: its subscriptions from the Service
+    /// Changed characteristic's descriptor index on move up one place, as
+    /// adding the characteristic moved those descriptors, and it keeps a
+    /// layout that is not `db`'s, so its client counts as change-unaware. Any
+    /// other bond is returned as it is.
+    #[inline]
+    #[must_use = "the bond is only converted"]
+    pub fn for_table(mut self, db: &Db) -> Self {
+        let (None, Some(current), Some(index)) =
+            (self.layout, layout(db), db.service_changed().and_then(|changed| changed.cccd()))
+        else {
+            return self;
+        };
+        let shift = u32::from(index).saturating_mul(2);
+        let below = 1_u32.unbounded_shl(shift).wrapping_sub(1);
+        self.cccd = (self.cccd & below) | (self.cccd & !below).unbounded_shl(2);
+        self.layout = Some(!current);
+        self
+    }
+
     /// The bond as stored, `bytes`, or `None` for another version, erased
     /// flash or a record whose fields contradict each other: a key or layout
     /// given without its flag, an identity resolving key flagged but zero, a
@@ -165,13 +199,22 @@ impl Bond {
         })
     }
 
-    /// Whether the central knows the table's current layout: always for a
-    /// table without the Service Changed characteristic, which keeps none.
-    /// Otherwise the central would need the Service Changed indication,
-    /// which the host does not send.
+    /// Whether the central knows the table's current layout, the bonded
+    /// client's change-aware state: always for a table without the Service
+    /// Changed characteristic, which keeps none.
     #[inline]
     #[must_use = "the comparison is only computed"]
     pub fn layout_known(&self, db: &Db) -> bool { layout(db).is_none_or(|current| self.layout == Some(current)) }
+
+    /// Records that the central knows `db`'s current layout, the client
+    /// being change-aware; returns whether the bond changed.
+    #[inline]
+    pub fn learn_layout(&mut self, db: &Db) -> bool {
+        let current = layout(db);
+        let changed = self.layout != current;
+        self.layout = current;
+        changed
+    }
 
     /// A bond from an unauthenticated pairing, with no subscriptions and no
     /// Client Supported Features bits yet, keeping `db`'s layout if it has the

@@ -201,6 +201,12 @@ fn exchange(server: &mut Server, app: &App, request: &[u8], level: Sec) -> Optio
     assert_eq!(twin.client_features, server.client_features, "request {request:02X?}");
     #[cfg(feature = "eatt")]
     assert_eq!(
+        (twin.aware, twin.caching.hash_read, twin.caching.out_of_sync),
+        (server.aware, server.caching.hash_read, server.caching.out_of_sync),
+        "request {request:02X?}"
+    );
+    #[cfg(feature = "eatt")]
+    assert_eq!(
         (twin.prepared.handle, twin.prepared.offset, twin.prepared.value()),
         (server.prepared.handle, server.prepared.offset, server.prepared.value()),
         "request {request:02X?}"
