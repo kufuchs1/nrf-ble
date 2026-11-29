@@ -212,6 +212,15 @@ const NO_DRIFT: (i32, Micros) = (0, Micros::ZERO);
 const MD: u8 = 0x10;
 /// Queued PDUs.
 const QUEUE_LEN: usize = 4;
+/// Places of the queue that answers to the central's control PDUs leave
+/// free, for a PDU this side queues on its own: our `LL_START_ENC_REQ`
+/// behind the `LL_ENC_RSP` that answered the central's request, the
+/// termination the host asks for, or the deferred answer to a parameter
+/// request. A central that withholds its acknowledgements but keeps
+/// sending control PDUs has them refused before the queue fills up
+/// ([`Connection::prepare_room`]); the queue ending the link when it is
+/// full anyway ([`Connection::enqueue`]) is the last resort.
+const QUEUE_RESERVE: usize = 1;
 /// Extra listening before the earliest expected packet.
 const RX_MARGIN_US: Micros = Micros(30);
 /// Extra listening after the latest expected access address.
@@ -2818,14 +2827,20 @@ impl Connection {
     }
 
     /// The air time of another exchange at the current lengths, and the room
-    /// for the central's packets in the coming event.
+    /// for the central's packets in the coming event. A control PDU may
+    /// queue an answer, so it needs a place of the queue as well as one to
+    /// wait in, beside those the PDUs already waiting may take and
+    /// [`QUEUE_RESERVE`]: without, it is not acknowledged and the central
+    /// sends it again once ours have gone out.
     fn prepare_room(&mut self, shared: &Shared) {
         self.exchange_budget_us = self.exchange_us();
         let free = RX_SLOTS.saturating_sub(self.pending.len());
+        let answers =
+            QUEUE_LEN.saturating_sub(self.queue.len()).saturating_sub(self.pending.len()).saturating_sub(QUEUE_RESERVE);
         // Data waits while the host has not got the link's start, so it
         // never learns of data before the link.
         let acl = if self.notifications.iter().flatten().any(Event::is_connected) { 0 } else { shared.acl_room() };
-        self.room = Room { acl: acl.saturating_cast(), control: free.saturating_cast() };
+        self.room = Room { acl: acl.saturating_cast(), control: free.min(answers).saturating_cast() };
     }
 
     /// Prepares the coming event again at `now` for a radio start at

@@ -573,6 +573,31 @@ fn control_queue_overflow_ends_instead_of_stranding_a_procedure() {
     assert_eq!(link.abort, Some(ERROR_RESPONSE_TIMEOUT));
 }
 
+/// A central that withholds its acknowledgements but keeps sending control
+/// PDUs has them refused, not acknowledged, once the answers would fill
+/// the queue but for its reserve: the link stays, and each PDU taken got
+/// its answer.
+#[test]
+fn control_pdus_without_a_place_for_their_answer_are_not_acknowledged() {
+    let shared = Shared::new();
+    let mut link = connection();
+    for _ in 0..10_u8 {
+        // New from the central, acknowledging nothing of ours.
+        let sn = if link.seq.nesn { SN } else { 0 };
+        let nesn = if link.seq.sn { NESN } else { 0 };
+        _ = receive_pdu(&mut link, Llid::Control.bits() | sn | nesn, &[OP_PING_REQ], &shared);
+        assert_eq!(link.abort, None);
+    }
+    assert_eq!(link.queue.len(), QUEUE_LEN - QUEUE_RESERVE);
+    // Taken, the central's next PDU goes again once a place is free.
+    link.queue.drop_front();
+    let before = link.seq.nesn;
+    let sn = if link.seq.nesn { SN } else { 0 };
+    _ = receive_pdu(&mut link, Llid::Control.bits() | sn, &[OP_PING_REQ], &shared);
+    assert_ne!(link.seq.nesn, before);
+    assert_eq!(link.queue.len(), QUEUE_LEN - QUEUE_RESERVE);
+}
+
 #[test]
 fn peripheral_latency_is_used_only_without_pending_work() {
     let mut link = connection();
