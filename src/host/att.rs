@@ -244,6 +244,12 @@ const LOCAL_MAX: usize = DYNAMIC_MAX;
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum NotifyError {
+    /// The client uses Robust Caching (bit 0 of its Client Supported
+    /// Features, with the feature `eatt`) and is change-unaware
+    /// ([`Server::change_aware`]): no notification goes to it until it is
+    /// change-aware again (Core specification, volume 3, part G, section
+    /// 2.5.2.1), as Zephyr's `bt_gatt_notify_cb` refuses it.
+    ChangeUnaware,
     /// The link lacks the security the characteristic needs.
     Insecure,
     /// The client has not enabled it, or the characteristic cannot do it.
@@ -392,6 +398,20 @@ impl Server {
     #[must_use = "the state is only read"]
     pub const fn change_aware(&self) -> bool { self.aware }
 
+    /// Refuses a notification to a client with Robust Caching while it is
+    /// change-unaware ([`NotifyError::ChangeUnaware`]). A client without it
+    /// is left alone, as Zephyr's `bt_gatt_change_aware` holds only such a
+    /// client back: one that never enabled Service Changed's indications,
+    /// such as one bonded under a table without the characteristic, would
+    /// otherwise get no notification ever again.
+    #[cfg(feature = "eatt")]
+    const fn check_aware(&self) -> Result<(), NotifyError> {
+        if !self.aware && self.client_features & ROBUST_CACHING != 0 {
+            return Err(NotifyError::ChangeUnaware);
+        }
+        Ok(())
+    }
+
     /// The client's Client Supported Features, bits 0 to 2: written on this
     /// link, or restored from the bond ([`Self::restore_client_features`]).
     #[cfg(feature = "eatt")]
@@ -402,8 +422,8 @@ impl Server {
     /// Takes the client's confirmation of the Service Changed indication,
     /// which makes it change-aware (Core specification, volume 3, part G,
     /// section 2.5.2.1) where it uses the fixed channel alone. A client that
-    /// set Robust Caching while an enhanced bearer is open
-    /// ([`Self::set_enhanced_open`]) stays change-unaware until it reads the
+    /// set Robust Caching while an enhanced bearer is open, with the feature
+    /// `eatt`, stays change-unaware until it reads the
     /// Database Hash, as Zephyr's `sc_indicate_rsp` counts the confirmation
     /// only with `bt_att_fixed_chan_only`: a request on the bearer that the
     /// client sent before it learned of the change would otherwise run
@@ -621,6 +641,8 @@ impl Server {
         level: Sec,
         out: &mut [u8; MTU],
     ) -> Result<usize, NotifyError> {
+        #[cfg(feature = "eatt")]
+        self.check_aware()?;
         let subscribed = characteristic.cccd().is_some_and(const |index| self.subscriptions.notifying(index));
         check_notify(characteristic, subscribed, data, level)?;
         Ok(handle_value(out, characteristic.handle(), data))
@@ -645,6 +667,7 @@ impl Server {
         level: Sec,
         out: &mut [u8; MTU],
     ) -> Result<usize, NotifyError> {
+        self.check_aware()?;
         if self.client_features & MULTIPLE_NOTIFICATIONS == 0 || values.len() < 2 {
             return Err(NotifyError::Unsupported);
         }

@@ -119,7 +119,10 @@ encrypted with the bond's key and the bond keeps another layout than the table's
 - with `eatt`, a client that set Robust Caching gets Database Out Of Sync (0x12) for each request that names attribute
   handles (Read, Read Blob, Read Multiple Variable Length, Write, Prepare Write, Read By Type but for includes,
   characteristic declarations or the whole range), and its Write Commands are ignored, as in Zephyr; discovery by
-  group, Find Information and the Database Hash's read over the whole range, as BlueZ makes it, are served.
+  group, Find Information and the Database Hash's read over the whole range, as BlueZ makes it, are served;
+- with `eatt`, a client that set Robust Caching gets no notification, which `Conn::notify` and `Conn::notify_multiple`
+  refuse with `NotifyError::ChangeUnaware`, as Zephyr's `bt_gatt_notify_cb` does; a client without Robust Caching is
+  notified as before, as in Zephyr, since one that never enabled the indication would otherwise get none again.
 
 The client becomes change-aware when it confirms the indication, which counts for a client with Robust Caching only
 while no enhanced bearer is open, as in Zephyr, or, with Robust Caching, when it read the Database Hash or got the

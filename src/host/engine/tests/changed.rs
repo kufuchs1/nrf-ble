@@ -303,3 +303,32 @@ fn the_confirmation_on_the_only_bearer_makes_a_robust_caching_client_change_awar
     receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(30));
     assert_eq!(att_pdus(&drain(&mut engine, 4, at(30))), [[0x0B, 90]]);
 }
+
+/// A change-unaware client with Robust Caching gets no notification but the
+/// Service Changed indication, as Zephyr holds them back: its cache may map
+/// the handle to another characteristic. It gets them again once it is
+/// change-aware.
+#[cfg(feature = "eatt")]
+#[test]
+fn a_change_unaware_client_with_robust_caching_gets_no_notification() {
+    let mut device = Device(9);
+    // The battery level's notifications restored.
+    let mut kept = bond(true, 0x01, true);
+    kept.cccd |= 0x0004;
+    let (mut engine, epoch) = reconnect(kept);
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(10))), [INDICATION]);
+    assert!(engine.is_subscribed(epoch, BATTERY));
+    assert_eq!(engine.notification(epoch, BATTERY, &[80]).err(), Some(NotifyError::ChangeUnaware));
+    receive_as(&mut engine, &mut device, 4, &[0x1E], true, at(20));
+    _ = assert_ok!(engine.notification(epoch, BATTERY, &[80]));
+}
+
+/// A change-unaware client without Robust Caching is notified, as in Zephyr:
+/// one that never enabled the indication would otherwise get none ever.
+#[test]
+fn a_change_unaware_client_without_robust_caching_is_notified() {
+    let mut kept = bond(false, 0, true);
+    kept.cccd = 0x0004;
+    let (engine, epoch) = reconnect(kept);
+    _ = assert_ok!(engine.notification(epoch, BATTERY, &[80]));
+}
