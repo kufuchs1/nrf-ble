@@ -812,6 +812,25 @@ placeholder: `info!("notify: {}", error)`. Other types are logged through their 
 lines log at `info` and, for failures, refusals and timeouts, at `warn`: a firmware keeps them with `nrf_ble=info` in
 its `DEFMT_LOG`.
 
+The radio's logs tell a receiver that is not ready in time from losses on the air and from a peer that sent nothing:
+
+- **Extended advertising:** after a request's access address, or every 128 listens, `aux 2M: L listens, A address,
+  C crc errors, P not a request (header), R refused (V with valid parameters), D late, T timeouts, N not ready; ready
+  min..max us, address min..max us after the end, rssi heard, at timeout, state`. Each listen for an
+  `AUX_CONNECT_REQ` after the `AUX_ADV_IND` polls the receiver's READY, timed from the END of the `AUX_ADV_IND`, and
+  at a timeout samples the signal strength on the channel. No access address with READY later than about 150 µs
+  points to the receiver; READY in time with only noise at the timeout to a central that sent nothing; an address with
+  a CRC error, another header or a refusal to a request that came and was dropped.
+- **Connection:** with `defmt` each event polls its receiver's READY after the timed start. A missed event's line adds
+  when the access address was expected after the radio's start, when the receiver was ready, and the radio's state and
+  the signal strength on the channel at the deadline. Every 10 s, besides the counters, `drift min..max of +-w us` and
+  the missed events per data channel (37 counts, channel 0 first), and per PHY (1 LE 1M, 2 LE 2M, 3 LE Coded) the
+  shortest and longest ready time, the receptions within an event after a packet of ours (the turnaround an
+  `AUX_CONNECT_REQ` takes too) and those that missed, and the mean and weakest signal strength of the packets.
+  Misses on a band of neighbouring channels point to interference; misses of receptions after ours, or no anchor more
+  than a few microseconds early while late ones are heard, to the receiver's ready time. The radio's registers, MODE,
+  FREQUENCY and the fast ramp-up among them, are logged once per link and after each change of the PHY.
+
 The crate needs a nightly toolchain, which its [`rust-toolchain.toml`](rust-toolchain.toml) names, and so does a
 firmware that uses it: [`src/lib.rs`](src/lib.rs) enables the unstable const trait implementations of the standard
 library (`const_trait_impl`, `const_cmp`, `const_option_ops`, `const_try` and their kin), so that its `const fn`s use

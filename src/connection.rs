@@ -10,6 +10,9 @@ mod entropy;
 /// The control PDU queue and the two transmit slots.
 mod transmit;
 
+/// What the receptions came to, for the 10 s log.
+mod reception;
+
 #[cfg(feature = "event-timing")]
 use crate::clock::RESTART_EARLY_US;
 #[cfg(feature = "coded-phy")]
@@ -49,6 +52,7 @@ use core::{iter, mem};
 use embassy_futures::select::{Either, select};
 use encryption::{Encryption, Phase, Procedure};
 use entropy::Prefetch;
+use reception::Reception;
 use transmit::Ring;
 
 /// Largest payload of a queued PDU.
@@ -911,6 +915,8 @@ pub struct Connection {
     procedure_deadline:     Option<At> = None,
     /// PDUs waiting to be sent.
     queue:                  Ring<Queued, QUEUE_LEN>,
+    /// What the receptions came to since the last report.
+    reception:              Reception,
     /// A central's connection parameter request waiting for an answer.
     remote_request:         Option<RemoteRequest>,
     /// Deadline of the central's connection parameter request we answered,
@@ -1723,6 +1729,9 @@ impl Connection {
         if !self.arm_decryption(rx) {
             return None;
         }
+        // The READY of the last packet goes, so that the receiver's own tells
+        // its ready time.
+        radio.clear_ready();
         let Some(ahead) = clock.receive_ahead(radio, enable) else {
             clock.cancel_start();
             radio.disable();
@@ -1736,7 +1745,12 @@ impl Connection {
         self.stats.setup_us_max = self.stats.setup_us_max.max(SETUP.saturating_sub(ahead).0);
         self.start_decryption(radio);
         clock.wait_started();
+        let ready = if cfg!(feature = "defmt") { Self::poll_ready(radio, clock, enable, deadline) } else { None };
+        if let Some(ramp) = ready {
+            self.reception.ready(self.phy, ramp);
+        }
         if !Self::wait_address(radio, clock, deadline) {
+            self.reception.missed_anchor((ready, radio.sample_rssi(), radio.state()));
             self.stop_listening(radio);
             return None;
         }
@@ -1822,7 +1836,9 @@ impl Connection {
             radio.set_turnaround(Turnaround::Transmit);
             let listen_until =
                 clock.end_time().after(T_IFS_US).after(Micros(self.phy.address_offset_us())).after(RX_TAIL_US);
-            if !Self::wait_address(radio, clock, listen_until) {
+            let heard = Self::wait_address(radio, clock, listen_until);
+            self.reception.after_ours(self.phy, heard);
+            if !heard {
                 self.stop_listening(radio);
                 return Some(anchor);
             }
@@ -1879,6 +1895,7 @@ impl Connection {
         if matches!(self.expect, Expect::Anchor) {
             let expected = self.expected_anchor();
             let drift = address.offset_from(expected);
+            self.reception.drift(drift);
             if drift.unsigned_abs() >= self.drift.0.unsigned_abs() {
                 self.drift = (drift, self.widening(expected.since(self.anchor)));
             }
@@ -2493,6 +2510,7 @@ impl Connection {
             phy_update: None,
             power: [PowerControl::new(); POWER_PHYS],
             report_at: ended.after(REPORT_INTERVAL_US),
+            reception: Reception::new(),
             reported: (Stats::default(), 0),
             queue: Ring::new(Queued { data: [0; CONTROL_PAYLOAD_MAX], len: 0, llid: Llid::Continuation }),
             pending: Ring::new(Pending {
@@ -2568,18 +2586,33 @@ impl Connection {
     /// next event.
     fn note_miss(&mut self, channel: u8, window: Window) {
         self.stats.missed = self.stats.missed.wrapping_add(1);
+        self.reception.missed(channel);
         // Tells timing from the radio: how long since the last packet, how
-        // long the radio listened, and whether a transmit window after a
-        // parameter update was expected.
+        // long the radio listened, whether a transmit window after a
+        // parameter update was expected, when the access address was
+        // expected after the radio's start, when the receiver was ready, and
+        // what the radio found at the deadline: its state (3 while
+        // receiving) and the signal strength on the channel, energy from
+        // another transmitter or the noise floor.
+        let expected = match self.expect {
+            Expect::Anchor => self.expected_anchor(),
+            Expect::Window { start, size: _ } => start.after(Micros(self.phy.address_offset_us())),
+        };
+        let (ready, rssi, state) =
+            self.reception.take_miss().map_or((None, None, None), |(ready, rssi, state)| (ready, rssi, Some(state)));
         info!(
-            "missed event {}: channel {}, {} events and {} us after the last packet, listened {} us, window {}, 2M {}",
+            "missed event {}: channel {}, {} events and {} us after the last packet, listened {} us, window {}, 2M {}, address expected {} us after the start, ready {} us after it, state {} and rssi -{} dBm at the deadline",
             self.counter,
             channel,
             self.counter.wrapping_sub(self.anchor_counter),
             window.latest.since(self.anchor).0,
             window.latest.since(window.enable).0,
             !matches!(self.expect, Expect::Anchor),
-            self.phy == Phy::M2
+            self.phy == Phy::M2,
+            expected.since(window.enable).0,
+            ready.map(|time| time.0),
+            state,
+            rssi
         );
         if let Expect::Window { start, size } = self.expect {
             self.expect = Expect::Window { start: start.after(self.interval), size };
@@ -2621,6 +2654,20 @@ impl Connection {
         // disables the radio before it returns.
         unsafe { radio.set_buffer(self.current_mut().on_air()) }
         radio.clear_ready();
+    }
+
+    /// Polls until the receiver the clock started at `enable` is ready, at
+    /// the latest until `deadline`, for the log. Returns the time from the
+    /// start until its READY, to the microsecond.
+    fn poll_ready(radio: &Radio<'_>, clock: &Clock<'_>, enable: At, deadline: At) -> Option<Micros> {
+        loop {
+            if radio.is_ready() {
+                return Some(clock.now().since(enable));
+            }
+            if deadline.reached_by(clock.now()) {
+                return None;
+            }
+        }
     }
 
     /// Prepares the coming event again once TIMER0 restarted for it, at the
@@ -2839,7 +2886,7 @@ impl Connection {
     fn report(&mut self, now: At, crystal: CrystalStats, shared: &Shared) {
         let (last, last_late) = self.reported;
         info!(
-            "10 s: {} events, {} skipped, {} missed, {} crc errors, {} packets, {} late crystal (lead {} us), {} dBm, drift {} of +-{} us",
+            "10 s: {} events, {} skipped, {} missed, {} crc errors, {} packets, {} late crystal (lead {} us), {} dBm, largest drift {} of +-{} us",
             self.stats.events.wrapping_sub(last.events),
             self.stats.skipped.wrapping_sub(last.skipped),
             self.stats.missed.wrapping_sub(last.missed),
@@ -2867,6 +2914,7 @@ impl Connection {
             self.stats.fallback.wrapping_sub(last.fallback),
             self.peaks.prepare.0
         );
+        self.reception.log(self.drift.1);
         self.publish_counters(crystal, None, shared);
         self.peaks = Peaks::default();
         self.drift = NO_DRIFT;
@@ -2959,7 +3007,9 @@ impl Connection {
             // it cannot run on into the next seal.
             crypto::stop();
         }
-        self.after_answer(decision, rx, (radio.rssi(), late, answer_us), shared);
+        let rssi = radio.rssi();
+        self.reception.heard(self.phy, rssi);
+        self.after_answer(decision, rx, (rssi, late, answer_us), shared);
         Some((decision.follow.more, late))
     }
 
@@ -3101,7 +3151,8 @@ impl Connection {
             }
             self.check_slots::<SLOT_GUARD>();
             self.listened(heard_before);
-            if self.counter == 0 {
+            // Once per link and after each change of the PHY.
+            if self.reception.log_radio_for(self.phy) {
                 log_radio(radio);
             }
             self.process(shared);
