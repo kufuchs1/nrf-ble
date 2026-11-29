@@ -23,17 +23,18 @@
 //!   the link layer has, and confirmed once the link layer took each
 //!   ([`Engine::fragment_sent`]). Nothing waits in a transmit buffer: the
 //!   security manager renders its PDU again for each fragment, the ATT response
-//!   and the signalling commands sit in one slot each. Responses and the
-//!   security manager may take the last free place of the link layer's queue;
-//!   the connection parameter request, which nothing waits for, leaves one
-//!   free, as notifications do.
+//!   and our connection parameter request sit in one slot each, and our
+//!   signalling replies in a queue of [`SIGNAL_REPLIES`], in the order of their
+//!   requests. Responses and the security manager may take the last free place
+//!   of the link layer's queue; the connection parameter request, which nothing
+//!   waits for, leaves one free, as notifications do.
 //! - With the feature `eatt`, the enhanced bearers' too (`host::ecfc`): each
 //!   bearer has a response slot of its own, and its response goes in K-frames,
 //!   each a PDU of its own that starts only with one of the peer's credits,
 //!   which its first fragment takes. Between two K-frames other PDUs may go,
 //!   and the bearers take turns. The commands of the credit based channels are
 //!   rendered from their state when they go, after the security manager's PDUs
-//!   and our signalling reply and before the ATT responses.
+//!   and our signalling replies and before the ATT responses.
 //! - Calls of the link layer ([`Engine::take_command`]): the long term key
 //!   reply, the latency hold and disconnections.
 //! - Jobs for the crypto task ([`Engine::take_job`]).
@@ -222,6 +223,16 @@ pub const SIGNALLING_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest wait for our Pairing Failed to be acknowledged before the
 /// link ends.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+/// Our signalling replies that may wait to be sent at once.
+///
+/// A central may send several signalling requests in one connection event
+/// (MD), and each is answered as it arrives, while the link layer's queue may
+/// have no room for the answers yet. Every request is to be answered (Core
+/// specification, volume 3, part A, section 4), as Zephyr does with a buffer
+/// for each reply: a Command Reject, or with the feature `eatt` a Credit
+/// Based Reconfigure Response, whose reconfiguration already took effect. A
+/// reply beyond these is dropped, and the central's RTX timer ends its wait.
+pub const SIGNAL_REPLIES: usize = 4;
 /// Disconnection reason: authentication failure.
 pub const SECURITY_FAILURE: u8 = 0x05;
 /// Disconnection reason: remote user terminated the connection.
@@ -361,8 +372,8 @@ pub struct Engine {
     /// turns from the one after it.
     #[cfg(feature = "eatt")]
     served:        BearerId = BearerId::FIRST,
-    /// Our signalling reply waiting to be sent.
-    sig_reply:     Option<signal::Command> = None,
+    /// Our signalling replies waiting to be sent, the oldest first.
+    sig_replies:   Replies = Replies { queue: [None; SIGNAL_REPLIES] },
     /// Our connection parameter request waiting to be sent.
     sig_req:       Option<signal::Command> = None,
     /// The signalling channel.
@@ -488,6 +499,12 @@ struct Payload {
     len:   usize,
 }
 
+/// Our signalling replies waiting to be sent, in the order of their requests.
+struct Replies {
+    /// The replies, the oldest first and the free places last.
+    queue: [Option<signal::Command>; SIGNAL_REPLIES],
+}
+
 /// One PDU in a slot: its octets and their number.
 #[derive(Clone, Copy)]
 struct Slot {
@@ -523,7 +540,7 @@ enum Source {
     /// A command of the credit based channels, rendered from their state.
     #[cfg(feature = "eatt")]
     Ecfc(Signal),
-    /// Our signalling reply.
+    /// Our oldest signalling reply.
     Reply,
     /// Our connection parameter request.
     Request,
@@ -781,7 +798,7 @@ impl Engine {
         self.rx = Reassembly::new();
         self.forget_responses();
         self.sending = None;
-        self.sig_reply = None;
+        self.sig_replies = Replies { queue: [None; SIGNAL_REPLIES] };
         self.sig_req = None;
         #[cfg(feature = "passkey")]
         forget(&mut self.passkey_input, smp::NO_PASSKEY);
@@ -831,10 +848,8 @@ impl Engine {
             self.ecfc.resolve_holds();
         }
         let data = pdu.get(signal::HEADER_LEN..).unwrap_or_default();
-        if let Some(reply) = self.ecfc.command(&mut self.signal, code, identifier, data, secure, now)
-            && self.sig_reply.is_none()
-        {
-            self.sig_reply = Some(reply);
+        if let Some(reply) = self.ecfc.command(&mut self.signal, code, identifier, data, secure, now) {
+            self.sig_replies.push(reply);
         }
         self.drop_closed();
     }
@@ -1002,7 +1017,7 @@ impl Engine {
             },
             #[cfg(feature = "eatt")]
             Source::Ecfc(signal) => self.ecfc.signal_sent(signal, now),
-            Source::Reply => self.sig_reply = None,
+            Source::Reply => self.sig_replies.pop(),
             Source::Request => {
                 self.sig_req = None;
                 if let Some(link) = self.link.as_mut() {
@@ -1059,7 +1074,7 @@ impl Engine {
                 || self.sending.is_some()
                 || self.smp.has_output()
                 || self.has_response()
-                || self.sig_reply.is_some()
+                || self.sig_replies.first().is_some()
                 || self.sig_req.is_some()
         })
     }
@@ -1346,11 +1361,7 @@ impl Engine {
                 self.outcome(outcome, now);
             },
             Channel::Signalling => match self.signal.receive(pdu) {
-                Some(Action::Reply(command)) => {
-                    if self.sig_reply.is_none() {
-                        self.sig_reply = Some(command);
-                    }
-                },
+                Some(Action::Reply(command)) => self.sig_replies.push(command),
                 Some(Action::Outcome(outcome)) => {
                     if let Some(link) = self.link.as_mut() {
                         link.asking = None;
@@ -1550,7 +1561,7 @@ impl Engine {
                 (len > 0).then_some((bytes, len))
             },
             Source::Reply | Source::Request => {
-                let command = if source == Source::Reply { self.sig_reply } else { self.sig_req }?;
+                let command = if source == Source::Reply { self.sig_replies.first() } else { self.sig_req }?;
                 // The array of the slot's type, though a command is shorter.
                 let mut bytes: [u8; ATT_MAX] = [0; ATT_MAX];
                 let len = command.bytes().len().min(ATT_MAX);
@@ -1688,8 +1699,8 @@ impl Engine {
 
     /// The PDU to start, given the `room` in the link layer's queue, with
     /// its payload and its segmenter: in the order the security manager, our
-    /// signalling reply, with the feature `eatt` the commands of the credit
-    /// based channels, the fixed channel's ATT response, with `eatt` the
+    /// oldest signalling reply, with the feature `eatt` the commands of the
+    /// credit based channels, the fixed channel's ATT response, with `eatt` the
     /// responses of the enhanced bearers (those that have a credit, taking
     /// turns from the bearer after the one served last), and our connection
     /// parameter request, which leaves the last place in the queue free.
@@ -1911,6 +1922,26 @@ impl LinkState {
         match self.inputs {
             Inputs::Acked => INPUTS_IDLE,
             Inputs::Answering(_) | Inputs::Open | Inputs::Sent => READY_IDLE,
+        }
+    }
+}
+
+impl Replies {
+    /// The oldest reply, the next to send.
+    const fn first(&self) -> Option<signal::Command> { self.queue[0] }
+
+    /// Drops the oldest reply, which was sent.
+    const fn pop(&mut self) {
+        self.queue[0] = None;
+        self.queue.rotate_left(1);
+    }
+
+    /// Queues `reply` after the others; dropped if [`SIGNAL_REPLIES`] wait.
+    fn push(&mut self, reply: signal::Command) {
+        if let Some(place) = self.queue.iter_mut().find(|place| place.is_none()) {
+            *place = Some(reply);
+        } else {
+            warn!("signalling: no place for a reply, which is dropped");
         }
     }
 }

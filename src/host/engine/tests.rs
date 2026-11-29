@@ -638,3 +638,20 @@ fn bluez_writing_the_bond_s_client_features_again_stores_nothing() {
         assert_eq!(engine.bond().map(|bond| bond.client_features), Some(bond_features));
     }
 }
+
+#[test]
+fn every_signalling_request_of_a_burst_is_answered() {
+    let mut engine = Engine::new(&example::DB, example::CONFIG);
+    let mut device = Device(5);
+    engine.connected(&info(Peer::new(CENTRAL_ADDRESS, false), None), at(0));
+    // Three Echo Requests in one connection event, before any answer could
+    // go out: each gets its Command Reject, in their order.
+    for identifier in 1..=3 {
+        receive(&mut engine, &mut device, 5, &[0x08, identifier, 0, 0], at(0));
+    }
+    let replies = drain(&mut engine, 4, at(0));
+    assert_eq!(
+        replies.iter().map(Fragment::bytes).collect::<Vec<_>>(),
+        [1_u8, 2, 3].map(|identifier| { [6, 0, 5, 0, 0x01, identifier, 2, 0, 0, 0] })
+    );
+}
