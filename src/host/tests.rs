@@ -1498,13 +1498,39 @@ fn a_just_works_pairing_on_the_link_that_bonded_is_refused() {
     // The central pairs again on the link with Just Works: the firmware may
     // have stored the first bond, or refused it, and a second key would
     // differ from the one the central then keeps.
+    // The link goes on with the bond's key.
     let central = Central::new(linux_request(true, true), local_rpa());
     assert_eq!(smp(link, &mut tasks, &central.request, true), [vec![0x05, 0x03]]);
     tasks.step();
-    assert_eq!(link.calls(), [Seen::Disconnect(0x05)]);
-    assert_eq!(next!(conn), ConnEvent::PairingFailed(super::smp::Reason::AUTHENTICATION_REQUIREMENTS));
+    assert_eq!(link.calls(), []);
     assert!(poll(pin!(conn.next())).is_pending(), "no second bond");
+    link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
+    link.event(Event::Encryption { on: true, refresh: true, status: 0 });
+    tasks.step();
+    assert_eq!(link.calls(), [Seen::Ltk(Some(first))]);
     assert_eq!(multiplications.get(), 2, "nothing is computed for the refused request");
+}
+
+#[test]
+fn a_pairing_request_refused_on_an_encrypted_link_keeps_it() {
+    let host = host(Unclaimed::Keep);
+    let link = host.port();
+    tasks!(host, tasks, multiplications);
+    reconnected!(host, link, tasks, conn);
+    // The bonded central asks to pair on the link encrypted with the bond's
+    // key: refused, as reconnection mode takes no Pairing Request, and the
+    // link goes on with its key, as Zephyr's smp_error keeps it.
+    let central = Central::new(linux_request(true, true), local_rpa());
+    assert_eq!(smp(link, &mut tasks, &central.request, true), [vec![0x05, 0x05]]);
+    link.ack();
+    link.advance(super::engine::FLUSH_TIMEOUT.as_millis());
+    tasks.step();
+    assert!(!link.calls().iter().any(|call| matches!(call, Seen::Disconnect(_))));
+    while let Poll::Ready(event) = poll(pin!(conn.next())) {
+        assert!(!matches!(event, ConnEvent::PairingFailed(_) | ConnEvent::Disconnected(_)), "{event:?}");
+    }
+    assert_eq!(conn.try_notify(example::KEYBOARD, &[0; 8]), Ok(()));
+    assert_eq!(multiplications.get(), 0);
 }
 
 #[test]

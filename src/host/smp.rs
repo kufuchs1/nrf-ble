@@ -61,7 +61,10 @@
 //! check that fails, `DHKey` Check Failed (0x0B). A Pairing Failed from the
 //! central ends the pairing and is never answered. A failed pairing reports
 //! [`Outcome::Failed`]; the engine disconnects once the Pairing Failed went
-//! out.
+//! out. A request refused while no pairing was under way reports
+//! [`Outcome::Refused`]; the engine then ends only a link that is not
+//! encrypted, as Zephyr's `smp_error` keeps the link: an encrypted one keeps
+//! its key.
 //!
 //! # Repeated attempts
 //!
@@ -424,8 +427,8 @@ enum JobOutput {
 pub enum Outcome {
     /// Pairing completed and made a bond, which the firmware stores.
     Bonded(Bonded),
-    /// Pairing failed, or a Pairing Request was refused. Unless the central
-    /// sent the Pairing Failed, ours waits in [`Responder::next_pdu`].
+    /// Pairing failed. Unless the central sent the Pairing Failed, ours
+    /// waits in [`Responder::next_pdu`].
     Failed {
         /// Whether the central sent the Pairing Failed.
         by_central: bool,
@@ -436,6 +439,10 @@ pub enum Outcome {
     /// [`Responder::passkey`].
     #[cfg(feature = "passkey")]
     PasskeyRequested,
+    /// A Pairing Request was refused, for this reason, while no pairing was
+    /// under way: our Pairing Failed waits in [`Responder::next_pdu`], and
+    /// the link keeps the encryption it has.
+    Refused(Reason),
     /// A Pairing Request was taken: pairing has started.
     Started,
     /// The 30 s timer expired: the security manager sends nothing more on
@@ -915,17 +922,19 @@ impl Responder {
 
     /// Fails the pairing for `reason` at `now`: our Pairing Failed follows
     /// the PDU being sent, and replaces the others. `report` it as the
-    /// outcome if a pairing ends, or a request is refused. A pairing that
-    /// was under way starts the waiting interval of Repeated Attempts; a
-    /// refused request does not.
+    /// outcome: [`Outcome::Failed`] if a pairing ends, [`Outcome::Refused`]
+    /// if a request is refused while none was under way. A pairing that was
+    /// under way starts the waiting interval of Repeated Attempts; a refused
+    /// request does not.
     fn fail(&mut self, reason: Reason, report: bool, now: Instant) -> Option<Outcome> {
-        if self.is_pairing() {
+        let pairing = self.is_pairing();
+        if pairing {
             self.retry_later(now);
         }
         self.end();
         self.pending = (self.pending & self.latched) | OUT_FAILED;
         self.reason = reason;
-        report.then_some(Outcome::Failed { by_central: false, reason })
+        report.then_some(if pairing { Outcome::Failed { by_central: false, reason } } else { Outcome::Refused(reason) })
     }
 
     /// Bonds once the link is encrypted, our identity keys are queued and

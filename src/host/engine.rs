@@ -110,8 +110,12 @@
 //!   within the advertising schedule's security deadline (with the feature
 //!   `key-missing`, at once when the central of a reconnection asks for a key
 //!   the host does not have, `ConnEvent::KeyMissing`), or when a pairing failed
-//!   (once our Pairing Failed was acknowledged, or after [`FLUSH_TIMEOUT`]),
-//!   and [`REMOTE_USER`] when the pairing timed out.
+//!   or a Pairing Request was refused on a link not yet encrypted (once our
+//!   Pairing Failed was acknowledged, or after [`FLUSH_TIMEOUT`]), and
+//!   [`REMOTE_USER`] when the pairing timed out. A request refused on a link
+//!   encrypted with a key the host gave, by policy or for its parameters,
+//!   leaves the link as it is, with no event, as Zephyr's `smp_error` keeps the
+//!   link.
 //!
 //! The bonded central's resolving list entry replaces the one of pairing
 //! mode, which carries our key under an all zero central address, when the
@@ -1510,6 +1514,18 @@ impl Engine {
             Outcome::PasskeyRequested => {
                 info!("pairing: the passkey is asked for");
                 self.events.flags |= EV_PASSKEY;
+            },
+            Outcome::Refused(reason) => {
+                if link.encrypted {
+                    // The link keeps the key it is encrypted with, and our
+                    // Pairing Failed tells the central: nothing changes, as
+                    // with Zephyr's smp_error, which keeps the link.
+                    warn!("pairing refused on the encrypted link, which goes on");
+                    return;
+                }
+                self.events.flags |= EV_PAIRING_FAILED;
+                self.events.reason = reason;
+                link.fate.failing = true;
             },
             Outcome::Started => info!("pairing"),
             Outcome::TimedOut => {

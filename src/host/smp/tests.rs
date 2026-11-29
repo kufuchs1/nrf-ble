@@ -583,7 +583,7 @@ fn requests_out_of_policy_or_range_are_refused() {
     for (request, reason) in cases {
         let mut responder = responder(local_rpa());
         let (outcome, answer) = refused(&mut responder, request);
-        assert_eq!(outcome, Some(Outcome::Failed { by_central: false, reason: Reason(reason) }), "{request:02X?}");
+        assert_eq!(outcome, Some(Outcome::Refused(Reason(reason))), "{request:02X?}");
         assert_eq!(answer.bytes(), &[PAIRING_FAILED, reason], "{request:02X?}");
     }
 }
@@ -593,7 +593,7 @@ fn a_request_is_refused_while_pairing_is_not_allowed() {
     let mut responder = responder(local_rpa());
     responder.set_pairable(false);
     let (outcome, answer) = refused(&mut responder, &pdu::<7>(PAIRING_REQUEST, &linux_request(true, true)));
-    assert_eq!(outcome, Some(Outcome::Failed { by_central: false, reason: Reason::PAIRING_NOT_SUPPORTED }));
+    assert_eq!(outcome, Some(Outcome::Refused(Reason::PAIRING_NOT_SUPPORTED)));
     assert_eq!(answer.bytes(), &[0x05, 0x05]);
     // No key pair is made for it.
     assert!(!responder.has_job());
@@ -829,7 +829,7 @@ fn attempt(responder: &mut Responder, device: &mut Device, central: &Central, no
 #[test]
 fn a_request_within_the_waiting_interval_gets_repeated_attempts() {
     let (mut responder, mut device, central) = pairing_at(0);
-    let refused = Some(Outcome::Failed { by_central: false, reason: Reason::REPEATED_ATTEMPTS });
+    let refused = Some(Outcome::Refused(Reason::REPEATED_ATTEMPTS));
     assert!(responder.receive(&mut device, &[PAIRING_FAILED, 0x04], false, at(0)).is_some());
     // 2 s after the first failure, doubling with each further one up to
     // 60 s; a refused request neither counts nor extends the interval.
@@ -865,7 +865,7 @@ fn a_refused_request_and_a_cut_pairing_are_no_failed_attempts() {
     // A request refused for its parameters.
     let mut request = [PAIRING_REQUEST, 0x04, 0x00, 0x04, 0x10, 0x07, 0x07];
     let outcome = responder.receive(&mut device, &request, false, at(0));
-    assert_eq!(outcome, Some(Outcome::Failed { by_central: false, reason: Reason::AUTHENTICATION_REQUIREMENTS }));
+    assert_eq!(outcome, Some(Outcome::Refused(Reason::AUTHENTICATION_REQUIREMENTS)));
     request[3] = LINUX_AUTH;
     assert_eq!(responder.receive(&mut device, &request, false, at(0)), Some(Outcome::Started));
 }
@@ -1341,12 +1341,12 @@ fn just_works_never_replaces_the_keys_of_a_bond_on_its_link() {
     let (mut responder, mut device, central, _) = assert_some!(pair(BOTH_WAYS));
     responder.set_pairable(false);
     let mut outcome = responder.receive(&mut device, &central.request, true, at(0));
-    assert_eq!(outcome, Some(Outcome::Failed { by_central: false, reason: Reason::PAIRING_NOT_SUPPORTED }));
+    assert_eq!(outcome, Some(Outcome::Refused(Reason::PAIRING_NOT_SUPPORTED)));
     out(&mut responder, at(0));
     // Pairable, the link's keys refuse a Just Works pairing.
     responder.set_pairable(true);
     outcome = responder.receive(&mut device, &central.request, true, at(0));
-    assert_eq!(outcome, Some(Outcome::Failed { by_central: false, reason: Reason::AUTHENTICATION_REQUIREMENTS }));
+    assert_eq!(outcome, Some(Outcome::Refused(Reason::AUTHENTICATION_REQUIREMENTS)));
     assert_eq!(out(&mut responder, at(0)).0.bytes(), &[PAIRING_FAILED, 0x03]);
     assert!(!responder.is_pairing());
     assert!(!responder.has_job());
@@ -1559,7 +1559,7 @@ fn a_central_without_input_or_output_is_refused_or_pairs_just_works() {
     responder.set_pairable(true);
     responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
     let (outcome, answer) = refused(&mut responder, &pdu::<7>(PAIRING_REQUEST, &request_with_io(0x03)));
-    assert_eq!(outcome, Some(Outcome::Failed { by_central: false, reason: Reason::AUTHENTICATION_REQUIREMENTS }));
+    assert_eq!(outcome, Some(Outcome::Refused(Reason::AUTHENTICATION_REQUIREMENTS)));
     assert_eq!(answer.bytes(), &[PAIRING_FAILED, 0x03]);
     assert!(!responder.has_job());
 
@@ -1603,7 +1603,7 @@ fn a_central_without_input_or_output_is_refused_or_pairs_just_works() {
     // Its keys refuse another Just Works pairing on the link, and give way
     // to Passkey Entry.
     let again = responder.receive(&mut device, &central.request, true, at(1));
-    assert_eq!(again, Some(Outcome::Failed { by_central: false, reason: Reason::AUTHENTICATION_REQUIREMENTS }));
+    assert_eq!(again, Some(Outcome::Refused(Reason::AUTHENTICATION_REQUIREMENTS)));
     assert_eq!(out(&mut responder, at(1)).0.bytes(), &[PAIRING_FAILED, 0x03]);
     let display = Central::new(request_with_io(0x04), local);
     assert_eq!(responder.receive(&mut device, &display.request, true, at(2)), Some(Outcome::Started));

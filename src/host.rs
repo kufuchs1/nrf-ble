@@ -451,7 +451,9 @@ pub enum ConnEvent {
     /// is.
     #[cfg(feature = "key-missing")]
     KeyMissing,
-    /// A pairing failed, with the reason; the link ends.
+    /// A pairing failed, or a Pairing Request was refused on a link that is
+    /// not encrypted, with the reason; the link ends. A request refused on an
+    /// encrypted link reports nothing: the link goes on with its key.
     PairingFailed(Reason),
     /// The central rejected a connection parameter request.
     ///

@@ -65,7 +65,8 @@ What it holds:
   with the L2CAP request once ATT has been idle for 1.5 s, answers a key request for EDIV 0 and Rand 0 only, with the
   pairing's key or the bond's for the bonded central, restores the bond's client characteristic configuration only once
   the link is encrypted with the bond's key, builds the bond from the pairing and keeps its subscriptions up to date,
-  and ends a link that is not encrypted in time, whose pairing failed or timed out.
+  and ends a link that is not encrypted in time, whose pairing failed or timed out, or that is not encrypted and
+  got its Pairing Request refused; an encrypted link whose request is refused goes on with its key.
 - The async glue (`host::Host`, `host::Conn`): a static `Host` whose engine sits behind a mutex that holds no
   interrupts off, never a critical section: Embassy's `PanicRawMutex`, which panics when it is locked again from inside
   its own lock, or from an interrupt handler that preempts the thread holding it. `Host::run` waits for the link layer, the next deadline, room in the link layer's queue while output
