@@ -286,7 +286,8 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   is answered as unknown, except while encryption starts or pauses (see below), when it ends the link.
 - **Link end:** a link whose central sends nothing in its first six connection intervals ends with Connection Failed
   to be Established (0x3E); the supervision timeout runs from the central's first packet on, also where it is shorter
-  than those six intervals (Core, Vol 6, Part B, 4.5.2). The host reads every packet the link acknowledged before it
+  than those six intervals (Core, Vol 6, Part B, 4.5.2), and starts again at the instant of a connection update, with
+  the new timeout, as in Zephyr. The host reads every packet the link acknowledged before it
   gets `Event::Disconnected`; requests of
   the host for a link that ended cannot reach the next one, and every link starts with the default authenticated
   payload timeout.

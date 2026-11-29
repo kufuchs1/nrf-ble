@@ -1163,6 +1163,15 @@ impl Connection {
             self.interval = update.interval;
             self.latency = update.latency;
             self.timeout = update.timeout;
+            // The supervision timer starts again at the instant, with the
+            // new timeout, as Zephyr's peripheral clears its countdown when a
+            // connection update applies (`supervision_expire` in
+            // `ull_conn_update_parameters`, `ull_conn.c`): measured from the
+            // last packet before it, a shorter timeout could end the link
+            // before the new transmit window was searched.
+            if old_anchor.ahead_of(self.last_valid).is_some() {
+                self.last_valid = old_anchor;
+            }
             self.param_update = None;
             // The host learns of updates that change something or that it
             // asked for (Core, Vol 6, Part B, 5.1.1), once per LE Connection
