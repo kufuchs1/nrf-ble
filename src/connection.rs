@@ -3602,14 +3602,17 @@ const fn parse_update(bytes: &[u8]) -> Option<Update> {
 /// link, which rules out its set-up on real hardware.
 fn log_radio(radio: &Radio<'_>) {
     if cfg!(feature = "defmt") {
-        let [pcnf0, pcnf1, tifs, whitening] = radio.registers();
+        let [pcnf0, pcnf1, tifs, whitening, mode, frequency, fast] = radio.registers();
         info!(
-            "radio: PCNF0 {=u32:#010x}, PCNF1 {=u32:#010x}, TIFS {} us, DATAWHITEIV {=u32:#04x}, state {}",
+            "radio: PCNF0 {=u32:#010x}, PCNF1 {=u32:#010x}, TIFS {} us, DATAWHITEIV {=u32:#04x}, state {}, MODE {}, FREQUENCY {}, fast ramp-up {}",
             pcnf0,
             pcnf1,
             tifs,
             whitening,
-            radio.state()
+            radio.state(),
+            mode,
+            frequency,
+            fast
         );
     }
 }

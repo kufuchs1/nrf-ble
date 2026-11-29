@@ -63,7 +63,7 @@ use embassy_nrf::pac::{
     RADIO,
     TEMP,
     ccm::vals::{Datarate, Length, Mode as CcmMode},
-    radio::vals::{Mode, Plen, Ru, S1incl, Txpower},
+    radio::vals::{Dtx, Mode, Plen, Ru, S1incl, Txpower},
 };
 
 /// Length of the coding indicator in bits, in RADIO PCNF0 on LE Coded:
@@ -178,9 +178,29 @@ const fn datarate(phy: Phy) -> Datarate {
 #[inline]
 pub fn disable_channel(channel: usize) { PPI.chenclr().write(|w| w.set_ch(channel, true)); }
 
-/// The fast ramp-up of 40 us instead of 140 us.
+/// The fast ramp-up of 40 us instead of 140 us, with the carrier sent
+/// between READY and START and between END and DISABLED: MODECNF0 as
+/// Zephyr's `radio_phy_set` writes it after every write of MODE (`radio.c`,
+/// zephyrproject-rtos/zephyr, commit
+/// add26c03d61f469481fefca6256da82a3aff831a: `MODECNF0 = DTX_Center |
+/// RU_Fast`), 0x201. `DTX` resets to `Center` (nRF52833 Product
+/// Specification v1.5, 6.18.15.73, reset value 0x200), and only
+/// concerns what the radio sends while it is not started; nrf-pac's
+/// `Default` for the register is 0, `B1`, so it is written in full here.
+/// `DTX` is never read back (nRF52833 anomaly 248); [`fast_ramp_up_on`]
+/// reads `RU` alone.
 #[inline]
-pub fn fast_ramp_up() { RADIO.modecnf0().write(|w| w.set_ru(Ru::Fast)); }
+pub fn fast_ramp_up() {
+    RADIO.modecnf0().write(|w| {
+        w.set_ru(Ru::Fast);
+        w.set_dtx(Dtx::Center);
+    });
+}
+
+/// Whether the radio holds the fast ramp-up: `RU` of MODECNF0, for the log.
+#[inline]
+#[must_use = "the setting is only read"]
+pub fn fast_ramp_up_on() -> bool { RADIO.modecnf0().read().ru() == Ru::Fast }
 
 /// Applies the fix for anomaly 182, which covers anomalies 102, 106 and 107,
 /// after the radio was powered, on the chip it concerns: the nRF52832, not
@@ -271,7 +291,9 @@ pub fn set_packet_layout(data_channel: bool) {
     });
 }
 
-/// Sets the radio mode and preamble of `phy`. The radio must be disabled.
+/// Sets the radio mode and preamble of `phy`, and the fast ramp-up again
+/// after the mode, as Zephyr's `radio_phy_set` does ([`fast_ramp_up`]). The
+/// radio must be disabled.
 #[cfg_attr(
     feature = "coded-phy",
     doc = "",
@@ -306,6 +328,7 @@ pub fn set_phy(phy: Phy) {
             w.set_termlen(term);
         }
     });
+    fast_ramp_up();
 }
 
 /// Sets the radio's interframe space to `us`, in the chip's TIFS register

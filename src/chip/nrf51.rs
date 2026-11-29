@@ -174,6 +174,11 @@ pub fn disable_channel(channel: usize) {
 #[inline]
 pub const fn fast_ramp_up() {}
 
+/// Whether the radio holds the fast ramp-up: never, the nRF51 has none.
+#[inline]
+#[must_use = "the setting is only read"]
+pub const fn fast_ramp_up_on() -> bool { false }
+
 /// The programmable channel standing in for the FORK of `channel`.
 pub const fn fork_channel(channel: usize) -> usize { channel.wrapping_add(FORK_OFFSET) }
 

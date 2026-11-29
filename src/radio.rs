@@ -625,12 +625,23 @@ impl<'peripherals> Radio<'peripherals> {
         if REGS.events_rateboost().read() != 0 { Phy::CodedS2 } else { Phy::CodedS8 }
     }
 
-    /// The packet layout, interframe space and whitening as the radio holds
-    /// them: PCNF0, PCNF1, TIFS and DATAWHITEIV, for the log.
+    /// The packet layout, interframe space, whitening, mode, frequency and
+    /// ramp-up as the radio holds them, for the log: PCNF0, PCNF1, TIFS,
+    /// DATAWHITEIV, MODE (3 for `Ble_1Mbit`, 4 for `Ble_2Mbit`), FREQUENCY
+    /// and 1 if MODECNF0 holds the fast ramp-up (`RU` alone, see
+    /// [`chip::fast_ramp_up_on`]).
     #[inline]
     #[must_use = "the registers are only read"]
-    pub fn registers(&self) -> [u32; 4] {
-        [REGS.pcnf0().read().0, REGS.pcnf1().read().0, REGS.tifs().read().0, REGS.datawhiteiv().read().0]
+    pub fn registers(&self) -> [u32; 7] {
+        [
+            REGS.pcnf0().read().0,
+            REGS.pcnf1().read().0,
+            REGS.tifs().read().0,
+            REGS.datawhiteiv().read().0,
+            REGS.mode().read().0,
+            REGS.frequency().read().0,
+            u32::from(chip::fast_ramp_up_on()),
+        ]
     }
 
     /// Received signal strength of the last packet in -dBm, measured when
