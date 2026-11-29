@@ -248,6 +248,31 @@ impl Reassembly {
         }
     }
 
+    /// Notes the bearer of the PDU being received if its header, in the
+    /// buffer followed by `data`, the fragment that does not fit, announces
+    /// more octets than the buffer holds and names an enhanced bearer's CID:
+    /// a K-frame longer than our MPS, for [`Self::take_overlong`]. A header
+    /// not yet received whole notes nothing.
+    #[cfg(feature = "eatt")]
+    const fn note_overlong(&mut self, data: &[u8]) {
+        let mut header: [u8; HEADER_LEN] = [0; HEADER_LEN];
+        let kept = if self.len < HEADER_LEN { self.len } else { HEADER_LEN };
+        let (front, back) = header.split_at_mut(kept);
+        let (Some(kept_octets), Some(rest)) = (self.buffer.get(..kept), data.get(..HEADER_LEN.saturating_sub(kept)))
+        else {
+            return;
+        };
+        front.copy_from_slice(kept_octets);
+        back.copy_from_slice(rest);
+        let [len0, len1, cid0, cid1] = header;
+        let expected = HEADER_LEN.saturating_add(usize::from(u16::from_le_bytes([len0, len1])));
+        if expected > RX_MAX
+            && let Some(Channel::Eatt(bearer)) = Channel::from_cid(u16::from_le_bytes([cid0, cid1]))
+        {
+            self.overlong = Some(bearer);
+        }
+    }
+
     /// Takes a received fragment: its payload `data`, whether it `start`s
     /// a PDU and whether it was received `encrypted`. Returns the PDU it
     /// completes, if any, on a channel the host serves.
@@ -265,7 +290,13 @@ impl Reassembly {
             // A continuation of the PDU being received.
         }
         let end = self.len.saturating_add(data.len());
-        let Some(target) = self.buffer.get_mut(self.len..end) else { return self.drop_pdu() };
+        let Some(target) = self.buffer.get_mut(self.len..end) else {
+            // The header may be in `data` still, as when the PDU's first
+            // fragment alone is longer than the buffer.
+            #[cfg(feature = "eatt")]
+            self.note_overlong(data);
+            return self.drop_pdu();
+        };
         target.copy_from_slice(data);
         self.len = end;
         self.encrypted &= encrypted;
@@ -274,11 +305,7 @@ impl Reassembly {
         if expected > RX_MAX || end > expected {
             // Longer than the buffer, or than the header announces.
             #[cfg(feature = "eatt")]
-            if expected > RX_MAX
-                && let Some(Channel::Eatt(bearer)) = Channel::from_cid(u16::from_le_bytes([cid0, cid1]))
-            {
-                self.overlong = Some(bearer);
-            }
+            self.note_overlong(&[]);
             return self.drop_pdu();
         }
         if end < expected {

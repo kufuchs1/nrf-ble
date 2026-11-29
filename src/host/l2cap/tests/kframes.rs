@@ -190,3 +190,23 @@ fn a_pdu_too_long_for_the_buffer_on_a_bearer_s_cid_is_reported_once() {
         assert_eq!(reassembly.take_overlong(), None);
     }
 }
+
+/// With the data length extension one fragment may hold a K-frame longer
+/// than the buffer whole: it is reported as well, from the header in the
+/// fragment, and one that announces what the buffer holds but brings more is
+/// only dropped.
+#[test]
+fn a_pdu_too_long_for_the_buffer_in_one_fragment_is_reported() {
+    let mut reassembly = Reassembly::new();
+    let mut frame = [0_u8; 104];
+    frame[..4].copy_from_slice(&[100, 0, 0x40, 0]);
+    assert_eq!(reassembly.push(true, false, &frame), None);
+    assert_eq!(reassembly.take_overlong(), Some(ZERO));
+    assert!(!reassembly.receiving());
+    frame[0] = 68;
+    assert_eq!(reassembly.push(true, false, &frame), None);
+    assert_eq!(reassembly.take_overlong(), None);
+    frame[..4].copy_from_slice(&[100, 0, 0x04, 0]);
+    assert_eq!(reassembly.push(true, false, &frame), None);
+    assert_eq!(reassembly.take_overlong(), None);
+}

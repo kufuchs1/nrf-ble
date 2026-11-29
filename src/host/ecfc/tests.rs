@@ -1014,3 +1014,15 @@ fn the_channels_take_16_bytes_per_bearer_beside_the_requests_deadlines_and_sdu_b
     // Two deadlines of 16 bytes, 5 requests of 4, the SDU buffer, padding.
     assert!(size_of::<Ecfc>() <= 128 + 16 * BEARERS);
 }
+
+/// A K-frame too long for the reassembly takes its credit before it closes
+/// its bearer, as every K-frame does.
+#[test]
+fn a_kframe_too_long_takes_its_credit_and_closes_the_bearer() {
+    let mut fixture = Fixture::new();
+    fixture.open(1, &[0x0040]);
+    assert!(fixture.ecfc.is_open(BearerId::FIRST));
+    fixture.ecfc.close(&mut fixture.signal, BearerId::FIRST);
+    assert!(!fixture.ecfc.is_open(BearerId::FIRST));
+    assert_eq!(fixture.ecfc.bearers[0].rx_credits, RX_CREDITS.strict_sub(1));
+}
