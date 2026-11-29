@@ -1971,7 +1971,7 @@ fn the_key_request_follows_a_retained_link_start() {
     assert_eq!(queued(&shared), 6);
     link.drive_encryption(&shared, &prefetch);
     assert_eq!(shared.take_event(), Some(Event::Connected(Epoch::for_test(1))));
-    assert!(matches!(shared.take_event(), Some(Event::LtkRequest { .. })));
+    assert_eq!(shared.take_event(), Some(Event::LtkRequest { ediv: 0x0303, rand: [4; 8] }));
     assert!(link.encryption.phase == Phase::AwaitingKey(lookup, true));
 }
 
