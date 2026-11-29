@@ -74,10 +74,29 @@ const CODED_CILEN: u8 = 2;
 /// `radio_pkt_configure` writes 3, the three bits of TERM1 and TERM2.
 #[cfg(feature = "coded-phy")]
 const CODED_TERMLEN: u8 = 3;
-/// AMLI RAM priority register of the radio.
-const AMLI_RAMPRI_RADIO: usize = 0x4000_0E08;
-/// AMLI RAM priority register of the CCM.
-const AMLI_RAMPRI_CCM: usize = 0x4000_0E10;
+/// The AMLI RAM priority registers and the priorities Zephyr writes to them
+/// on the nRF52832 and the nRF52833 (`hal_radio_ram_prio_setup` in
+/// `radio_nrf52832.h` and `radio_nrf52833.h`, zephyrproject-rtos/zephyr,
+/// commit add26c03d61f469481fefca6256da82a3aff831a, the same on both): one
+/// word per bus master from `0x4000_0E00`, with a priority field per RAM block,
+/// 0 the highest. The radio and the CCM get the highest on every block, every
+/// other master the lowest, `0xFFFF_FFFF`.
+const AMLI_RAMPRI: [(usize, u32); 14] = [
+    (0x4000_0E00, u32::MAX), // CPU0
+    (0x4000_0E04, u32::MAX), // SPIS1
+    (0x4000_0E08, 0),        // RADIO
+    (0x4000_0E0C, u32::MAX), // ECB
+    (0x4000_0E10, 0),        // CCM
+    (0x4000_0E14, u32::MAX), // AAR
+    (0x4000_0E18, u32::MAX), // SAADC
+    (0x4000_0E1C, u32::MAX), // UARTE
+    (0x4000_0E20, u32::MAX), // SERIAL0
+    (0x4000_0E24, u32::MAX), // SERIAL2
+    (0x4000_0E28, u32::MAX), // NFCT
+    (0x4000_0E2C, u32::MAX), // I2S
+    (0x4000_0E30, u32::MAX), // PDM
+    (0x4000_0E34, u32::MAX), // PWM
+];
 /// Time the high frequency crystal gets to start before TIMER0 restarts, at
 /// first: the nRF52832's 32 MHz crystal typically starts in about 360 us.
 /// The nRF52833 starts the same way, from the same lead; its crystal's start
@@ -215,20 +234,19 @@ pub fn radio_trim() {
     unsafe { write_volatile(register, value | bit) }
 }
 
-/// Gives the radio and the CCM the highest priority on every RAM block, as
-/// Zephyr does on the nRF52832 and the nRF52833 (`hal_radio_ram_prio_setup`
-/// in `radio_nrf52832.h` and `radio_nrf52833.h`, the same AMLI registers and
-/// values on both). The CCM decrypts a packet while the radio writes it to
-/// RAM; a radio write that waits behind the CPU or another DMA master, such
-/// as SPIM, SAADC or PWM, lets the CCM read stale bytes and fail a packet
-/// with a valid CRC on its MIC. All other masters keep their reset priority.
+/// Gives the radio and the CCM the highest priority on every RAM block and
+/// every other bus master the lowest, as Zephyr does on the nRF52832 and the
+/// nRF52833 ([`AMLI_RAMPRI`]). The CCM decrypts a packet while the radio
+/// writes it to RAM; a radio write that waits behind the CPU or another DMA
+/// master, such as SPIM, SAADC or PWM, lets the CCM read stale bytes and fail
+/// a packet with a valid CRC on its MIC. The registers are not in the
+/// nRF52833's product specification (v1.5); the writes are Zephyr's.
 #[inline]
 pub fn ram_priority() {
-    for register in [AMLI_RAMPRI_RADIO, AMLI_RAMPRI_CCM] {
-        // SAFETY: the AMLI RAM priority registers of the radio and the CCM,
-        // word-aligned, with one priority field per RAM block; 0 is the
-        // highest.
-        unsafe { write_volatile(with_exposed_provenance_mut::<u32>(register), 0) }
+    for (register, priorities) in AMLI_RAMPRI {
+        // SAFETY: the AMLI RAM priority registers Zephyr writes on both
+        // chips, word-aligned, with one priority field per RAM block.
+        unsafe { write_volatile(with_exposed_provenance_mut::<u32>(register), priorities) }
     }
 }
 
