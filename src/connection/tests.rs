@@ -7,6 +7,7 @@ mod central;
 
 use super::{encryption::KeyLookup, *};
 use crate::{
+    channel::Hopping,
     link::{self, Epoch, Link, ParamRange},
     pdu::BUFFER_LEN,
 };
@@ -464,6 +465,20 @@ fn channel_map_instants_are_checked_across_counter_wrap() {
     link.counter = 5;
     link.handle_control(&[OP_CHANNEL_MAP_IND, 3, 0, 0, 0, 0, 4, 0], false);
     assert_eq!(link.abort, Some(ERROR_INSTANT_PASSED));
+}
+
+/// A channel map update whose reserved bits 37 to 39 are set takes the
+/// channels it names, as one without them: the bits are ignored on receipt.
+#[test]
+fn a_channel_map_update_ignores_its_reserved_bits() {
+    let mut link = connection();
+    link.handle_control(&[OP_CHANNEL_MAP_IND, 3, 0, 0, 0, 0xE0, 10, 0], false);
+    assert_eq!(link.abort, None);
+    let (map, instant) = assert_some!(link.channel_update);
+    assert_eq!(instant, 10);
+    // Channel selection algorithm 2 hops over channels 0 and 1 only.
+    let mut hopping = Hopping::csa2(0x9A32_8370);
+    assert!((0..=u16::MAX).all(|counter| hopping.channel(&map, counter) <= 1));
 }
 
 #[test]

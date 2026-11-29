@@ -44,7 +44,7 @@ use crate::{
         Shared,
     },
     maintenance,
-    pdu::{ConnectInd, LLID_MASK, Llid, NESN, ParamCheck, SN, concat_into, field, valid_channel_map},
+    pdu::{ConnectInd, LLID_MASK, Llid, NESN, ParamCheck, SN, concat_into, field, used_channel_map, valid_channel_map},
     power_control::{DEFAULT_LEVEL, LEVELS_DBM, PowerControl},
     radio::{PacketBuffer, Phy, Radio, TURNAROUND_IN_ANSWER, Turnaround},
 };
@@ -2061,7 +2061,7 @@ impl Connection {
             },
             OP_CHANNEL_MAP_IND => {
                 if let Some([map0, map1, map2, map3, map4, instant0, instant1]) = field::<7>(params, 0) {
-                    let map = [map0, map1, map2, map3, map4];
+                    let map = used_channel_map([map0, map1, map2, map3, map4]);
                     let instant = u16::from_le_bytes([instant0, instant1]);
                     if !valid_channel_map(map) {
                         self.abort = Some(ERROR_INVALID_PARAMETERS);
