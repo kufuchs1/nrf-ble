@@ -45,7 +45,12 @@
 //! 7. [`Outcome::Bonded`] with the long term key and the central's identity.
 //!
 //! A request without Secure Connections or without bonding is refused with
-//! Authentication Requirements (0x03), a key size under 16 octets with
+//! Authentication Requirements (0x03), and so is a Just Works pairing on a
+//! link whose pairing bonded: Zephyr's `update_keys_check` refuses to
+//! overwrite keys with an unauthenticated pairing, and a second key would
+//! differ from the bond the firmware stored, or refused to store, while the
+//! central kept it (with the feature `passkey`, Passkey Entry may replace
+//! the link's keys). A key size under 16 octets is refused with
 //! Encryption Key Size (0x06), out of band data from the central with OOB Not
 //! Available (0x02), a value out of its range with Invalid Parameters (0x0A),
 //! and any request while pairing is not allowed with Pairing Not Supported
@@ -486,6 +491,9 @@ pub struct Responder {
     irk:            [u8; 16] = [0; 16],
     /// The job waiting to be taken.
     job:            Option<Task> = None,
+    /// The keys of this link: those of a pairing on it that bonded, which
+    /// a Just Works pairing never replaces ([`Self::pairing_request`]).
+    keys:           LinkKeys = LinkKeys::None,
     /// The output whose PDU is being sent, 0 or one bit: it stays the next
     /// PDU until [`Self::pdu_sent`], so its fragments never change.
     latched:        u8 = 0,
@@ -565,6 +573,16 @@ pub struct Security {
     /// refused: a central without input or output then gets Authentication
     /// Requirements (0x03) at its Pairing Request.
     pub require_mitm:  bool,
+}
+
+/// The keys of a link, as the security manager knows them.
+#[derive(Clone, Copy, Debug, Eq)]
+#[derive_const(PartialEq)]
+enum LinkKeys {
+    /// A pairing on the link bonded: the link has its keys.
+    Bonded,
+    /// No pairing on the link bonded yet.
+    None,
 }
 
 /// The key pair slot: our key pair, from its job to the Diffie-Hellman job.
@@ -827,6 +845,7 @@ impl Responder {
     #[inline]
     pub fn disconnected(&mut self) {
         self.end();
+        self.keys = LinkKeys::None;
         self.state = State::Idle;
         self.pending = 0;
         self.latched = 0;
@@ -931,6 +950,7 @@ impl Responder {
         // Nor any waiting for the next.
         self.retry = None;
         self.retries = 0;
+        self.keys = LinkKeys::Bonded;
         self.end();
         Some(Outcome::Bonded(bonded))
     }
@@ -1211,6 +1231,20 @@ impl Responder {
         let authenticating = self.security.protects() && io != NO_INPUT_NO_OUTPUT;
         #[cfg(feature = "passkey")]
         if self.security.require_mitm && !authenticating {
+            return Err(Reason::AUTHENTICATION_REQUIREMENTS);
+        }
+        // Just Works never replaces the keys of a pairing on this link, as
+        // Zephyr's update_keys_check refuses to overwrite keys with an
+        // unauthenticated pairing (CONFIG_BT_SMP_ALLOW_UNAUTH_OVERWRITE
+        // off): its key would differ from the bond the firmware stored, or
+        // refused to store, while the central keeps the new one.
+        #[cfg(not(feature = "passkey"))]
+        if self.keys == LinkKeys::Bonded {
+            return Err(Reason::AUTHENTICATION_REQUIREMENTS);
+        }
+        // Passkey Entry may replace them, a Just Works key included.
+        #[cfg(feature = "passkey")]
+        if self.keys == LinkKeys::Bonded && !authenticating {
             return Err(Reason::AUTHENTICATION_REQUIREMENTS);
         }
         self.end();

@@ -30,11 +30,14 @@ What it holds:
   `p256` crate behind the crate nrf-ble-p256 of this repository (`p256/`; see
   [Cryptography of pairing](#cryptography-of-pairing)).
 - The security manager (`host::smp::Responder`): LE Secure Connections Just Works pairing as responder, with bonding and
-  the identity keys both ways, as a state machine without input or output of its own. A pairing on a link that is
-  already encrypted (a central that pairs again, or one that replaces a Just Works key with Passkey Entry) ends with
-  the key refresh to the pairing's key as a first pairing ends with the encryption; only an encryption with the pairing's
-  own key ends it, so a refresh with the bond's key that the central started before our `DHKey` check leaves the pairing
-  waiting until its 30 s timer ends the link, and gives no bond and no authenticated level. After a failed pairing a
+  the identity keys both ways, as a state machine without input or output of its own. Once a pairing on a link bonded,
+  a Just Works pairing on that link is refused with Authentication Requirements (0x03), as Zephyr's
+  `update_keys_check` refuses to overwrite keys with an unauthenticated pairing: its key would differ from the bond the
+  firmware stored, or refused to store, while the central kept it. Only Passkey Entry may replace the link's keys, a
+  Just Works key included. A pairing on a link that is already encrypted ends with the key refresh to the pairing's
+  key as a first pairing ends with the encryption; only an encryption with the pairing's own key ends it, so a refresh
+  with the bond's key that the central started before our `DHKey` check leaves the pairing waiting until its 30 s
+  timer ends the link, and gives no bond and no authenticated level. After a failed pairing a
   Pairing Request gets Repeated Attempts (0x09) for a waiting interval that outlives the link: 2 s after the first
   failure, doubled with each further one up to 60 s, back to 2 s after 60 s without one past the interval, and ended by
   a bond (see `host::smp`). The P-256 multiplications are

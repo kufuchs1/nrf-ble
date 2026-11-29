@@ -242,6 +242,21 @@ enum Queued {
     Event(Event),
 }
 
+/// How the Passkey Entry pairing on a link with a Just Works bond ends in
+/// [`passkey_entry_replaces_a_just_works_bond_only_with_its_own_key`].
+#[cfg(feature = "passkey")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Refresh {
+    /// The refresh, started before our check, gets the bond's key, and the
+    /// central's identity keys follow.
+    BondThenKeys,
+    /// The refresh gets the bond's key, and nothing follows.
+    BondThenNothing,
+    /// The central's key refresh, started after our `DHKey` check, gets the
+    /// pairing's key.
+    Pairing,
+}
+
 impl MockLink {
     /// Acknowledges every fragment on the air.
     fn ack(&self) {
@@ -1457,7 +1472,7 @@ where
 }
 
 #[test]
-fn a_pairing_on_a_link_encrypted_with_the_bond_s_key_completes_with_the_key_refresh() {
+fn a_just_works_pairing_on_the_link_that_bonded_is_refused() {
     let host = host(Unclaimed::Keep);
     let link = host.port();
     tasks!(host, tasks, multiplications);
@@ -1471,8 +1486,6 @@ fn a_pairing_on_a_link_encrypted_with_the_bond_s_key_completes_with_the_key_refr
     tasks.step();
     let conn = assert_ok!(ready!(advertise.as_mut()));
     link.calls();
-
-    // The first pairing, on the plain link, makes the bond.
     let first = pair_just_works(link, &mut tasks, false);
     link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
     link.event(Event::Encryption { on: true, refresh: false, status: 0 });
@@ -1480,110 +1493,18 @@ fn a_pairing_on_a_link_encrypted_with_the_bond_s_key_completes_with_the_key_refr
     assert_eq!(link.calls(), [Seen::Ltk(Some(first))]);
     exchange_identities(link, &mut tasks, &identity);
     assert_eq!(next!(conn), ConnEvent::Encrypted { bonded: false });
-    let ConnEvent::Bonded(bond) = ({
-        let value = next!(conn);
-        assert!(matches!(value, ConnEvent::Bonded(_)), "no bond");
-        value
-    }) else {
-        return;
-    };
-    assert_eq!(bond.ltk, first);
+    assert!(matches!(next!(conn), ConnEvent::Bonded(_)), "no bond");
 
-    // The central pairs again on the link, still encrypted with the bond's
-    // key. The link layer pauses the encryption and starts it again with
-    // the new key: a key refresh, which ends the pairing as a first
-    // encryption does.
-    let second = pair_just_works(link, &mut tasks, true);
-    assert_ne!(second, first);
-    link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
-    link.event(Event::Encryption { on: true, refresh: true, status: 0 });
+    // The central pairs again on the link with Just Works: the firmware may
+    // have stored the first bond, or refused it, and a second key would
+    // differ from the one the central then keeps.
+    let central = Central::new(linux_request(true, true), local_rpa());
+    assert_eq!(smp(link, &mut tasks, &central.request, true), [vec![0x05, 0x03]]);
     tasks.step();
-    assert_eq!(link.calls(), [Seen::Ltk(Some(second))]);
-    exchange_identities(link, &mut tasks, &identity);
-    // The link stayed encrypted: no second Encrypted, only the new bond.
-    let ConnEvent::Bonded(new_bond) = ({
-        let value = next!(conn);
-        assert!(matches!(value, ConnEvent::Bonded(_)), "no second bond");
-        value
-    }) else {
-        return;
-    };
-    assert_eq!(new_bond.ltk, second);
-    assert!(poll(pin!(conn.next())).is_pending());
-
-    // The pairing is over: its timer does not end the link.
-    link.advance(30_000);
-    tasks.step();
-    assert!(!link.calls().iter().any(|call| matches!(call, Seen::Disconnect(_))));
-    assert_eq!(multiplications.get(), 4, "a key pair and a Diffie-Hellman key per pairing");
-}
-
-#[test]
-fn a_refresh_with_the_bond_s_key_never_completes_a_pairing_on_its_link() {
-    for keys in [false, true] {
-        let host = host(Unclaimed::Keep);
-        let link = host.port();
-        tasks!(host, tasks, multiplications);
-        let identity = identity(1);
-        let advertising = assert_ok!(example::advertising(Mode::Pairing, None));
-        let mut advertise = pin!(host.advertise(&advertising, &identity));
-        assert!(poll(advertise.as_mut()).is_pending());
-        tasks.step();
-        assert!(poll(advertise.as_mut()).is_pending());
-        // The central resolves to the identity it distributes, so the bond's
-        // key is given to it.
-        link.connect(Peer::new(CENTRAL_ADDRESS, false), Some(Peer::new(CENTRAL_IDENTITY, false)), local_rpa());
-        tasks.step();
-        let conn = assert_ok!(ready!(advertise.as_mut()));
-        link.calls();
-        let first = pair_just_works(link, &mut tasks, false);
-        link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
-        link.event(Event::Encryption { on: true, refresh: false, status: 0 });
-        tasks.step();
-        assert_eq!(link.calls(), [Seen::Ltk(Some(first))]);
-        exchange_identities(link, &mut tasks, &identity);
-        assert_eq!(next!(conn), ConnEvent::Encrypted { bonded: false });
-        assert!(matches!(next!(conn), ConnEvent::Bonded(_)));
-
-        // The central pairs again on the link and starts a key refresh before
-        // our DHKey check: no key of the pairing yet, so the bond's.
-        let mut central = Central::new(linux_request(true, true), local_rpa());
-        assert_eq!(smp(link, &mut tasks, &central.request, true).len(), 1);
-        let answer = smp(link, &mut tasks, &central.public_key(), true);
-        central.take_public_key(assert_some!(answer.first()));
-        central.take_confirm(assert_some!(answer.get(1)));
-        let random = smp(link, &mut tasks, &central.random(), true);
-        central.take_random(assert_some!(random.first()));
-        link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
-        tasks.step();
-        assert_eq!(link.calls(), [Seen::Ltk(Some(first))]);
-        let check = central.check();
-        assert_eq!(smp(link, &mut tasks, &check, true), [central.expected_check().to_vec()]);
-        // The refresh completes after our check, with the bond's key: the
-        // pairing goes on waiting for its own.
-        link.event(Event::Encryption { on: true, refresh: true, status: 0 });
-        tasks.step();
-        assert!(link.deliver().is_empty(), "none of our identity keys");
-        assert!(poll(pin!(conn.next())).is_pending(), "no bond");
-        if keys {
-            // The central's keys on that link fail the pairing.
-            assert_eq!(smp(link, &mut tasks, &pdu::<17>(0x08, &CENTRAL_IRK), true), [vec![0x05, 0x08]]);
-            tasks.step();
-            assert_eq!(link.calls(), [Seen::Disconnect(0x05)]);
-            assert_eq!(next!(conn), ConnEvent::PairingFailed(super::smp::Reason::UNSPECIFIED));
-        } else {
-            // The pairing's timer ends the link.
-            link.advance(30_000);
-            tasks.step();
-            assert!(link.calls().contains(&Seen::Disconnect(0x13)));
-        }
-        while let Poll::Ready(event) = poll(pin!(conn.next())) {
-            assert!(!matches!(event, ConnEvent::Bonded(_) | ConnEvent::BondUpdated(_)), "no bond");
-        }
-        // A key pair and a Diffie-Hellman key per pairing, and the refill
-        // after the failed one.
-        assert_eq!(multiplications.get(), 5);
-    }
+    assert_eq!(link.calls(), [Seen::Disconnect(0x05)]);
+    assert_eq!(next!(conn), ConnEvent::PairingFailed(super::smp::Reason::AUTHENTICATION_REQUIREMENTS));
+    assert!(poll(pin!(conn.next())).is_pending(), "no second bond");
+    assert_eq!(multiplications.get(), 2, "nothing is computed for the refused request");
 }
 
 #[test]
@@ -2867,93 +2788,170 @@ fn a_just_works_key_stays_unauthenticated_when_a_passkey_pairing_starts_on_its_l
     assert!(multiplications.get() >= 1);
 }
 
+/// Bonds the link of a keyboard host with Just Works, with a central without
+/// input or output that sends its identity, at our address `local`; returns
+/// the long term key, least significant octet first.
+#[cfg(feature = "passkey")]
+fn just_works_bond<R, K>(
+    link: &MockLink,
+    tasks: &mut Tasks<'_, R, K>,
+    identity: &identity::Local,
+    local: Peer,
+) -> [u8; 16]
+where
+    R: Future,
+    K: Future,
+{
+    let mut central = Central::new(super::smp::tests::request_with_io(0x03), local);
+    central.io_cap_b = [0x0D, 0x00, 0x02];
+    smp(link, tasks, &central.request, false);
+    let answer = smp(link, tasks, &central.public_key(), false);
+    central.take_public_key(answer.first().map_or(&[][..], Vec::as_slice));
+    central.take_confirm(answer.get(1).map_or(&[][..], Vec::as_slice));
+    let random = smp(link, tasks, &central.random(), false);
+    central.take_random(random.first().map_or(&[][..], Vec::as_slice));
+    let check = central.check();
+    assert_eq!(smp(link, tasks, &check, false), [central.expected_check().to_vec()]);
+    let mut ltk = central.ltk;
+    ltk.reverse();
+    link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
+    link.event(Event::Encryption { on: true, refresh: false, status: 0 });
+    tasks.step();
+    assert_eq!(link.calls(), [Seen::Ltk(Some(ltk))]);
+    exchange_identities(link, tasks, identity);
+    ltk
+}
+
+/// Runs the twenty rounds of Passkey Entry of `central` with `passkey`, on
+/// the encrypted link, from its first confirm value, once the passkey was
+/// entered.
+#[cfg(feature = "passkey")]
+fn passkey_rounds<R, K>(link: &MockLink, tasks: &mut Tasks<'_, R, K>, central: &mut Central, passkey: u32)
+where
+    R: Future,
+    K: Future,
+{
+    let mut confirm = link.send_and_deliver(&central.round_confirm(0, passkey), tasks);
+    for round in 0..20 {
+        assert_eq!(confirm.len(), 1, "round {round}");
+        central.take_confirm(&confirm.remove(0).1);
+        let nonce = smp(link, tasks, &central.random(), true);
+        central.take_round_random(nonce.first().map_or(&[][..], Vec::as_slice), round, passkey);
+        if round < 19 {
+            confirm = link.send_and_deliver(&central.round_confirm(round.strict_add(1), passkey), tasks);
+        }
+    }
+}
+
 #[cfg(feature = "passkey")]
 #[test]
-fn a_refresh_with_a_just_works_bond_s_key_is_never_raised_by_a_passkey_pairing() {
+fn passkey_entry_replaces_a_just_works_bond_only_with_its_own_key() {
     use super::{
         gatt::Sec,
         smp::{IoCapability, Security, tests::request_with_io},
     };
-    let config = Config::new(Some(example::PARAMS), Unclaimed::Keep)
-        .with_security(Security::new(IoCapability::KeyboardOnly, false));
-    let host = Host::new(MockLink::new(), &keyboard::DB, config);
-    let link = host.port();
-    tasks!(host, tasks, multiplications);
-    let identity = identity(1);
-    let advertising = assert_ok!(example::advertising(Mode::Pairing, None));
-    let mut advertise = pin!(host.advertise(&advertising, &identity));
-    assert!(poll(advertise.as_mut()).is_pending());
-    tasks.step();
-    assert!(poll(advertise.as_mut()).is_pending());
-    let local = local_rpa();
-    link.connect(Peer::new(CENTRAL_ADDRESS, false), Some(Peer::new(CENTRAL_IDENTITY, false)), local);
-    tasks.step();
-    let conn = assert_ok!(ready!(advertise.as_mut()));
-    link.calls();
-    // A Just Works bond first, from a central without input or output.
-    let mut central = Central::new(request_with_io(0x03), local);
-    central.io_cap_b = [0x0D, 0x00, 0x02];
-    smp(link, &mut tasks, &central.request, false);
-    let answer = smp(link, &mut tasks, &central.public_key(), false);
-    central.take_public_key(assert_some!(answer.first()));
-    central.take_confirm(assert_some!(answer.get(1)));
-    let random = smp(link, &mut tasks, &central.random(), false);
-    central.take_random(assert_some!(random.first()));
-    let check = central.check();
-    assert_eq!(smp(link, &mut tasks, &check, false), [central.expected_check().to_vec()]);
-    let mut first = central.ltk;
-    first.reverse();
-    link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
-    link.event(Event::Encryption { on: true, refresh: false, status: 0 });
-    tasks.step();
-    assert_eq!(link.calls(), [Seen::Ltk(Some(first))]);
-    exchange_identities(link, &mut tasks, &identity);
-    assert_eq!(next!(conn), ConnEvent::Encrypted { bonded: false });
-    let ConnEvent::Bonded(bond) = ({
-        let value = next!(conn);
-        assert!(matches!(value, ConnEvent::Bonded(_)), "no bond");
-        value
-    }) else {
-        return;
-    };
-    assert!(!bond.authenticated);
-    assert_eq!(conn.security(), Some(Sec::Encrypted));
+    for refresh in [Refresh::Pairing, Refresh::BondThenKeys, Refresh::BondThenNothing] {
+        let config = Config::new(Some(example::PARAMS), Unclaimed::Keep)
+            .with_security(Security::new(IoCapability::KeyboardOnly, false));
+        let host = Host::new(MockLink::new(), &keyboard::DB, config);
+        let link = host.port();
+        tasks!(host, tasks, multiplications);
+        let identity = identity(1);
+        let advertising = assert_ok!(example::advertising(Mode::Pairing, None));
+        let mut advertise = pin!(host.advertise(&advertising, &identity));
+        assert!(poll(advertise.as_mut()).is_pending());
+        tasks.step();
+        assert!(poll(advertise.as_mut()).is_pending());
+        let local = local_rpa();
+        link.connect(Peer::new(CENTRAL_ADDRESS, false), Some(Peer::new(CENTRAL_IDENTITY, false)), local);
+        tasks.step();
+        let conn = assert_ok!(ready!(advertise.as_mut()));
+        link.calls();
+        let first = just_works_bond(link, &mut tasks, &identity, local);
+        assert_eq!(next!(conn), ConnEvent::Encrypted { bonded: false });
+        let ConnEvent::Bonded(bond) = ({
+            let value = next!(conn);
+            assert!(matches!(value, ConnEvent::Bonded(_)), "no bond");
+            value
+        }) else {
+            return;
+        };
+        assert!(!bond.authenticated);
+        assert_eq!(conn.security(), Some(Sec::Encrypted));
 
-    // Passkey Entry on the same link, with a key refresh started before our
-    // DHKey check and so with the Just Works bond's key.
-    let passkey = 271_828;
-    let mut display = Central::new(request_with_io(0x04), local).with_passkey(passkey);
-    smp(link, &mut tasks, &display.request, true);
-    let key = smp(link, &mut tasks, &display.public_key(), true);
-    display.take_public_key(assert_some!(key.first()));
-    assert_eq!(next!(conn), ConnEvent::PasskeyRequested);
-    assert_eq!(conn.enter_passkey(Some(passkey)), Ok(()));
-    let mut confirm = link.send_and_deliver(&display.round_confirm(0, passkey), &mut tasks);
-    for round in 0..20 {
-        display.take_confirm(&confirm.remove(0).1);
-        let nonce = smp(link, &mut tasks, &display.random(), true);
-        display.take_round_random(assert_some!(nonce.first()), round, passkey);
-        if round < 19 {
-            confirm = link.send_and_deliver(&display.round_confirm(round.strict_add(1), passkey), &mut tasks);
+        // Passkey Entry on the same link, which the Just Works bond's keys
+        // give way to.
+        let passkey = 271_828;
+        let mut display = Central::new(request_with_io(0x04), local).with_passkey(passkey);
+        smp(link, &mut tasks, &display.request, true);
+        let key = smp(link, &mut tasks, &display.public_key(), true);
+        display.take_public_key(assert_some!(key.first()));
+        assert_eq!(next!(conn), ConnEvent::PasskeyRequested);
+        assert_eq!(conn.enter_passkey(Some(passkey)), Ok(()));
+        passkey_rounds(link, &mut tasks, &mut display, passkey);
+        let display_check = display.check();
+        if refresh == Refresh::Pairing {
+            assert_eq!(smp(link, &mut tasks, &display_check, true), [display.expected_check().to_vec()]);
+            link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
+            link.event(Event::Encryption { on: true, refresh: true, status: 0 });
+            tasks.step();
+            let mut second = display.ltk;
+            second.reverse();
+            assert_eq!(link.calls(), [Seen::Ltk(Some(second))]);
+            exchange_identities(link, &mut tasks, &identity);
+            // The link stayed encrypted: no second Encrypted, only the new,
+            // authenticated bond.
+            let ConnEvent::Bonded(new_bond) = ({
+                let value = next!(conn);
+                assert!(matches!(value, ConnEvent::Bonded(_)), "no second bond");
+                value
+            }) else {
+                return;
+            };
+            assert_eq!(new_bond.ltk, second);
+            assert!(new_bond.authenticated);
+            assert_eq!(conn.security(), Some(Sec::Authenticated));
+            assert_eq!(request(link, &mut tasks, &[0x0A, 0x03, 0x00]), [0x0B, 0, 0, 0, 0, 0, 0, 0, 0]);
+            // The pairing is over: its timer does not end the link.
+            link.advance(30_000);
+            tasks.step();
+            assert!(!link.calls().iter().any(|call| matches!(call, Seen::Disconnect(_))));
+            assert_eq!(multiplications.get(), 4, "a key pair and a Diffie-Hellman key per pairing");
+            continue;
         }
+        // The key refresh starts before our check: no key of the pairing
+        // yet, so the Just Works bond's.
+        link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
+        tasks.step();
+        assert_eq!(link.calls(), [Seen::Ltk(Some(first))]);
+        assert_eq!(smp(link, &mut tasks, &display_check, true), [display.expected_check().to_vec()]);
+        link.event(Event::Encryption { on: true, refresh: true, status: 0 });
+        tasks.step();
+        // Still the Just Works key: not authenticated, no new bond, and the
+        // report that needs authentication is refused.
+        assert!(link.deliver().is_empty(), "none of our identity keys");
+        assert_eq!(conn.security(), Some(Sec::Encrypted));
+        assert_eq!(request(link, &mut tasks, &[0x0A, 0x03, 0x00]), [0x01, 0x0A, 0x03, 0x00, 0x05]);
+        if refresh == Refresh::BondThenKeys {
+            // The central's keys on that link fail the pairing.
+            assert_eq!(smp(link, &mut tasks, &pdu::<17>(0x08, &CENTRAL_IRK), true), [vec![0x05, 0x08]]);
+            tasks.step();
+            assert_eq!(link.calls(), [Seen::Disconnect(0x05)]);
+            assert_eq!(next!(conn), ConnEvent::PairingFailed(super::smp::Reason::UNSPECIFIED));
+        } else {
+            // The pairing's timer ends the link.
+            link.advance(30_000);
+            tasks.step();
+            assert!(link.calls().contains(&Seen::Disconnect(0x13)));
+        }
+        while let Poll::Ready(event) = poll(pin!(conn.next())) {
+            assert!(!matches!(event, ConnEvent::Bonded(_) | ConnEvent::BondUpdated(_)), "no bond");
+        }
+        assert_eq!(conn.security(), Some(Sec::Encrypted));
+        // A key pair and a Diffie-Hellman key per pairing, and the refill
+        // after the failed one.
+        assert_eq!(multiplications.get(), 5);
     }
-    link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
-    tasks.step();
-    assert_eq!(link.calls(), [Seen::Ltk(Some(first))]);
-    let display_check = display.check();
-    assert_eq!(smp(link, &mut tasks, &display_check, true), [display.expected_check().to_vec()]);
-    link.event(Event::Encryption { on: true, refresh: true, status: 0 });
-    tasks.step();
-    // Still the Just Works key: not authenticated, no new bond, and the
-    // report that needs authentication is refused.
-    assert!(link.deliver().is_empty(), "none of our identity keys");
-    assert_eq!(conn.security(), Some(Sec::Encrypted));
-    assert_eq!(request(link, &mut tasks, &[0x0A, 0x03, 0x00]), [0x01, 0x0A, 0x03, 0x00, 0x05]);
-    assert_eq!(smp(link, &mut tasks, &pdu::<17>(0x08, &CENTRAL_IRK), true), [vec![0x05, 0x08]]);
-    assert_eq!(next!(conn), ConnEvent::PairingFailed(super::smp::Reason::UNSPECIFIED));
-    assert!(poll(pin!(conn.next())).is_pending(), "no bond");
-    assert_eq!(conn.security(), Some(Sec::Encrypted));
-    assert_eq!(multiplications.get(), 5);
 }
 
 #[cfg(feature = "passkey")]

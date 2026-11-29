@@ -1188,11 +1188,13 @@ fn a_bond_leaves_the_slot_empty_and_the_next_pairing_gets_a_new_key_pair() {
     assert!(!responder.is_pairing());
     assert!(matches!(responder.slot, Slot::Empty));
     assert!(!responder.has_job());
-    // The next pairing asks for its own key pair, and shows that one.
+    // The next pairing, on a new link, asks for its own key pair, and shows
+    // that one.
+    responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
     let mut central = Central::new(linux_request(true, true), local_rpa());
-    assert_eq!(responder.receive(&mut device, &central.request, true, at(0)), Some(Outcome::Started));
+    assert_eq!(responder.receive(&mut device, &central.request, false, at(0)), Some(Outcome::Started));
     out(&mut responder, at(0));
-    assert_eq!(responder.receive(&mut device, &central.public_key(), true, at(0)), None);
+    assert_eq!(responder.receive(&mut device, &central.public_key(), false, at(0)), None);
     assert!(responder.take_job().is_some_and(|job| job.is_key_pair()));
     let result = Job { kind: JobKind::KeyPair }.run(&mut Device(29), || ());
     assert_eq!(responder.job_done(&mut device, result, at(START)), None);
@@ -1335,15 +1337,22 @@ fn the_diffie_hellman_job_calls_the_hook_once_and_drops_the_key_pair() {
 }
 
 #[test]
-fn a_pairing_can_follow_a_bond_on_the_same_link_only_while_pairable() {
+fn just_works_never_replaces_the_keys_of_a_bond_on_its_link() {
     let (mut responder, mut device, central, _) = assert_some!(pair(BOTH_WAYS));
     responder.set_pairable(false);
-    let outcome = responder.receive(&mut device, &central.request, true, at(0));
+    let mut outcome = responder.receive(&mut device, &central.request, true, at(0));
     assert_eq!(outcome, Some(Outcome::Failed { by_central: false, reason: Reason::PAIRING_NOT_SUPPORTED }));
     out(&mut responder, at(0));
+    // Pairable, the link's keys refuse a Just Works pairing.
     responder.set_pairable(true);
-    assert_eq!(responder.receive(&mut device, &central.request, true, at(0)), Some(Outcome::Started));
-    // A new key pair is made for it.
+    outcome = responder.receive(&mut device, &central.request, true, at(0));
+    assert_eq!(outcome, Some(Outcome::Failed { by_central: false, reason: Reason::AUTHENTICATION_REQUIREMENTS }));
+    assert_eq!(out(&mut responder, at(0)).0.bytes(), &[PAIRING_FAILED, 0x03]);
+    assert!(!responder.is_pairing());
+    assert!(!responder.has_job());
+    // A new link has no keys: its pairing goes on, with a new key pair.
+    responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
+    assert_eq!(responder.receive(&mut device, &central.request, false, at(0)), Some(Outcome::Started));
     assert!(assert_some!(responder.take_job()).is_key_pair());
 }
 
@@ -1591,6 +1600,13 @@ fn a_central_without_input_or_output_is_refused_or_pairs_just_works() {
         return;
     };
     assert!(!bond.authenticated);
+    // Its keys refuse another Just Works pairing on the link, and give way
+    // to Passkey Entry.
+    let again = responder.receive(&mut device, &central.request, true, at(1));
+    assert_eq!(again, Some(Outcome::Failed { by_central: false, reason: Reason::AUTHENTICATION_REQUIREMENTS }));
+    assert_eq!(out(&mut responder, at(1)).0.bytes(), &[PAIRING_FAILED, 0x03]);
+    let display = Central::new(request_with_io(0x04), local);
+    assert_eq!(responder.receive(&mut device, &display.request, true, at(2)), Some(Outcome::Started));
 }
 
 #[cfg(feature = "passkey")]
