@@ -1543,6 +1543,13 @@ impl Connection {
         }
         let Phase::AwaitingKey(lookup, requested) = self.encryption.phase else { return };
         if !requested {
+            // The request reaches the host after the events retained before
+            // it, the link's start first: a host without the link would
+            // drop it and leave the central waiting for its key.
+            self.flush_notifications(shared);
+            if self.notifications[0].is_some() {
+                return;
+            }
             if shared.request_ltk(lookup.rand, lookup.ediv) {
                 self.encryption.phase = Phase::AwaitingKey(lookup, true);
             }

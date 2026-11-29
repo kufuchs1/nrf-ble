@@ -1951,6 +1951,30 @@ fn encryption_waits_without_rng_work_and_builds_the_prefetched_response() {
     assert!(prefetch.take().is_none());
 }
 
+/// The key request of an encryption start waits behind a retained link
+/// start: the host learns of the link first, also when its queue emptied
+/// between the loop's flush and the request, as over a flash pause.
+#[test]
+fn the_key_request_follows_a_retained_link_start() {
+    let shared = Shared::with_all_events();
+    shared.set_connected(true);
+    fill(&shared);
+    let prefetch = Prefetch::new();
+    let mut link = connection();
+    link.notify(Event::Connected(Epoch::for_test(1)), &shared);
+    assert!(link.notifications[0].is_some());
+    let lookup = KeyLookup { ediv: [3; 2], rand: [4; 8] };
+    link.encryption.phase = Phase::AwaitingKey(lookup, false);
+    // Still full: neither goes out yet.
+    link.drive_encryption(&shared, &prefetch);
+    assert!(link.encryption.phase == Phase::AwaitingKey(lookup, false));
+    assert_eq!(queued(&shared), 6);
+    link.drive_encryption(&shared, &prefetch);
+    assert_eq!(shared.take_event(), Some(Event::Connected(Epoch::for_test(1))));
+    assert!(matches!(shared.take_event(), Some(Event::LtkRequest { .. })));
+    assert!(link.encryption.phase == Phase::AwaitingKey(lookup, true));
+}
+
 #[test]
 fn encryption_refresh_consumes_a_different_prefetched_block() {
     use core::{
