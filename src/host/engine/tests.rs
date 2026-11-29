@@ -178,6 +178,25 @@ fn a_notification_never_interleaves_with_the_fragments_of_a_long_response() {
 }
 
 #[test]
+fn a_request_before_the_previous_response_went_out_is_dropped_unrun() {
+    let mut engine = Engine::new(&example::DB, example::CONFIG);
+    let mut device = Device(5);
+    engine.connected(&info(Peer::new(CENTRAL_ADDRESS, false), None), at(0));
+    let epoch = assert_some!(engine.epoch());
+    let [handle0, handle1] = example::BATTERY_LEVEL.handle().to_le_bytes();
+    receive(&mut engine, &mut device, 4, &[0x0A, handle0, handle1], at(0));
+    // The Read Response still waits: the client breaks the sequential
+    // protocol with a Write Request, which is neither run nor answered.
+    receive(&mut engine, &mut device, 4, &enable_battery(), at(1));
+    assert!(!engine.is_subscribed(epoch, example::BATTERY_LEVEL));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(1))), [vec![0x0B, 90]]);
+    // Once the response went out, the same request is served.
+    receive(&mut engine, &mut device, 4, &enable_battery(), at(2));
+    assert!(engine.is_subscribed(epoch, example::BATTERY_LEVEL));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(2))), [vec![0x13]]);
+}
+
+#[test]
 fn a_received_pdu_leaves_no_copy_in_the_reassembly_buffer() {
     let mut engine = Engine::new(&example::DB, example::CONFIG);
     let mut device = Device(9);
@@ -449,7 +468,6 @@ fn write_features(features: &[u8]) -> Vec<u8> {
 }
 
 /// The ATT PDUs among `fragments`, each a fragment of its own.
-#[cfg(feature = "eatt")]
 fn att_pdus(fragments: &[Fragment]) -> Vec<Vec<u8>> {
     fragments
         .iter()

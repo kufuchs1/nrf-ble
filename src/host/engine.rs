@@ -168,7 +168,16 @@ use crate::{
         Aes,
         ConnEvent,
         NotifyError,
-        att::{ATT_MAX, MTU, NotifyError as AttNotifyError, Server, WRITE_COMMAND, WRITE_REQUEST, WRITE_RESPONSE},
+        att::{
+            self,
+            ATT_MAX,
+            MTU,
+            NotifyError as AttNotifyError,
+            Server,
+            WRITE_COMMAND,
+            WRITE_REQUEST,
+            WRITE_RESPONSE,
+        },
         bond::Bond,
         gatt::{CCCD_MAX, Char, Db, Handler, Sec},
         identity::{self, Variant},
@@ -595,6 +604,15 @@ impl Engine {
             self.ecfc.resolve_holds();
             self.restore();
         }
+        if pdu.first().is_some_and(|&opcode| att::is_request(opcode)) && self.slot(slot).is_some() {
+            // A client waits for each response before its next request on
+            // the bearer (Core specification, volume 3, part F, section
+            // 3.3.2). A request that does not is dropped before it runs: the
+            // bearer's one response slot is taken, so run, its write would
+            // take effect with no response to say so.
+            warn!("att: a request before the response to the previous one is dropped");
+            return;
+        }
         #[cfg(feature = "passkey")]
         let level = self.raised(received);
         #[cfg(not(feature = "passkey"))]
@@ -608,8 +626,11 @@ impl Engine {
             },
             AttSlot::Fixed => self.att.handle(pdu, level, app, &mut out),
         };
-        if let Some(len) = answer {
-            let Some(entry) = self.slot_mut(slot) else { return };
+        if let Some(len) = answer
+            && let Some(entry) = self.slot_mut(slot)
+        {
+            // Empty, as a request that found the slot taken was dropped
+            // above.
             if entry.is_none() {
                 *entry = Some(Slot { bytes: out, len: len.saturating_cast() });
                 #[cfg(not(feature = "eatt"))]
@@ -628,9 +649,6 @@ impl Engine {
                 {
                     answering.inputs = Inputs::Answering(slot);
                 }
-            } else {
-                // A client waits for each response before its next request.
-                warn!("att: a request before the response to the previous one");
             }
         }
         #[cfg(not(feature = "eatt"))]

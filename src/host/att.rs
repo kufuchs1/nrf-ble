@@ -477,9 +477,9 @@ impl Server {
                 let _ignored: Result<(), Failure> = self.write(params, level, app, false);
                 return None;
             },
-            // No indication is sent, so nothing waits for a confirmation.
-            CONFIRMATION => return None,
-            _ if opcode & COMMAND_FLAG != 0 || NOT_REQUESTS.contains(&opcode) => return None,
+            // Commands, and what a client sends only as a server: no
+            // indication is sent, so nothing waits for a confirmation.
+            _ if !is_request(opcode) => return None,
             _ => Err((0, AttError::REQUEST_NOT_SUPPORTED)),
         };
         Some(answer.unwrap_or_else(|(handle, error)| error_response(out, opcode, handle, error)))
@@ -973,6 +973,20 @@ const fn handle_value(out: &mut [u8], handle: u16, data: &[u8]) -> usize {
     writer.push(&handle.to_le_bytes());
     writer.push(data);
     writer.finish()
+}
+
+/// Whether the server answers a PDU with `opcode`: a request, known or
+/// not. Commands (opcode bit 6), the Handle Value Confirmation and what a
+/// client sends only as a server get no response.
+///
+/// A client sends a request only once it has the response to its previous
+/// one on the bearer (Core specification, volume 3, part F, section 3.3.2,
+/// the sequential protocol), so one that arrives while that response still
+/// waits breaks the protocol, and the engine drops it.
+#[inline]
+#[must_use = "the kind is only read"]
+pub fn is_request(opcode: u8) -> bool {
+    opcode & COMMAND_FLAG == 0 && opcode != CONFIRMATION && !NOT_REQUESTS.contains(&opcode)
 }
 
 /// Checks that a link of security `level` meets the requirement
