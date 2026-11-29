@@ -812,13 +812,12 @@ impl<'peripherals> Clock<'peripherals> {
         }
         self.pause();
         let Some((tick, time)) = self.paused else { return true };
-        let ticks = us_to_ticks(at.before(SETUP).since(time));
-        let resume = tick.wrapping_add(ticks) & RTC_MASK;
         let elapsed = rtc_now().wrapping_sub(tick) & RTC_MASK;
-        if ticks < elapsed.saturating_add(us_to_ticks(self.lead)).saturating_add(RTC_MIN_TICKS) {
+        let Some(ticks) = restart_ticks(at, time, elapsed, self.lead) else {
             self.resume_now().await;
             return true;
-        }
+        };
+        let resume = tick.wrapping_add(ticks) & RTC_MASK;
         let mut restart = ResumeGuard::new(self, (tick, time));
         RTC.cc(RTC_RESUME).write(|w| w.set_compare(resume));
         RTC.events_compare(RTC_RESUME).write_value(0);
@@ -1147,6 +1146,22 @@ fn request_crystal() -> bool {
     })
 }
 
+/// RTC ticks from the pause at `time` until TIMER0 restarts for a sleep
+/// until `at`: [`SETUP_US`] before `at`. `None` if that restart cannot be
+/// armed anymore, `elapsed` ticks after the pause, with the crystal's
+/// `lead` and the compare's [`RTC_MIN_TICKS`] still to come, and the clock
+/// restarts at once instead.
+///
+/// The restart may also lie before the pause itself, as for a clock that a
+/// flash write or an interrupted sleep left paused less than `SETUP_US`
+/// before `at`: the wrapping difference would then be a restart about 71
+/// minutes ahead.
+const fn restart_ticks(at: At, time: At, elapsed: u32, lead: Micros) -> Option<u32> {
+    let Some(lead_in) = at.before(SETUP).ahead_of(time) else { return None };
+    let ticks = us_to_ticks(lead_in);
+    if ticks < elapsed.saturating_add(us_to_ticks(lead)).saturating_add(RTC_MIN_TICKS) { None } else { Some(ticks) }
+}
+
 /// Whether the RTC counter is past `tick`.
 fn passed(tick: u32) -> bool {
     let difference = rtc_now().wrapping_sub(tick) & RTC_MASK;
@@ -1163,3 +1178,5 @@ const fn ticks_to_us(ticks: u32) -> Micros {
 
 /// Whole RTC ticks in `time`.
 const fn us_to_ticks(time: Micros) -> u32 { u64::from(time.0).wrapping_shl(9).strict_div(15_625).saturating_cast() }
+
+#[cfg(test)] mod tests;
