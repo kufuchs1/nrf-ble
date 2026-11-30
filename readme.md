@@ -893,7 +893,9 @@ nrf-pac's build script with "Multiple nrfxx Cargo features enabled", as both chi
   answer, about 230 µs after the central's for an empty PDU, also when the answer is late.
   The advertiser points the radio at the scan response once a request's access address came and stops at once for
   anything but a scan request, so a late scan request decision sends the scan response, never the request; such late
-  decisions are logged. The ramp-up time is still to be confirmed against the nRF51802 product specification. The
+  decisions are logged. A scan response armed only once the request ended, or the radio's end armed only once the scan
+  response ended, stops the radio, which cuts short a second scan response the shortcut to send started at that END;
+  such late turnarounds are logged too. The ramp-up time is still to be confirmed against the nRF51802 product specification. The
   power control's 12 dB between stepping down and up assumes the nRF52832's RSSI accuracy; the nRF51's is coarser and
   may make the power step back and forth (see `src/power_control.rs`).
 
