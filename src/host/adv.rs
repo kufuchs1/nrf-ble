@@ -44,13 +44,13 @@
 //! one scans and initiates from resolvable private addresses: Linux with any
 //! `Privacy` value but `off` (`device`, `network`, `on` and the others alike).
 //! The target is then a new resolvable private address made with its key
-//! each time the phase starts, as the link layer makes it
-//! ([`crate::link::Link::advertise`]). The central's controller has to
-//! resolve that address itself, with its own key in its resolving list (LL
-//! privacy, address resolution in the controller): the host cannot help, as
-//! a controller that initiates a connection only answers directed
-//! advertising to its own address or one it resolves (Core, Vol 6, Part B,
-//! 4.4.4.1 and 6.4). Linux uses LL privacy from kernel 6.14 where the
+//! each time the phase starts, and again with our own private address, as
+//! the link layer makes it ([`crate::link::Link::advertise`]). The central's
+//! controller has to resolve that address itself, with its own key in its
+//! resolving list (LL privacy, address resolution in the controller): the host
+//! cannot help, as a controller that initiates a connection only answers
+//! directed advertising to its own address or one it resolves (Core, Vol 6,
+//! Part B, 4.4.4.1 and 6.4). Linux uses LL privacy from kernel 6.14 where the
 //! controller supports it and `BlueZ` sets the device's address resolution
 //! flag; before, only with its experimental feature. A central without it
 //! ignores the directed phase and connects to the undirected advertising

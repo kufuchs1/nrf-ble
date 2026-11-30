@@ -67,8 +67,8 @@ pub struct Settings {
     /// Own address as the host set it, the identity address with privacy.
     pub address:            Peer,
     /// The ADI of the advertising set: SID 0 and the advertising data ID,
-    /// random and renewed with each change of the data or our address
-    /// ([`Self::stale`]).
+    /// random and renewed with each change of the data or of an address on
+    /// air ([`Self::stale`]).
     #[cfg(feature = "extended-advertising")]
     pub adi:                Adi,
     /// Identifier of channel selection algorithm 2 for the secondary
@@ -124,16 +124,17 @@ pub struct Settings {
     /// Length of [`Self::scan_data`].
     #[cfg(not(feature = "extended-advertising"))]
     pub scan_len:           u8,
-    /// The data or our address changed since [`Self::adi`] and
-    /// [`Self::aux_id`] were drawn: the link layer task draws new ones
-    /// before the next event, which runs only then.
+    /// The data, our address or the target of directed advertising changed
+    /// since [`Self::adi`] and [`Self::aux_id`] were drawn: the link layer task
+    /// draws new ones before the next event, which runs only then.
     #[cfg(feature = "extended-advertising")]
     pub stale:              bool,
     /// The target on air of directed advertising: [`Self::peer`], or with a
     /// private address and the peer's key in [`Self::resolving`] a
     /// resolvable private address made with that key when the advertising
-    /// starts, with or without [`Self::resolution_enabled`]. A connection
-    /// request from it is accepted as one from the peer.
+    /// starts and renewed with our own resolvable private address, with or
+    /// without [`Self::resolution_enabled`]. A connection request from it is
+    /// accepted as one from the peer.
     #[cfg(feature = "directed-advertising")]
     pub target:             Peer,
 }
@@ -246,6 +247,20 @@ impl Settings {
     /// one.
     #[inline]
     pub const fn set_own(&mut self, own: Peer) { variant::set_own(self, own); }
+
+    /// Sets the target on air of directed advertising. With extended
+    /// advertising, a new one waits for the renewal of the advertising set
+    /// (`Settings::stale`), as a new own address does, so that neither its
+    /// ADI nor its secondary channels link it to the old one.
+    #[cfg(feature = "directed-advertising")]
+    #[inline]
+    pub const fn set_target(&mut self, target: Peer) {
+        #[cfg(feature = "extended-advertising")]
+        if target != self.target {
+            self.stale = true;
+        }
+        self.target = target;
+    }
 
     /// The target on air of directed advertising: see [`Self::target`].
     #[cfg(feature = "directed-advertising")]

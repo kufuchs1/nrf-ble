@@ -931,3 +931,91 @@ fn directed_advertising_from_a_private_address_targets_a_new_address_of_the_peer
     }
     assert_eq!(draws.get(), 2, "no random bytes are needed");
 }
+
+#[cfg(feature = "directed-advertising")]
+#[test]
+fn the_target_of_directed_advertising_moves_on_with_our_private_address() {
+    use crate::crypto::resolves_with;
+    use core::cell::Cell;
+    #[cfg(feature = "extended-advertising")]
+    use core::mem;
+
+    let shared = Shared::new();
+    let link = Link::new(&shared);
+    let local_irk = [0x5A; 16];
+    let central = Peer::new([1, 2, 3, 4, 5, 6], false);
+    let keyless = Peer::new([7; 6], false);
+    assert_eq!(link.set_identity([1, 2, 3, 4, 5, 0xC6]), Ok(()));
+    assert_eq!(link.add_peer(central, SAMPLE_IRK, local_irk), Ok(()));
+    assert_eq!(link.add_peer(keyless, [0; 16], local_irk), Ok(()));
+    let params = AdvParams::new(DIRECTED).interval(0x0030).peer(central);
+    assert_eq!(link.advertise(&params, &[], &[]), Ok(()));
+    let (first_own, first_target) = (Peer::new([1; 6], true), Peer::new([2; 6], true));
+    shared.state.lock(|state| {
+        state.adv.private = true;
+        state.adv.set_own(first_own);
+        state.adv.set_target(first_target);
+    });
+    let draws = Cell::new(0_u8);
+    let make = |key| {
+        draws.set(draws.get().strict_add(1));
+        new_private_address(key, |bytes: &mut [u8]| bytes.fill(draws.get()), software)
+    };
+    let seconds = Cell::new(10_u64);
+    let now = || Instant::from_secs(seconds.get());
+    let addresses = || shared.state.lock(|state| (state.adv.own, state.adv.target));
+    // Whether the extended advertising set waits for its renewal, cleared.
+    #[cfg(feature = "extended-advertising")]
+    let stale = || shared.state.lock(|state| mem::take(&mut state.adv.stale));
+    // Our first private address: a new target with it, of the central's key.
+    shared.refresh_private_address_with(now, make);
+    let (own, target) = addresses();
+    assert!(own != first_own && resolves_with(local_irk, own.address, software));
+    assert!(target != first_target && target.random && resolves_with(SAMPLE_IRK, target.address, software));
+    assert_eq!(draws.get(), 2);
+    #[cfg(feature = "extended-advertising")]
+    assert!(stale());
+    // Both stay until our address expires, then move on together.
+    seconds.set(10 + PRIVATE_ADDRESS_TIMEOUT.as_secs() - 1);
+    shared.refresh_private_address_with(now, make);
+    assert_eq!(addresses(), (own, target));
+    assert_eq!(draws.get(), 2, "nothing is made before the timeout");
+    #[cfg(feature = "extended-advertising")]
+    assert!(!stale());
+    seconds.set(10 + PRIVATE_ADDRESS_TIMEOUT.as_secs());
+    shared.refresh_private_address_with(now, make);
+    let (next_own, next_target) = addresses();
+    assert!(next_own != own && resolves_with(local_irk, next_own.address, software));
+    assert!(next_target != target && resolves_with(SAMPLE_IRK, next_target.address, software));
+    #[cfg(feature = "extended-advertising")]
+    assert!(stale());
+    // A target made for settings that `Link::advertise` replaced meanwhile
+    // is dropped: here it names another peer once the target is made.
+    shared.state.lock(HostState::forget_address);
+    shared.refresh_private_address_with(now, |key| {
+        if key == SAMPLE_IRK {
+            shared.state.lock(|state| state.adv.peer = keyless);
+        }
+        make(key)
+    });
+    let (replaced_own, kept) = addresses();
+    assert!(replaced_own != next_own && kept == next_target);
+    // A peer without a key in the list keeps its identity as the target.
+    shared.state.lock(HostState::forget_address);
+    shared.refresh_private_address_with(now, make);
+    let (keyless_own, keyless_target) = addresses();
+    assert!(keyless_own != replaced_own && keyless_target == keyless);
+    // Undirected advertising, and directed advertising from the identity
+    // address, keep their target.
+    for (private, kind) in [(true, Kind::ConnectableUndirected), (false, DIRECTED)] {
+        shared.state.lock(|state| {
+            state.adv.private = private;
+            state.adv.kind = kind;
+            state.adv.peer = central;
+            state.adv.set_target(first_target);
+            state.forget_address();
+        });
+        shared.refresh_private_address_with(now, make);
+        assert_eq!(addresses().1, first_target);
+    }
+}

@@ -1199,7 +1199,8 @@ pub fn primary_channels(channel_map: u8) -> ([u8; 3], usize) {
 /// secondary channel identifier, from `random`.
 ///
 /// The link layer task calls it with new random octets before the next
-/// event once the data or our address changed (see [`Settings::stale`]).
+/// event once the data or an address on air changed (see
+/// [`Settings::stale`]).
 #[inline]
 pub const fn renew(settings: &mut Settings, random: [u8; RENEWAL_LEN]) {
     let [did0, did1, id0, id1] = random;

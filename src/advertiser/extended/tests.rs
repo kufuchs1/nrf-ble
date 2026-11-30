@@ -183,6 +183,16 @@ fn new_data_or_a_new_address_waits_for_a_new_random_adi_and_channel_identifier()
     assert!(!settings.stale);
     settings.set_own(OWN);
     assert!(settings.stale && settings.own == OWN);
+    // The target of directed advertising, likewise.
+    #[cfg(feature = "directed-advertising")]
+    {
+        settings.renew([0, 0, 0, 0]);
+        settings.set_target(settings.target);
+        assert!(!settings.stale);
+        let target = Peer::new([9; 6], true);
+        settings.set_target(target);
+        assert!(settings.stale && settings.target == target);
+    }
 }
 
 #[test]

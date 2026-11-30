@@ -1042,11 +1042,27 @@ impl Shared {
         self.directed_target_with(settings, rng::fill, crypto::encrypt_block)
     }
 
-    /// [`Self::directed_target`], with `fill` drawing the random part and
-    /// `encrypt` running AES-128. The key is read under the lock, and the
-    /// random bytes and the AES come outside it. The key's copy read here
-    /// is overwritten afterwards; the AES works on copies of its own, and the
-    /// resolving list keeps the key in memory anyway.
+    /// [`Self::directed_target`], with `make` making a resolvable private
+    /// address with the peer's key. The key is read under the lock, and the
+    /// address is made outside it. The key's copy read here is overwritten
+    /// afterwards; the AES works on copies of its own, and the resolving list
+    /// keeps the key in memory anyway.
+    #[cfg(feature = "directed-advertising")]
+    fn directed_target_by<Make>(&self, (private, kind, peer): (bool, Kind, Peer), make: Make) -> Peer
+    where
+        Make: FnOnce([u8; 16]) -> Peer,
+    {
+        let mut key = (private && kind.is_directed())
+            .then(|| self.state.lock(|state| state.adv.resolving.peer_key(peer)))
+            .flatten();
+        let Some(irk) = key.as_mut() else { return peer };
+        let target = make(*irk);
+        crypto::wipe(irk);
+        target
+    }
+
+    /// [`Self::directed_target_by`], with `fill` drawing the random part and
+    /// `encrypt` running AES-128.
     #[cfg(feature = "directed-advertising")]
     fn directed_target_with<Fill, Encrypt>(
         &self,
@@ -1058,13 +1074,7 @@ impl Shared {
         Fill: FnOnce(&mut [u8]),
         Encrypt: FnOnce([u8; 16], [u8; 16]) -> [u8; 16],
     {
-        let mut key = (private && kind.is_directed())
-            .then(|| self.state.lock(|state| state.adv.resolving.peer_key(peer)))
-            .flatten();
-        let Some(irk) = key.as_mut() else { return peer };
-        let target = new_private_address(*irk, fill, encrypt);
-        crypto::wipe(irk);
-        target
+        self.directed_target_by((private, kind, peer), |irk| new_private_address(irk, fill, encrypt))
     }
 
     /// Ends a central's connection parameter request the host was asked
@@ -1118,15 +1128,25 @@ impl Shared {
     /// host, and whichever address is cached last is the one advertising
     /// moves to at its next event.
     fn own_address(&self, private_key: Option<[u8; 16]>) -> Peer {
+        self.own_address_with(private_key, Instant::now, made_private_address)
+    }
+
+    /// [`Self::own_address`], with `now` reading the time, only with a key,
+    /// and `make` making a resolvable private address with a key.
+    fn own_address_with<Now, Make>(&self, private_key: Option<[u8; 16]>, now: Now, make: Make) -> Peer
+    where
+        Now: FnOnce() -> Instant,
+        Make: FnOnce([u8; 16]) -> Peer,
+    {
         let (fallback, lifetime) = self.state.lock(|state| (state.adv.address, state.private_timeout));
         let Some(key) = private_key else { return fallback };
-        let now = Instant::now();
-        if let Some(address) = self.state.lock(|state| state.cached_address(key, now)) {
+        let at = now();
+        if let Some(address) = self.state.lock(|state| state.cached_address(key, at)) {
             return address;
         }
-        let address = new_private_address(key, rng::fill, crypto::encrypt_block);
+        let address = make(key);
         self.state.lock(|state| {
-            state.private_address = Some((address, key, now.saturating_add(lifetime)));
+            state.private_address = Some((address, key, at.saturating_add(lifetime)));
         });
         address
     }
@@ -1193,16 +1213,55 @@ impl Shared {
 
     /// Moves running advertising to a new resolvable private address once
     /// the current one expired, so a device that advertises for long cannot
-    /// be followed by its address. The target of directed advertising stays
-    /// as [`Link::advertise`] made it. Call it before each advertising event,
-    /// outside radio events.
+    /// be followed by its address. With the feature `directed-advertising`,
+    /// the target of directed advertising from a private address moves on
+    /// with it (Core, Vol 6, Part B, 6.1), as Zephyr's
+    /// `ull_filter_rpa_update` renews the peer's address with ours and
+    /// `rpa_adv_refresh` rewrites both (`ull_filter.c`), so that no observer
+    /// sees one target under two of our addresses. Call it before each
+    /// advertising event, outside radio events.
     pub(crate) fn refresh_private_address(&self) {
+        self.refresh_private_address_with(Instant::now, made_private_address);
+    }
+
+    /// [`Self::refresh_private_address`], with `now` reading the time and
+    /// `make` making a resolvable private address with a key, each only
+    /// when needed.
+    fn refresh_private_address_with<Now, Make>(&self, now: Now, mut make: Make)
+    where
+        Now: FnOnce() -> Instant,
+        Make: FnMut([u8; 16]) -> Peer,
+    {
         let enabled = self.state.lock(|state| state.adv_enabled);
         let Some(mut key) = self.private_key().filter(|_| enabled) else { return };
-        let address = self.own_address(Some(key));
+        let address = self.own_address_with(Some(key), now, &mut make);
         crypto::wipe(&mut key);
+        // The new target comes outside the critical section, as in
+        // `Link::advertise`, and only when our address moves on.
+        #[cfg(feature = "directed-advertising")]
+        let renewed = self
+            .state
+            .lock(|state| {
+                let adv = &state.adv;
+                let directed = state.adv_enabled && adv.private && adv.kind.is_directed();
+                (directed && adv.own != address).then_some((adv.private, adv.kind, adv.peer))
+            })
+            .map(|settings| (settings, self.directed_target_by(settings, &mut make)));
         self.state.lock(|state| {
-            if state.adv_enabled && state.adv.private && state.adv.own != address {
+            if !state.adv_enabled || !state.adv.private {
+                return;
+            }
+            // Both addresses change in one critical section, so that every
+            // legacy event and the renewal of an extended advertising set see
+            // them change together. A target made for settings that
+            // `Link::advertise` has since replaced is dropped.
+            #[cfg(feature = "directed-advertising")]
+            if let Some((settings, target)) = renewed
+                && settings == (state.adv.private, state.adv.kind, state.adv.peer)
+            {
+                state.adv.set_target(target);
+            }
+            if state.adv.own != address {
                 state.adv.set_own(address);
                 info!("new private address");
             }
@@ -1579,12 +1638,9 @@ impl<'shared> Link<'shared> {
     /// ([`Self::set_address_resolution`]), as in Zephyr. A connection request
     /// is accepted from the peer's identity or from that target, and with
     /// address resolution also from the peer's other private addresses,
-    /// which resolve to its identity. The target is made here and kept while
-    /// the advertising runs: our own private address moves on when the private
-    /// address timeout expires, the target does not (Core, Vol 6, Part B, 6.1
-    /// asks for both). The host's directed phases last at most 1.28 s and each
-    /// makes a new one; a caller that directs for longer than the timeout calls
-    /// this again to renew it.
+    /// which resolve to its identity. The target is made here, and renewed
+    /// together with our own private address when the private address
+    /// timeout expires while the advertising runs (Core, Vol 6, Part B, 6.1).
     ///
     /// # Errors
     ///
@@ -2358,6 +2414,10 @@ fn phy_preferences(tx: Option<u8>, rx: Option<u8>) -> Result<[u8; 2], Error> {
     };
     Ok([check(tx)?, check(rx)?])
 }
+
+/// A new resolvable private address made with `key`, from the RNG and the
+/// ECB.
+fn made_private_address(key: [u8; 16]) -> Peer { new_private_address(key, rng::fill, crypto::encrypt_block) }
 
 /// A new resolvable private address of the identity resolving key `key`
 /// (Core, Vol 6, Part B, 1.3.2.2), its random part drawn with `fill` and its

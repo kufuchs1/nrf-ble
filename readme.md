@@ -190,7 +190,7 @@ Each is off by default, so a device without it builds exactly as without the fea
 - **`directed-advertising`**: a reconnection schedule may start with `Phase::directed(adv::DIRECTED_MAX)`, high duty
   cycle directed advertising to the bonded central, to a resolvable private address made with its key if it sent one
   (see [A device](#a-device)), or with `extended-advertising` low duty cycle directed advertising every 20 ms. Each
-  directed phase costs one AES block when it starts.
+  directed phase costs one AES block when it starts, and one more if our private address is renewed during it.
 - **`extended-advertising`**: Bluetooth 5 extended advertising in place of legacy advertising, for centrals that scan
   with the extended commands (Linux with a Bluetooth 5 adapter). An `ADV_EXT_IND` on each primary channel points to
   one `AUX_ADV_IND` on a secondary channel, which holds up to 245 octets of advertising data (239 when directed; 242
@@ -333,10 +333,10 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
 - **Advertising:** legacy advertising on the LE 1M PHY: all five advertising types, scan responses, the advertising
   channel map and the filter accept list. Resolvable private addresses from the identity resolving key the host puts
   into the resolving list, renewed when they expire after 15 minutes, or the timeout the host sets, also while
-  advertising keeps running; peer addresses in the resolving list are resolved for the filter accept list and for
-  directed advertising. Directed advertising from a private address targets a resolvable private address made with the
-  peer's key, also without address resolution, as in Zephyr, and a central that answers from that target counts as the
-  peer. A reset forgets every key the host gave.
+  advertising keeps running, together with the target of directed advertising; peer addresses in the resolving list
+  are resolved for the filter accept list and for directed advertising. Directed advertising from a private address
+  targets a resolvable private address made with the peer's key, also without address resolution, as in Zephyr, and a
+  central that answers from that target counts as the peer. A reset forgets every key the host gave.
 - **Connections:** as peripheral, with channel selection algorithm 1 or 2, as the central chooses. It answers the LL
   control procedures a central starts. A host that called `Link::set_host_decides_params` decides on the parameters a central
   asks for (`Event::ParamsRequested`, `Link::reply_params`), and has them rejected if it does not answer in 30 s;
@@ -998,24 +998,24 @@ Everything that makes a device what it is lives in the device's own crate, typic
   pairing and scans from its identity address, which the advertising targets. Any other `Privacy` value (`device`,
   `network`, `on` and the rest) makes Linux send its key and scan and initiate from resolvable private addresses; the
   link layer then targets a new resolvable private address made with the central's key each time the phase starts
-  (Core, Vol 6, Part B, 6.2.2). Only a central whose controller resolves addresses itself (LL privacy: Linux 6.14 or
-  later with a controller that supports it and BlueZ's address resolution flag set for the device, or an older kernel
-  with the experimental LL privacy feature) recognizes that target; the host cannot, as a controller that initiates a
-  connection answers only directed advertising to its own address or one it resolves (Core, Vol 6, Part B, 4.4.4.1
-  and 6.4). A central without it connects to the undirected advertising after the directed phase, about 1.28 s later
-  than without one. The host notes that in the bond (`Bond::directed_works`, bit 4 of its flags, reported with
-  `ConnEvent::BondUpdated` to store) once the bonded central connected with its key right after an unanswered
-  directed phase, its connection request answering the undirected advertising (the link layer reports which one it
-  answered, `link::Info::directed`, so a late answer to the directed advertising does not count), and later
-  reconnections skip that phase (`Mode::skips`); a new pairing directs again. The all-zero key that a central without
-  one may send with its identity address counts as none, and its bond is stored. A bond keeps only an identity address
-  (`pdu::IdentityAddress`): a central that pairs from a private address and sends no identity address gets no bond and
-  no `ConnEvent::Bonded`, its link staying encrypted with the pairing's key, unless an earlier pairing on that link made
-  the bond: that is the central's bond, whose identity the new key goes into. The link keeps that key, and whether its
-  pairing was authenticated, until it ends, as Zephyr's `conn->le.keys` does: a key refresh on that link gets the key
-  and keeps its security level. It is kept in no bond: without the central's identity the next link cannot be told to
-  be the same central's, and a bond would take the place of one that can. In pairing mode a directed phase advertises
-  undirected at 20 ms instead, for the same time (`Mode::directs`).
+  and whenever our own private address is renewed during it (Core, Vol 6, Part B, 6.1 and 6.2.2). Only a central whose
+  controller resolves addresses itself (LL privacy: Linux 6.14 or later with a controller that supports it and BlueZ's
+  address resolution flag set for the device, or an older kernel with the experimental LL privacy feature) recognizes
+  that target; the host cannot, as a controller that initiates a connection answers only directed advertising to its own
+  address or one it resolves (Core, Vol 6, Part B, 4.4.4.1 and 6.4). A central without it connects to the undirected
+  advertising after the directed phase, about 1.28 s later than without one. The host notes that in the bond
+  (`Bond::directed_works`, bit 4 of its flags, reported with `ConnEvent::BondUpdated` to store) once the bonded central
+  connected with its key right after an unanswered directed phase, its connection request answering the undirected
+  advertising (the link layer reports which one it answered, `link::Info::directed`, so a late answer to the directed
+  advertising does not count), and later reconnections skip that phase (`Mode::skips`); a new pairing directs again. The
+  all-zero key that a central without one may send with its identity address counts as none, and its bond is stored. A
+  bond keeps only an identity address (`pdu::IdentityAddress`): a central that pairs from a private address and sends no
+  identity address gets no bond and no `ConnEvent::Bonded`, its link staying encrypted with the pairing's key, unless an
+  earlier pairing on that link made the bond: that is the central's bond, whose identity the new key goes into. The link
+  keeps that key, and whether its pairing was authenticated, until it ends, as Zephyr's `conn->le.keys` does: a key
+  refresh on that link gets the key and keeps its security level. It is kept in no bond: without the central's identity
+  the next link cannot be told to be the same central's, and a bond would take the place of one that can. In pairing
+  mode a directed phase advertises undirected at 20 ms instead, for the same time (`Mode::directs`).
   With `extended-advertising` as well, which has no high duty cycle directed advertising, the directed phase is low duty
   cycle directed advertising instead: an `AUX_ADV_IND` with `TargetA` (the central's identity, or the resolvable private
   address made with its key, `RxAdd` set) every 20 ms plus the random advDelay, connectable only by that central (its
