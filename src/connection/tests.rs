@@ -6,6 +6,8 @@ extern crate alloc;
 mod central;
 /// Random and mutated PDUs from the central.
 mod fuzz;
+/// The central's unknown responses to procedures of ours.
+mod unknown;
 
 use super::{encryption::KeyLookup, *};
 use crate::{

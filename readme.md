@@ -329,10 +329,15 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   alone and completes when the central's procedure ends, with the update or with the reason it ended. Every packet
   from the central gets an answer, also one with a CRC error, and sets the anchor; a control PDU of the wrong length
   is answered as unknown, except while encryption starts or pauses (see below), when it ends the link. A central's
-  `LL_PHY_REQ` is answered with `LL_PHY_RSP` and our preferences also when it names no PHY this side has. As in
-  Zephyr, a PDU of the reserved LLID 0b00 is acknowledged and dropped, and so is any PDU without payload, whatever its
-  LLID: it carries no MIC on an encrypted link (Core, Vol 6, Part B, 2.4), uses no packet counter, and reaches neither
-  the host nor the control procedures, in every encryption phase.
+  `LL_PHY_REQ` is answered with `LL_PHY_RSP` and our preferences also when it names no PHY this side has. A central
+  that answers a procedure of ours with `LL_UNKNOWN_RSP` ends it with Unsupported Remote Feature (0x1A), reported
+  where the procedure reports, and is not asked for it again on the link, as in Zephyr: a later `Link::set_phy` or
+  `Link::read_remote_features` completes at once with 0x1A, `Link::request_params` returns `Error::UnsupportedRemote`,
+  and the data length is not offered again. LE Ping is asked again when it is due, as the unknown response is an
+  authenticated packet too, and an unknown response to our `LL_VERSION_IND`, which every link layer has, ends the link
+  with LMP PDU Not Allowed (0x24). As in Zephyr, a PDU of the reserved LLID 0b00 is acknowledged and dropped, and so
+  is any PDU without payload, whatever its LLID: it carries no MIC on an encrypted link (Core, Vol 6, Part B, 2.4),
+  uses no packet counter, and reaches neither the host nor the control procedures, in every encryption phase.
 - **Link end:** a link whose central sends nothing in its first six connection intervals ends with Connection Failed
   to be Established (0x3E); the supervision timeout runs from the central's first packet on, also where it is shorter
   than those six intervals (Core, Vol 6, Part B, 4.5.2), and starts again at the instant of a connection update, with
@@ -351,8 +356,9 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
 - **Encryption:** AES-CCM. A central can refresh the key of an encrypted link: encryption pauses and starts again with
   the new key without a disconnection. From the central's `LL_ENC_REQ` or `LL_PAUSE_ENC_REQ` until the procedure has
   finished, for a first start as for a refresh and also while the host looks up the key, the central may send only the
-  procedure's next PDU, `LL_TERMINATE_IND`, or an `LL_REJECT_IND` or `LL_REJECT_EXT_IND` that rejects a procedure of
-  ours still running (Core, Vol 6, Part B, 5.1.3), which ends that procedure: any other PDU, data or control, ends the
+  procedure's next PDU, `LL_TERMINATE_IND`, or an `LL_REJECT_IND`, `LL_REJECT_EXT_IND` or `LL_UNKNOWN_RSP` that
+  refuses a procedure of ours still running (Core, Vol 6, Part B, 5.1.3), which ends that procedure as at any other
+  time, and nothing answers it: any other PDU, data or control, and one that names nothing of ours that runs, ends the
   link unanswered, with Connection Terminated due to MIC Failure (0x3D), as in Zephyr. An encrypted link has to carry
   a packet with a valid MIC at least every 30 s, or as long as the host sets: after three quarters of that time
   without one, the link layer pings the central at the next connection event it listens to anyway, so the ping breaks
@@ -363,7 +369,8 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   `Error::Gone` and has no effect on the next link.
 - **Connection parameter requests from the host** run one at a time: `Link::request_params` returns
   `Error::Disallowed` until the previous one reported its `Event::ParamsUpdated`, and `Error::UnsupportedRemote` for a
-  central without the connection parameters request procedure, for which the host sends the L2CAP request.
+  central without the connection parameters request procedure or one that answered it as unknown, for which the host
+  sends the L2CAP request.
 - **Data length extension** (feature `data-length`, nRF52 chips only): payloads of up to 251 octets each way instead of
   27. The link layer receives 251 octets from the start and tells a central that asks (LL_LENGTH_REQ). It sends longer
   packets once the host allows them for the link (`Link::set_data_length`) or for new links

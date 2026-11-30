@@ -124,6 +124,16 @@ pub const FEATURES: [u8; 8] = [
 ];
 /// Feature bit in the first octet: LE data packet length extension.
 const FEATURE_DATA_LENGTH: u8 = 0x20;
+/// Feature bit in the first octet: the connection parameters request
+/// procedure.
+const FEATURE_PARAM_REQUESTS: u8 = 0x02;
+/// A procedure of ours the central answered as unknown, in
+/// [`Connection::central_lacks`]: the connection parameters request.
+const LACKS_PARAM_REQUESTS: u8 = 0x01;
+/// The same: the peripheral-initiated feature exchange.
+const LACKS_FEATURE_EXCHANGE: u8 = 0x02;
+/// The same: the PHY update procedure.
+const LACKS_PHY_UPDATE: u8 = 0x04;
 /// Feature bit in the second octet: the LE Coded PHY (bit 11).
 const FEATURE_CODED: u8 = 0x08;
 /// Feature bit in the second octet: LE extended advertising (bit 12).
@@ -818,6 +828,15 @@ pub struct Connection {
     announced_power:        [usize; POWER_PHYS],
     /// The central's features, once known.
     central_features:       Option<[u8; 8]>,
+    /// Procedures of ours the central answered with `LL_UNKNOWN_RSP`
+    /// ([`LACKS_PARAM_REQUESTS`], [`LACKS_FEATURE_EXCHANGE`],
+    /// [`LACKS_PHY_UPDATE`]): it does not have them, whatever its features
+    /// say, so they are not asked again on the link and the host's requests
+    /// for them complete at once with Unsupported Remote Feature (0x1A), as
+    /// Zephyr masks such a feature out of the features it uses
+    /// (`feature_unmask_features`). The data length update keeps its own
+    /// mark ([`DataLength::unsupported`]).
+    central_lacks:          u8 = 0,
     /// Channel map update and its instant.
     channel_update:         Option<(UsedChannels, u16)>,
     /// The coding this side sends with on LE Coded.
@@ -2098,7 +2117,7 @@ impl Connection {
         let (code, params) = payload.split_first().map_or((OP_NONE, payload), |(&code, params)| (code, params));
         // While encryption starts or pauses, the central may only take the
         // procedure on, end the link (`Phase::control_rule`) or reject a
-        // procedure of ours that runs.
+        // procedure of ours that runs or answer it as unknown.
         let (allowed, can_answer) = self.encryption.phase.control_rule(code);
         if !allowed && !self.rejects_ours(code, params) {
             self.refuse();
@@ -2408,7 +2427,15 @@ impl Connection {
 
     /// Takes the central's refusal of a procedure of ours: an unknown
     /// response or a rejection naming the procedure, or a plain rejection,
-    /// which can only answer a connection parameter request.
+    /// which can only answer a connection parameter request. One that names
+    /// nothing of ours that runs changes nothing. An unknown
+    /// response completes the procedure with Unsupported Remote Feature
+    /// (0x1A), reported where the procedure reports, and the central is not
+    /// asked for it again ([`Self::central_lacks`]), as in Zephyr. Every
+    /// link layer has the version exchange (Core, Vol 6, Part B, 5.1.9): an
+    /// unknown response to our `LL_VERSION_IND` ends the link with LMP PDU
+    /// Not Allowed (0x24), as Zephyr's `lp_comm_terminate_invalid_pdu`
+    /// does, rather than after the procedure timeout.
     const fn handle_rejection(&mut self, code: u8, params: &[u8]) {
         let (opcode, error) = match (code, params) {
             (OP_UNKNOWN_RSP, &[opcode]) => (opcode, ERROR_UNSUPPORTED_FEATURE),
@@ -2416,8 +2443,9 @@ impl Connection {
             (OP_REJECT_IND, &[error]) => (OP_CONNECTION_PARAM_REQ, error),
             _ => return,
         };
+        let unknown = code == OP_UNKNOWN_RSP;
         match opcode {
-            OP_PHY_REQ => {
+            OP_PHY_REQ if matches!(self.phy_request, Request::Requested(_)) => {
                 self.phy_request = Request::Done;
                 // No PHY is ahead once our request ended.
                 #[cfg(feature = "coded-phy")]
@@ -2425,15 +2453,25 @@ impl Connection {
                 if self.host_phy.is_some() {
                     self.phy_status = Some(error);
                 }
+                if unknown {
+                    self.central_lacks |= LACKS_PHY_UPDATE;
+                }
             },
-            OP_PERIPHERAL_FEATURE_REQ => {
+            OP_PERIPHERAL_FEATURE_REQ if matches!(self.features_request, Request::Requested(_)) => {
                 self.features_request = Request::Done;
                 if self.host_queries & 1 != 0 {
                     self.feature_error = Some(error);
                 }
+                if unknown {
+                    self.central_lacks |= LACKS_FEATURE_EXCHANGE;
+                }
             },
+            // LE Ping is asked again when it is due: the unknown response is
+            // an authenticated packet as much as the ping response, and what
+            // the ping is for, a packet with a valid MIC within the
+            // authenticated payload timeout, is served by either.
             OP_PING_REQ => self.ping_request = None,
-            OP_LENGTH_REQ => {
+            OP_LENGTH_REQ if matches!(self.length_request, Request::Requested(_)) => {
                 self.length_request = Request::Done;
                 self.length.unsupported = true;
                 self.length.offered_tx = None;
@@ -2441,6 +2479,12 @@ impl Connection {
             OP_CONNECTION_PARAM_REQ if self.param_request.is_some() => {
                 self.param_request = None;
                 self.param_status = Some(error);
+                if unknown {
+                    self.central_lacks |= LACKS_PARAM_REQUESTS;
+                }
+            },
+            OP_VERSION_IND if unknown && matches!(self.version_request, Request::Requested(_)) => {
+                self.abort = Some(ERROR_PDU_NOT_ALLOWED);
             },
             // The central ended its own request after our response, naming
             // the response as the specification says, or its request.
@@ -2988,17 +3032,18 @@ impl Connection {
         self.abort = Some(if self.encryption.phase.is_idle() { ERROR_PDU_NOT_ALLOWED } else { ERROR_MIC_FAILURE });
     }
 
-    /// Whether the control PDU `code` with `params` rejects a procedure of
-    /// ours that runs: an `LL_REJECT_EXT_IND` naming its request, or an
-    /// `LL_REJECT_IND`, which can only answer a connection parameter
-    /// request ([`Self::handle_rejection`]). The central may send either
-    /// while it starts or pauses encryption (Core, Vol 6, Part B, 5.1.3.1),
-    /// for a request of ours that crossed its own, and Zephyr hands a
-    /// rejection to the local procedure then (`ull_cp_rx`). Nothing answers
-    /// it, so no PDU goes in front of the encryption procedure's.
+    /// Whether the control PDU `code` with `params` refuses a procedure of
+    /// ours that runs: an `LL_UNKNOWN_RSP` or `LL_REJECT_EXT_IND` naming its
+    /// request, or an `LL_REJECT_IND`, which can only answer a connection
+    /// parameter request ([`Self::handle_rejection`]). The central may send
+    /// these while it starts or pauses encryption (Core, Vol 6, Part B,
+    /// 5.1.3.1), for a request of ours that crossed its own, and Zephyr
+    /// hands them to the local procedure then (`ull_cp_rx`: `pdu_is_unknown`
+    /// and `pdu_is_any_reject`). Nothing answers them, so no PDU goes in
+    /// front of the encryption procedure's.
     const fn rejects_ours(&self, code: u8, params: &[u8]) -> bool {
         let opcode = match (code, params) {
-            (OP_REJECT_EXT_IND, &[opcode, _]) => opcode,
+            (OP_UNKNOWN_RSP, &[opcode]) | (OP_REJECT_EXT_IND, &[opcode, _]) => opcode,
             (OP_REJECT_IND, &[_]) => OP_CONNECTION_PARAM_REQ,
             _ => return false,
         };
@@ -3008,6 +3053,7 @@ impl Connection {
             OP_PERIPHERAL_FEATURE_REQ => matches!(self.features_request, Request::Requested(_)),
             OP_PHY_REQ => matches!(self.phy_request, Request::Requested(_)),
             OP_PING_REQ => self.ping_request.is_some(),
+            OP_VERSION_IND => code == OP_UNKNOWN_RSP && matches!(self.version_request, Request::Requested(_)),
             _ => false,
         }
     }
@@ -3318,7 +3364,12 @@ impl Connection {
         {
             self.host_phy = Some(preferences);
             self.preferred_phys = preferences;
-            self.phy_request = Request::NotStarted;
+            if self.central_lacks & LACKS_PHY_UPDATE == 0 {
+                self.phy_request = Request::NotStarted;
+            } else {
+                self.phy_request = Request::Done;
+                self.phy_status = Some(ERROR_UNSUPPORTED_FEATURE);
+            }
         }
         if let Some(status) = self.phy_status.take() {
             self.notify(Event::PhyUpdated { rx: self.phy.hci(), status, tx: self.tx_phy.hci() }, shared);
@@ -3333,6 +3384,10 @@ impl Connection {
         if self.host_queries & QUERY_FEATURES != 0 {
             if let Some(features) = self.central_features {
                 self.notify(Event::RemoteFeatures { features, status: STATUS_SUCCESS }, shared);
+                self.host_queries &= !QUERY_FEATURES;
+                shared.complete_query(QUERY_FEATURES);
+            } else if self.features_request == Request::Done && self.central_lacks & LACKS_FEATURE_EXCHANGE != 0 {
+                self.notify(Event::RemoteFeatures { features: [0; 8], status: ERROR_UNSUPPORTED_FEATURE }, shared);
                 self.host_queries &= !QUERY_FEATURES;
                 shared.complete_query(QUERY_FEATURES);
             } else if self.features_request == Request::Done {
@@ -3451,7 +3506,8 @@ impl Connection {
     /// that does not answer in time.
     #[inline(never)]
     fn start_procedures(&mut self, now: At, shared: &Shared) {
-        shared.set_remote_features(self.central_features.map_or(0, |[first, ..]| first));
+        let lacks_params = if self.central_lacks & LACKS_PARAM_REQUESTS == 0 { 0 } else { FEATURE_PARAM_REQUESTS };
+        shared.set_remote_features(self.central_features.map_or(0, |[first, ..]| first & !lacks_params));
         self.announce_power();
         self.check_payload(now, shared);
         if [self.param_request, self.ping_request, self.remote_update]
@@ -3520,6 +3576,12 @@ impl Connection {
             self.enqueue(Llid::Control, &request);
             self.length_request = Request::Requested(deadline);
         } else if let Some([min, max, latency, timeout]) = shared.take_param_request() {
+            if self.central_lacks & LACKS_PARAM_REQUESTS != 0 {
+                // Made before the host learned that the central lacks the
+                // procedure (`Link::request_params`).
+                self.param_status = Some(ERROR_UNSUPPORTED_FEATURE);
+                return;
+            }
             let current = self.current_params();
             if (min..=max).contains(&current.interval) && latency == current.latency && timeout == current.timeout {
                 // Already in place: report success without a procedure.
