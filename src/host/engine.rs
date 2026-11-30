@@ -95,17 +95,19 @@
 //!   ([`Engine::advertise`]), so pairing distributes the identity our
 //!   resolvable private address was made from, and builds the bond from the
 //!   pairing's outcome: the central's identity from
-//!   [`crate::host::smp::Bonded::identity`], or when it sent none its resolved
-//!   identity or its address on the air, and our variant. A bond keeps only an
+//!   [`crate::host::smp::Bonded::identity`], or when it sent none the identity
+//!   of the bond an earlier pairing on the link made, its resolved identity or
+//!   its address on the air, and our variant. A bond keeps only an
 //!   [`IdentityAddress`]: a central that paired from a private address and sent
-//!   no identity address gets no bond, and its link stays encrypted with the
-//!   pairing's key without [`ConnEvent::Bonded`]. The link keeps that key, and
-//!   with the feature `passkey` whether its pairing was authenticated, until it
-//!   ends, as Zephyr's `conn->le.keys` does: a key refresh on it gets the key
-//!   and keeps the level. No bond keeps it: without the central's identity the
-//!   next link could not be told to be the same central's, and a bond would
-//!   take the place of one that can. It reports [`ConnEvent::Bonded`] only once
-//!   the central acknowledged every fragment sent so far, our Identity Address
+//!   no identity address, on a link that made no bond before, gets no bond, and
+//!   its link stays encrypted with the pairing's key without
+//!   [`ConnEvent::Bonded`]. The link keeps that key, and with the feature
+//!   `passkey` whether its pairing was authenticated, until it ends, as
+//!   Zephyr's `conn->le.keys` does: a key refresh on it gets the key and keeps
+//!   the level. No bond keeps it: without the central's identity the next link
+//!   could not be told to be the same central's, and a bond would take the
+//!   place of one that can. It reports [`ConnEvent::Bonded`] only once the
+//!   central acknowledged every fragment sent so far, our Identity Address
 //!   Information among them: the kernel stores its bond only when that PDU
 //!   arrives, and a bond the firmware stored without it would make every
 //!   reconnection fail. The [`crate::host::smp::Bonded`] it gets is `Copy`, so
@@ -1676,16 +1678,22 @@ impl Engine {
                 // address sends an all-zero key, as the Core specification
                 // allows: that is no key, so that the bond is stored and
                 // directed advertising reaches the central. A central that
-                // sent no identity address is known by its resolved identity
-                // or its address on the air, if that is an identity address.
+                // sent no identity address is the bond's if an earlier
+                // pairing on the link made it, whatever its address on the
+                // air, and keeps that bond's identity and key; otherwise it
+                // is known by its resolved identity or its address on the
+                // air, if that is an identity address.
                 let known = match bonded.identity {
                     Some(identity) => Some((identity.address, (identity.irk != [0; 16]).then_some(identity.irk))),
-                    None => link
-                        .info
-                        .identity
-                        .and_then(IdentityAddress::new)
-                        .or_else(|| IdentityAddress::new(link.info.peer))
-                        .map(|peer| (peer, None)),
+                    None => match self.bond.as_ref().filter(|_| link.bonded) {
+                        Some(earlier) => Some((earlier.peer, earlier.peer_irk)),
+                        None => link
+                            .info
+                            .identity
+                            .and_then(IdentityAddress::new)
+                            .or_else(|| IdentityAddress::new(link.info.peer))
+                            .map(|peer| (peer, None)),
+                    },
                 };
                 // A key an earlier pairing on the link left is replaced.
                 if let Some(entry) = link.pairing_key.as_mut() {

@@ -2882,20 +2882,22 @@ fn a_just_works_key_stays_unauthenticated_when_a_passkey_pairing_starts_on_its_l
 }
 
 /// Bonds the link of a keyboard host with Just Works, with a central without
-/// input or output that sends its identity, at our address `local`; returns
-/// the long term key, least significant octet first.
+/// input or output at `address` on the air that sends its identity, at our
+/// address `local`; returns the long term key, least significant octet
+/// first.
 #[cfg(feature = "passkey")]
 fn just_works_bond<R, K>(
     link: &MockLink,
     tasks: &mut Tasks<'_, R, K>,
     identity: &identity::Local,
-    local: Peer,
+    (address, local): (Peer, Peer),
 ) -> [u8; 16]
 where
     R: Future,
     K: Future,
 {
     let mut central = Central::new(super::smp::tests::request_with_io(0x03), local);
+    central.address = address;
     central.io_cap_b = [0x0D, 0x00, 0x02];
     smp(link, tasks, &central.request, false);
     let answer = smp(link, tasks, &central.public_key(), false);
@@ -2960,7 +2962,7 @@ fn passkey_entry_replaces_a_just_works_bond_only_with_its_own_key() {
         tasks.step();
         let conn = assert_ok!(ready!(advertise.as_mut()));
         link.calls();
-        let first = just_works_bond(link, &mut tasks, &identity, local);
+        let first = just_works_bond(link, &mut tasks, &identity, (Peer::new(CENTRAL_ADDRESS, false), local));
         assert_eq!(next!(conn), ConnEvent::Encrypted { bonded: false });
         let ConnEvent::Bonded(bond) = ({
             let value = next!(conn);
@@ -3045,6 +3047,73 @@ fn passkey_entry_replaces_a_just_works_bond_only_with_its_own_key() {
         // after the failed one.
         assert_eq!(multiplications.get(), 5);
     }
+}
+
+/// Passkey Entry on the link that bonded, from a central on a resolvable
+/// private address the link layer did not resolve that sends no identity
+/// keys this time, replaces the bond of that central with the new key: the
+/// bond is the link's, whatever the address on the air, as Zephyr keeps the
+/// keys of the connection under the identity the first pairing gave it.
+#[cfg(feature = "passkey")]
+#[test]
+fn passkey_entry_without_identity_keys_on_the_link_that_bonded_replaces_its_bond() {
+    use super::{
+        gatt::Sec,
+        smp::{IoCapability, Security, tests::LINUX_AUTH},
+    };
+    let config = Config::new(Some(example::PARAMS), Unclaimed::Keep)
+        .with_security(Security::new(IoCapability::KeyboardOnly, false));
+    let host = Host::new(MockLink::new(), &keyboard::DB, config);
+    let link = host.port();
+    tasks!(host, tasks, multiplications);
+    let identity = identity(1);
+    let advertising = assert_ok!(example::advertising(Mode::Pairing, None));
+    let mut advertise = pin!(host.advertise(&advertising, &identity));
+    assert!(poll(advertise.as_mut()).is_pending());
+    tasks.step();
+    assert!(poll(advertise.as_mut()).is_pending());
+    let local = local_rpa();
+    let rpa = Peer::new([1, 2, 3, 4, 5, 0x45], true);
+    link.connect(rpa, None, local);
+    tasks.step();
+    let conn = assert_ok!(ready!(advertise.as_mut()));
+    link.calls();
+    _ = just_works_bond(link, &mut tasks, &identity, (rpa, local));
+    assert_eq!(next!(conn), ConnEvent::Encrypted { bonded: false });
+    assert!(matches!(next!(conn), ConnEvent::Bonded(_)), "no bond");
+
+    // Passkey Entry on the same link, with no identity keys from the central.
+    let passkey = 271_828;
+    let mut display = Central::new([0x04, 0x00, LINUX_AUTH, 0x10, 0x05, 0x07], local).with_passkey(passkey);
+    display.address = rpa;
+    smp(link, &mut tasks, &display.request, true);
+    let key = smp(link, &mut tasks, &display.public_key(), true);
+    display.take_public_key(assert_some!(key.first()));
+    assert_eq!(next!(conn), ConnEvent::PasskeyRequested);
+    assert_eq!(conn.enter_passkey(Some(passkey)), Ok(()));
+    passkey_rounds(link, &mut tasks, &mut display, passkey);
+    assert_eq!(smp(link, &mut tasks, &display.check(), true), [display.expected_check().to_vec()]);
+    link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
+    link.event(Event::Encryption { on: true, refresh: true, status: 0 });
+    tasks.step();
+    let mut second = display.ltk;
+    second.reverse();
+    assert_eq!(link.calls(), [Seen::Ltk(Some(second))]);
+    assert_eq!(link.deliver().len(), 2, "our identity keys");
+    tasks.step();
+    let ConnEvent::Bonded(new_bond) = ({
+        let value = next!(conn);
+        assert!(matches!(value, ConnEvent::Bonded(_)), "the bond keeps the old key");
+        value
+    }) else {
+        return;
+    };
+    assert_eq!(new_bond.ltk, second);
+    assert!(new_bond.authenticated);
+    assert_eq!(new_bond.peer.peer(), Peer::new(CENTRAL_IDENTITY, false));
+    assert_eq!(new_bond.peer_irk, Some(CENTRAL_IRK));
+    assert_eq!(conn.security(), Some(Sec::Authenticated));
+    assert_eq!(multiplications.get(), 4, "a key pair and a Diffie-Hellman key per pairing");
 }
 
 #[cfg(feature = "passkey")]
