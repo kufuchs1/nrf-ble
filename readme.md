@@ -440,23 +440,25 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   the event, so the answer within the 150 µs interframe space stays short. A control PDU, a CRC error, a payload
   without room towards the host, a running encryption or termination procedure, different PHYs per direction, or LE
   Coded close the event after the answer.
-- **The answer within the interframe space:** two transmit slots hold the PDU on the air until the central
-  acknowledges it and the next one, which is copied, and on an encrypted link sealed by the CCM, before the event
-  (`src/connection/transmit.rs`, `src/connection.rs`); preparing only peeks at the control queue and the host's
-  packet, and a PDU uses up its packet counter only once it is sent. Right after the access address of the central's
-  packet the radio points at the PDU on the air, so the answer only decides, switches to the prepared slot or writes
-  an empty PDU there, and patches the header flags, which the MIC does not cover: no copy, no seal, no queue and no
-  host call. An answer that comes too late resends our previous PDU with its previous flags, which the central takes
-  as a retransmission, and never sends the received packet back; within the interframe space nothing writes to the
-  buffer the radio points at but that header byte. The nRF52 chips prepare the next PDU while their answer goes out,
-  so an event carries several PDUs of ours; the nRF51 prepares between events only and sends one new PDU per event
-  until its timing is measured. Within an event the turnaround after a packet is armed once the one before it
-  enabled the radio; one armed only after its packet had ended, by a CPU held up for about 130 µs, would never
-  enable the radio on the nRF52 chips, and on the nRF51, whose radio follows the shortcuts set at the END, the
-  turnaround after our answer would come after the shortcut to send had ramped up a second packet. So the link layer
-  checks the packet's END once it armed the turnaround: the turnaround after our answer then stops the radio and ends
-  the event as without more data, and the one to answer the central's packet ends it as after a packet not heard,
-  unanswered, which the central sends again.
+- **The answer within the interframe space:** two transmit slots hold the PDU on the air until the central acknowledges
+  it and the next one, which is copied, and on an encrypted link sealed by the CCM, before the event
+  (`src/connection/transmit.rs`, `src/connection.rs`); preparing only peeks at the control queue and the host's packet,
+  and a PDU uses up its packet counter only once it is sent. Right after the access address of the central's packet the
+  radio points at the PDU on the air, so the answer only decides, switches to the prepared slot or writes an empty PDU
+  there, and patches the header flags, which the MIC does not cover: no copy, no seal, no queue and no host call. An
+  answer that comes too late resends our previous PDU with its previous flags, which the central takes as a
+  retransmission, and never sends the received packet back; within the interframe space nothing writes to the buffer the
+  radio points at but that header byte. The nRF52 chips prepare the next PDU while their answer goes out, so an event
+  carries several PDUs of ours. Their CCM seals at 2 Mbit/s on every PHY, as Zephyr does, the key stream and 4 µs an
+  octet, about 190 µs for 27 octets and 1.1 ms for 251: after a short answer of ours a seal can outlast the turnaround,
+  the central's next packet is then missed, and the PDU goes out at the next event. The nRF51 prepares between events
+  only and sends one new PDU per event until its timing is measured. Within an event the turnaround after a packet is
+  armed once the one before it enabled the radio; one armed only after its packet had ended, by a CPU held up for about
+  130 µs, would never enable the radio on the nRF52 chips, and on the nRF51, whose radio follows the shortcuts set at
+  the END, the turnaround after our answer would come after the shortcut to send had ramped up a second packet. So the
+  link layer checks the packet's END once it armed the turnaround: the turnaround after our answer then stops the radio
+  and ends the event as without more data, and the one to answer the central's packet ends it as after a packet not
+  heard, unanswered, which the central sends again.
 - **Host data before an event:** the next PDU is prepared before the link layer sleeps towards an event, and the sleep
   wakes on the host's signal, so data the host queues meanwhile is prepared again and goes out at that event while at
   least 500 µs remain. The sleep listens for the host only until the crystal starts, 300 µs plus the crystal's lead

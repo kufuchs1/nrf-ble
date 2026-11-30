@@ -286,11 +286,11 @@ mod tests {
     #[test]
     fn the_ccm_decrypts_le_coded_at_the_rate_of_s8() {
         use super::super::datarate;
-        use embassy_nrf::pac::ccm::vals::Datarate;
-        assert!(datarate(Phy::CodedS8) == Datarate::_125kbps);
-        assert!(datarate(Phy::CodedS2) == Datarate::_125kbps);
-        assert!(datarate(Phy::M1) == Datarate::_1mbit);
-        assert!(datarate(Phy::M2) == Datarate::_2mbit);
+        use embassy_nrf::pac::ccm::vals::{Datarate, Mode};
+        assert!(datarate(Mode::Decryption, Phy::CodedS8) == Datarate::_125kbps);
+        assert!(datarate(Mode::Decryption, Phy::CodedS2) == Datarate::_125kbps);
+        assert!(datarate(Mode::Decryption, Phy::M1) == Datarate::_1mbit);
+        assert!(datarate(Mode::Decryption, Phy::M2) == Datarate::_2mbit);
     }
 
     #[test]
