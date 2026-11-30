@@ -120,7 +120,7 @@ fn seen(call: Call<'_>) -> Seen {
 }
 
 /// Our identity in generation `generation`.
-fn identity(generation: u8) -> identity::Local {
+fn identity(generation: u32) -> identity::Local {
     identity::Local::derive(&Software, &DeviceSecret::new([1; 16], [2; 16]), Variant::new(0, generation))
 }
 

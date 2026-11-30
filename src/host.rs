@@ -99,8 +99,8 @@
 //! - A new key pair after a pairing that used ours ended without a bond, while
 //!   the engine is pairable: it runs while the failed link ends, so the next
 //!   pairable call advertises at once and its pairing computes only the
-//!   Diffie-Hellman key (its Pairing Request gets Repeated Attempts until the
-//!   waiting interval of the failure is over; see [`smp`], "Repeated
+//!   Diffie-Hellman key (the failed central's Pairing Request gets Repeated
+//!   Attempts until its waiting interval is over; see [`smp`], "Repeated
 //!   attempts"). Never during a pairing; a pairing that starts before it is
 //!   done waits for it.
 //!
@@ -285,7 +285,7 @@
 //! async fn crypto_task() -> ! { HOST.crypto(&mut Hardware::default(), feed_watchdog).await }
 //!
 //! /// Advertising, the bond and the reports, from the two flash records.
-//! async fn app_task(stored: [u8; BOND_LEN], mut generation: u8) {
+//! async fn app_task(stored: [u8; BOND_LEN], mut generation: u32) {
 //!     let secret = DeviceSecret::from_ficr();
 //!     let mut bond = Bond::from_bytes(&stored);
 //!     loop {
@@ -344,7 +344,7 @@
 //!
 //! # fn feed_watchdog() {}
 //! # fn store_bond(_bytes: &[u8; BOND_LEN]) {}
-//! # fn store_generation(_generation: u8) {}
+//! # fn store_generation(_generation: u32) {}
 //! # fn measure_battery() -> u8 { 90 }
 //! # async fn wait_for_key_press() -> [u8; 8] { [0; 8] }
 //! # fn main() {}
@@ -427,8 +427,8 @@ pub type StateMutex = PanicRawMutex;
 #[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ConnEvent {
-    /// The bonded central changed its subscriptions, or with the feature
-    /// `eatt` its Client Supported Features ([`Bond::client_features`]), or
+    /// The bonded central changed its subscriptions, or its Client Supported
+    /// Features ([`Bond::client_features`]), or
     /// with the feature `directed-advertising` did not answer directed
     /// advertising ([`Bond::directed_works`]), or became change-aware of a
     /// table with the Service Changed characteristic ([`Bond::layout`]): the
@@ -516,7 +516,7 @@ pub enum NotifyError {
     /// The client uses Robust Caching and is change-unaware, after a firmware
     /// update that changed the table: no notification goes to it until it
     /// confirmed the Service Changed indication or read the Database Hash.
-    /// Only with the feature `eatt`. Nothing retries it; a value that matters
+    /// Nothing retries it; a value that matters
     /// is notified again when it next changes, or read by the client.
     ChangeUnaware,
     /// The link ended.
@@ -1207,9 +1207,12 @@ where
     ///
     /// With the feature `passkey`, if the table has an attribute that needs
     /// authentication and `config` pairs with Just Works only: the attribute
-    /// could never be reached. With the feature `eatt`, if the table lacks
-    /// the Client or the Server Supported Features characteristic
-    /// (`Db::has_features`). In a `static`, this fails the build.
+    /// could never be reached. If the table has the Service Changed and the
+    /// Database Hash characteristics but not the Client Supported Features
+    /// ([`gatt::Db::lacks_client_features`]): such a server serves Robust
+    /// Caching. With the feature `eatt`, if the table lacks the Client or the
+    /// Server Supported Features characteristic (`Db::has_features`). In a
+    /// `static`, this fails the build.
     #[inline]
     #[must_use = "the host is only built"]
     pub const fn new(port: P, db: &'static Db, config: engine::Config) -> Self {
@@ -1217,6 +1220,11 @@ where
         assert!(
             !db.needs_authentication() || config.security.protects(),
             "a table with authenticated attributes needs a configuration that pairs with Passkey Entry"
+        );
+        assert!(
+            !db.lacks_client_features(),
+            "a table with Service Changed and the Database Hash needs the Client Supported Features in its GATT \
+             service: the server serves Robust Caching"
         );
         #[cfg(feature = "eatt")]
         assert!(

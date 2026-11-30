@@ -13,10 +13,10 @@
 //! application reads and writes through [`Handler`] ([`Value::Dynamic`]),
 //! client characteristic configuration bits ([`Value::Cccd`]), which the host
 //! keeps for each link in [`Subscriptions`] and restores from the bond, or the
-//! table's own hash ([`Value::Hash`]). With the feature `eatt` a value may
-//! also be the client's Client Supported Features, which the host keeps for
-//! each link and in the bond (`Value::ClientFeatures`), or the Server
-//! Supported Features (`Value::ServerFeatures`).
+//! table's own hash ([`Value::Hash`]), or the client's Client Supported
+//! Features, which the host keeps for each link and in the bond
+//! ([`Value::ClientFeatures`]). With the feature `eatt` a value may also be
+//! the Server Supported Features (`Value::ServerFeatures`).
 //!
 //! The Service Changed characteristic (0x2A05) is optional, and a table that
 //! never changes its layout needs none. A table whose layout may change, as a
@@ -29,7 +29,9 @@
 //! host then keeps the change-aware state of the bonded client
 //! (`crate::host::bond::Bond::layout`), sends it the Service Changed
 //! indication once it is change-unaware, and serves Robust Caching (see
-//! [`crate::host::att`]).
+//! [`crate::host::att`]): a table with Service Changed and the Database Hash
+//! (0x2B2A) declares the Client Supported Features too, in which the client
+//! sets Robust Caching (`Host::new`).
 //!
 //! Read By Group Type reports the real end handle of the last service, never
 //! 0xFFFF: `BlueZ` keeps a cached service whose start handle, UUID and number
@@ -89,8 +91,8 @@
 //! the table only where the condition holds, and the handles after it count
 //! accordingly. Such a characteristic takes no `ccc;` and no `desc`, which
 //! where the condition fails would belong to the characteristic before it;
-//! the macro refuses them. A firmware lists the Client and Server Supported
-//! Features this way, under its own feature that enables nrf-ble's `eatt`:
+//! the macro refuses them. A firmware lists the Server Supported Features
+//! this way, under its own feature that enables nrf-ble's `eatt`:
 //!
 //! ```
 //! # use nrf_ble::host::gatt::Value;
@@ -98,7 +100,6 @@
 //!     const DB;
 //!     service 0x1801 {
 //!         char 0x2B2A [read] = Value::Hash;
-//!         #[cfg(feature = "eatt")]
 //!         char 0x2B29 [read, write] = Value::ClientFeatures;
 //!         #[cfg(feature = "eatt")]
 //!         char 0x2B3A [read] = Value::ServerFeatures;
@@ -108,7 +109,7 @@
 //!     }
 //! }
 //!
-//! assert_eq!(DB.last_handle(), if cfg!(feature = "eatt") { 10 } else { 6 });
+//! assert_eq!(DB.last_handle(), if cfg!(feature = "eatt") { 10 } else { 8 });
 //! ```
 //!
 //! The table is checked while it is compiled: every characteristic that
@@ -159,14 +160,46 @@
 //!     Host::new(Link::new(&SHARED), &DB, Config::new(None, Unclaimed::Keep));
 //! ```
 //!
-//! The Client (0x2B29) and Server (0x2B3A) Supported Features belong to the
-//! feature `eatt`: each may be declared once, in the GATT service (0x1801),
-//! read and written (the client's) or read (the server's) without
-//! encryption, with `Value::ClientFeatures` and `Value::ServerFeatures`. With
-//! the feature, a host's table must declare both (`Host::new`), as the
-//! specification asks of a server that serves Enhanced ATT; without it,
-//! neither may be declared, as the server would offer what the host does
-//! not serve.
+//! The Client (0x2B29) and Server (0x2B3A) Supported Features may each be
+//! declared once, in the GATT service (0x1801), read and written (the
+//! client's) or read (the server's) without encryption, with
+//! [`Value::ClientFeatures`] and `Value::ServerFeatures`. The Client
+//! Supported Features are a part of GATT: a host's table with Service Changed
+//! and the Database Hash must declare them (`Host::new`), as the
+//! specification asks such a server to serve Robust Caching (Core
+//! specification, volume 3, part G, section 2.5.2.1). A table with Service
+//! Changed but without them does not build:
+//!
+//! ```compile_fail
+//! use nrf_ble::{
+//!     host::{
+//!         Host,
+//!         engine::{Config, Unclaimed},
+//!         gatt::Value,
+//!     },
+//!     link::{Link, Shared},
+//! };
+//!
+//! nrf_ble::gatt! {
+//!     const DB;
+//!     service 0x1801 {
+//!         char 0x2A05 [indicate] = Value::Empty;
+//!         ccc;
+//!         char 0x2B2A [read] = Value::Hash;
+//!     }
+//! }
+//!
+//! static SHARED: Shared = Shared::new();
+//! static HOST: Host<Link<'static>> =
+//!     Host::new(Link::new(&SHARED), &DB, Config::new(None, Unclaimed::Keep));
+//! ```
+//!
+//! The Server Supported Features belong to the feature `eatt`, as the server
+//! offers Enhanced ATT with them: with the feature, a host's table must
+//! declare both characteristics (`Host::new`), as the specification asks of
+//! a server that serves Enhanced ATT; without it, the Server Supported
+//! Features may not be declared, as the server would offer what the host
+//! does not serve.
 #![cfg_attr(
     feature = "eatt",
     doc = "
@@ -242,8 +275,35 @@ static HOST: Host<Link<'static>> =
 #![cfg_attr(
     not(feature = "eatt"),
     doc = "
-Without `eatt`, a table that declares the Server Supported Features does not
-build:
+Without `eatt`, a table with Service Changed, the Database Hash and the Client
+Supported Features builds, and the server serves Robust Caching:
+
+```
+use nrf_ble::{
+    host::{
+        Host,
+        engine::{Config, Unclaimed},
+        gatt::Value,
+    },
+    link::{Link, Shared},
+};
+
+nrf_ble::gatt! {
+    const DB;
+    service 0x1801 {
+        char 0x2A05 [indicate] = Value::Empty;
+        ccc;
+        char 0x2B2A [read] = Value::Hash;
+        char 0x2B29 [read, write] = Value::ClientFeatures;
+    }
+}
+
+static SHARED: Shared = Shared::new();
+static HOST: Host<Link<'static>> =
+    Host::new(Link::new(&SHARED), &DB, Config::new(None, Unclaimed::Keep));
+```
+
+A table that declares the Server Supported Features does not build:
 
 ```compile_fail
 use nrf_ble::host::gatt::Value;
@@ -580,13 +640,13 @@ pub struct Subscriptions {
 
 /// The Client and Server Supported Features characteristics a table
 /// declares, as [`check`] finds them, and where it is.
-#[cfg(feature = "eatt")]
 struct Features {
     /// The Client Supported Features (0x2B29).
     client:  bool,
     /// Whether the attributes are in the GATT service.
     in_gatt: bool,
-    /// The Server Supported Features (0x2B3A).
+    /// The Server Supported Features (0x2B3A), with the feature `eatt`.
+    #[cfg(feature = "eatt")]
     server:  bool,
 }
 
@@ -618,10 +678,9 @@ pub enum Value {
     /// Client characteristic configuration bits with this index, kept for
     /// each link.
     Cccd(u8),
-    /// The Client Supported Features the client wrote on this link, one
-    /// octet: the value of the GATT service's characteristic 0x2B29, with the
-    /// feature `eatt`.
-    #[cfg(feature = "eatt")]
+    /// The Client Supported Features the client wrote on this link, or its
+    /// bond keeps, one octet: the value of the GATT service's characteristic
+    /// 0x2B29.
     ClientFeatures,
     /// Constant bytes in flash, of any length: Read Blob serves the rest.
     Const(&'static [u8]),
@@ -885,6 +944,21 @@ impl Db {
         found.unwrap_or(Char { cccd: None, handle, props: 0, sec: Sec::Authenticated })
     }
 
+    /// Whether the table declares a characteristic of the 16-bit UUID
+    /// `uuid`.
+    const fn declares(&self, uuid: u16) -> bool {
+        let mut rest = self.attrs;
+        while let Some((attr, tail)) = rest.split_first() {
+            if let (Kind::Characteristic(_), Uuid::U16(found)) = (attr.kind, attr.uuid)
+                && found == uuid
+            {
+                return true;
+            }
+            rest = tail;
+        }
+        false
+    }
+
     /// The end handle of the service declared at `handle`: the handle
     /// before the next service declaration, or the last handle of the
     /// table.
@@ -908,16 +982,7 @@ impl Db {
     #[inline]
     #[must_use = "the answer is only computed"]
     pub const fn has_features(&self) -> bool {
-        let mut found = Features { client: false, in_gatt: false, server: false };
-        let mut rest = self.attrs;
-        while let Some((attr, tail)) = rest.split_first() {
-            if let Kind::Characteristic(_) = attr.kind {
-                found.client |= matches!(attr.uuid, Uuid::U16(CLIENT_SUPPORTED_FEATURES));
-                found.server |= matches!(attr.uuid, Uuid::U16(SERVER_SUPPORTED_FEATURES));
-            }
-            rest = tail;
-        }
-        found.client && found.server
+        self.declares(CLIENT_SUPPORTED_FEATURES) && self.declares(SERVER_SUPPORTED_FEATURES)
     }
 
     /// The Database Hash, the value of the Database Hash characteristic.
@@ -932,6 +997,17 @@ impl Db {
     #[inline]
     #[must_use = "the bits are only read"]
     pub(crate) const fn input_reports(&self) -> u16 { self.input_reports }
+
+    /// Whether the table declares the Service Changed and the Database Hash
+    /// characteristics but not the Client Supported Features: a server with
+    /// both serves Robust Caching (Core specification, volume 3, part G,
+    /// section 2.5.2.1), for which the client sets its bit in the Client
+    /// Supported Features.
+    #[inline]
+    #[must_use = "the answer is only computed"]
+    pub const fn lacks_client_features(&self) -> bool {
+        self.service_changed.is_some() && self.declares(DATABASE_HASH) && !self.declares(CLIENT_SUPPORTED_FEATURES)
+    }
 
     /// The handle of the last attribute: the number of attributes, which
     /// [`Self::new`] checked to fit a handle.
@@ -1171,8 +1247,12 @@ const fn check(attrs: &[Attr]) -> u8 {
     let mut cccds: u8 = 0;
     let mut props: u8 = 0;
     let mut has_cccd = false;
-    #[cfg(feature = "eatt")]
-    let mut features = Features { client: false, in_gatt: false, server: false };
+    let mut features = Features {
+        client: false,
+        in_gatt: false,
+        #[cfg(feature = "eatt")]
+        server: false,
+    };
     let mut changed = ServiceChanged { declared: false, first: false, in_gatt: false };
     let mut rest = attrs;
     while let Some((attr, tail)) = rest.split_first() {
@@ -1182,15 +1262,14 @@ const fn check(attrs: &[Attr]) -> u8 {
             !needs_authentication(attr.kind),
             "no attribute may need authentication: the host pairs with Just Works"
         );
-        #[cfg(feature = "eatt")]
         check_features(attr, &mut features);
         match (attr.kind, attr.value) {
             (Kind::Characteristic(next), _) => {
                 #[cfg(not(feature = "eatt"))]
                 assert!(
-                    !matches!(attr.uuid, Uuid::U16(CLIENT_SUPPORTED_FEATURES | SERVER_SUPPORTED_FEATURES)),
-                    "the Client and Server Supported Features characteristics need the feature eatt: the server \
-                     would offer what the host does not serve"
+                    !matches!(attr.uuid, Uuid::U16(SERVER_SUPPORTED_FEATURES)),
+                    "the Server Supported Features characteristic needs the feature eatt: the server would offer \
+                     what the host does not serve"
                 );
                 check_cccd(props, has_cccd);
                 props = next;
@@ -1222,12 +1301,13 @@ const fn check(attrs: &[Attr]) -> u8 {
 /// declarations and whether the attributes are in the GATT service: each may be
 /// declared once, in the GATT service, with the properties and value the
 /// server serves, readable (and the client's writable) without encryption,
-/// as a client writes its features before it encrypts. That both are there
-/// is for `Host::new` to check ([`Db::has_features`]): the server serves a
-/// table without them.
-#[cfg(feature = "eatt")]
+/// as a client writes its features before it encrypts. The Server Supported
+/// Features need the feature `eatt` ([`check`]). That they are there is for
+/// `Host::new` to check ([`Db::lacks_client_features`], and with `eatt`
+/// [`Db::has_features`]): the server serves a table without them.
 const fn check_features(attr: &Attr, found: &mut Features) {
     let client = matches!(attr.uuid, Uuid::U16(CLIENT_SUPPORTED_FEATURES));
+    #[cfg(feature = "eatt")]
     let server = matches!(attr.uuid, Uuid::U16(SERVER_SUPPORTED_FEATURES));
     match attr.kind {
         Kind::Service => found.in_gatt = matches!(attr.uuid, Uuid::U16(GATT_SERVICE)),
@@ -1238,6 +1318,7 @@ const fn check_features(attr: &Attr, found: &mut Features) {
             );
             found.client = true;
         },
+        #[cfg(feature = "eatt")]
         Kind::Characteristic(props) if server => {
             assert!(
                 found.in_gatt && props == PROP_READ && !found.server,
@@ -1245,18 +1326,32 @@ const fn check_features(attr: &Attr, found: &mut Features) {
             );
             found.server = true;
         },
-        Kind::Value(access, sec) if client || server => assert!(
+        Kind::Value(access, sec) if client => assert!(
             matches!(
-                (client, access, sec, attr.value),
-                (true, Access { read: Some(Sec::Open), write: Some(Sec::Open) }, Sec::Open, Value::ClientFeatures)
-                    | (false, Access { read: Some(Sec::Open), write: None }, Sec::Open, Value::ServerFeatures)
+                (access, sec, attr.value),
+                (Access { read: Some(Sec::Open), write: Some(Sec::Open) }, Sec::Open, Value::ClientFeatures)
             ),
             "the Client and Server Supported Features are open, with their own values"
         ),
-        Kind::Characteristic(_) | Kind::Descriptor(_) | Kind::Value(..) => assert!(
-            !matches!(attr.value, Value::ClientFeatures | Value::ServerFeatures),
-            "the feature values belong to their own characteristics"
+        #[cfg(feature = "eatt")]
+        Kind::Value(access, sec) if server => assert!(
+            matches!(
+                (access, sec, attr.value),
+                (Access { read: Some(Sec::Open), write: None }, Sec::Open, Value::ServerFeatures)
+            ),
+            "the Client and Server Supported Features are open, with their own values"
         ),
+        Kind::Characteristic(_) | Kind::Descriptor(_) | Kind::Value(..) => {
+            assert!(
+                !matches!(attr.value, Value::ClientFeatures),
+                "the feature values belong to their own characteristics"
+            );
+            #[cfg(feature = "eatt")]
+            assert!(
+                !matches!(attr.value, Value::ServerFeatures),
+                "the feature values belong to their own characteristics"
+            );
+        },
     }
 }
 

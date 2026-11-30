@@ -1,7 +1,7 @@
 //! The Service Changed characteristic and the change-aware state of the
 //! bonded client: the indication to a change-unaware client, the bond that
-//! records the layout once the client is change-aware, and with the feature
-//! `eatt` Robust Caching's Database Out Of Sync (0x12).
+//! records the layout once the client is change-aware, and Robust Caching's
+//! Database Out Of Sync (0x12).
 
 use super::*;
 use crate::host::gatt::{CCC_INDICATE, Uuid, Value};
@@ -20,7 +20,6 @@ crate::gatt! {
         char SERVICE_CHANGED: 0x2A05 [indicate] = Value::Empty;
         ccc;
         char 0x2B2A [read] = Value::Hash;
-        #[cfg(feature = "eatt")]
         char 0x2B29 [read, write] = Value::ClientFeatures;
         #[cfg(feature = "eatt")]
         char 0x2B3A [read] = Value::ServerFeatures;
@@ -33,7 +32,6 @@ crate::gatt! {
 }
 
 /// The handle of the Client Supported Features' value.
-#[cfg(feature = "eatt")]
 const CLIENT_FEATURES: u16 = 11;
 /// The Service Changed indication for the whole range.
 const INDICATION: [u8; 7] = [0x1D, 6, 0, 0x01, 0x00, 0xFF, 0xFF];
@@ -201,7 +199,6 @@ fn a_bond_from_a_table_without_service_changed_moves_its_subscriptions_and_learn
 
 /// A client that uses Robust Caching gets Database Out Of Sync while it is
 /// change-unaware, and is change-aware at its next request.
-#[cfg(feature = "eatt")]
 #[test]
 fn a_change_unaware_client_with_robust_caching_gets_database_out_of_sync_once() {
     let mut device = Device(9);
@@ -220,10 +217,38 @@ fn a_change_unaware_client_with_robust_caching_gets_database_out_of_sync_once() 
     assert!(updated(&mut engine, epoch).layout_known(&DB));
 }
 
+/// After the error, or after reading the Database Hash, any request makes a
+/// client with Robust Caching change-aware, also one that names no handle,
+/// such as the discovery that follows (Core specification, volume 3, part
+/// G, section 2.5.2.1: "and then the server receives another ATT request").
+#[test]
+fn any_request_after_the_error_or_the_hash_makes_the_client_change_aware() {
+    let [handle0, handle1] = BATTERY.handle().to_le_bytes();
+    let groups = [0x10, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x28];
+    let information = [0x04, 0x01, 0x00, 0xFF, 0xFF];
+    let hash_read = [0x08, 0x01, 0x00, 0xFF, 0xFF, 0x2A, 0x2B];
+    for (first, next) in [(read_battery().to_vec(), groups), (hash_read.to_vec(), groups)] {
+        for then in [next.as_slice(), information.as_slice()] {
+            let mut device = Device(9);
+            let (mut engine, epoch) = reconnect(bond(false, 0x01, true));
+            receive_as(&mut engine, &mut device, 4, &first, true, at(20));
+            let answer = att_pdus(&drain(&mut engine, 4, at(20)));
+            if first == read_battery() {
+                assert_eq!(answer, [[0x01, 0x0A, handle0, handle1, 0x12]]);
+            }
+            assert_eq!(engine.take_event(epoch), None, "still change-unaware");
+            receive_as(&mut engine, &mut device, 4, then, true, at(30));
+            assert!(updated(&mut engine, epoch).layout_known(&DB), "{first:02X?} then {then:02X?}");
+            assert_eq!(att_pdus(&drain(&mut engine, 4, at(30))).len(), 1);
+            receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(40));
+            assert_eq!(att_pdus(&drain(&mut engine, 4, at(40))), [[0x0B, 90]]);
+        }
+    }
+}
+
 /// Reading the Database Hash over the whole range is served while the
 /// client is change-unaware, and makes it change-aware at its next request;
 /// a command in between is ignored.
-#[cfg(feature = "eatt")]
 #[test]
 fn reading_the_hash_makes_a_client_with_robust_caching_change_aware() {
     let mut device = Device(9);
@@ -244,7 +269,6 @@ fn reading_the_hash_makes_a_client_with_robust_caching_change_aware() {
 }
 
 /// Without Robust Caching a change-unaware client is served as any other.
-#[cfg(feature = "eatt")]
 #[test]
 fn without_robust_caching_a_change_unaware_client_is_served() {
     let mut device = Device(9);
@@ -290,9 +314,83 @@ fn the_confirmation_leaves_a_robust_caching_client_with_a_bearer_open_change_una
     assert!(assert_some!(sim.engine.bond()).layout_known(&DB));
 }
 
+/// With an enhanced bearer open, the fixed channel and the bearer each
+/// answer a change-unaware client with Robust Caching Database Out Of Sync
+/// once and serve its next requests, and the client stays change-unaware,
+/// its bond's layout unchanged, until it reads the Database Hash.
+#[cfg(feature = "eatt")]
+#[test]
+fn with_a_bearer_open_each_bearer_gives_the_error_once_and_the_hash_ends_it() {
+    use super::sim::{Kernel, On, Sim};
+    let mut sim = Sim::reconnect(Engine::new(&DB, example::CONFIG), bond(false, 0x03, true), Kernel::linux());
+    sim.encrypt();
+    sim.kernel.connect_eatt(2);
+    sim.pump();
+    let bearers = sim.kernel.bearers();
+    let bearer = *assert_some!(bearers.first());
+    let [handle0, handle1] = BATTERY.handle().to_le_bytes();
+    let refused = vec![0x01, 0x0A, handle0, handle1, 0x12];
+    let mut answers = Vec::new();
+    for on in [On::Fixed, On::Fixed, On::Chan(bearer), On::Chan(bearer)] {
+        sim.kernel.request_on(on, &read_battery());
+        sim.pump();
+        let answer = assert_some!(sim.kernel.responses.last());
+        answers.push((answer.0, answer.2.clone()));
+    }
+    assert_eq!(answers, [
+        (On::Fixed, refused.clone()),
+        (On::Fixed, vec![0x0B, 90]),
+        (On::Chan(bearer), refused),
+        (On::Chan(bearer), vec![0x0B, 90])
+    ]);
+    assert!(!assert_some!(sim.engine.bond()).layout_known(&DB));
+    sim.kernel.request_on(On::Chan(bearer), &[0x08, 0x01, 0x00, 0xFF, 0xFF, 0x2A, 0x2B]);
+    sim.pump();
+    sim.kernel.request_on(On::Fixed, &read_battery());
+    sim.pump();
+    let served = assert_some!(sim.kernel.responses.last());
+    assert_eq!((served.0, served.2.clone()), (On::Fixed, vec![0x0B, 90]));
+    assert!(assert_some!(sim.engine.bond()).layout_known(&DB));
+}
+
+/// A bearer that the client closes and opens again in the same slot, with
+/// no ATT PDU in between, gives Database Out Of Sync once more, as a new
+/// bearer does: the error went out on the old one only.
+#[cfg(feature = "eatt")]
+#[test]
+fn a_bearer_reopened_between_two_requests_gives_the_error_again() {
+    use super::sim::{Kernel, On, Sim};
+    let mut sim = Sim::reconnect(Engine::new(&DB, example::CONFIG), bond(false, 0x03, true), Kernel::linux());
+    sim.encrypt();
+    sim.kernel.connect_eatt(2);
+    sim.pump();
+    let old = assert_some!(sim.kernel.bearers().first().copied());
+    let [handle0, handle1] = BATTERY.handle().to_le_bytes();
+    let refused = vec![0x01, 0x0A, handle0, handle1, 0x12];
+    sim.kernel.request_on(On::Chan(old), &read_battery());
+    sim.pump();
+    let first = assert_some!(sim.kernel.responses.last());
+    assert_eq!((first.0, first.2.clone()), (On::Chan(old), refused.clone()));
+    // Closed and opened again by signalling alone: the new channel takes
+    // the free slot of the old one.
+    _ = sim.kernel.close(old);
+    sim.pump();
+    sim.kernel.connect_eatt(2);
+    sim.pump();
+    let new = assert_some!(sim.kernel.bearers().first().copied());
+    sim.kernel.request_on(On::Chan(new), &read_battery());
+    sim.pump();
+    let again = assert_some!(sim.kernel.responses.last());
+    assert_eq!((again.0, again.2.clone()), (On::Chan(new), refused));
+    sim.kernel.request_on(On::Chan(new), &read_battery());
+    sim.pump();
+    let served = assert_some!(sim.kernel.responses.last());
+    assert_eq!((served.0, served.2.clone()), (On::Chan(new), vec![0x0B, 90]));
+    assert!(!assert_some!(sim.engine.bond()).layout_known(&DB));
+}
+
 /// Without an enhanced bearer the confirmation makes a client with Robust
 /// Caching change-aware.
-#[cfg(feature = "eatt")]
 #[test]
 fn the_confirmation_on_the_only_bearer_makes_a_robust_caching_client_change_aware() {
     let mut device = Device(9);
@@ -308,7 +406,6 @@ fn the_confirmation_on_the_only_bearer_makes_a_robust_caching_client_change_awar
 /// Service Changed indication, as Zephyr holds them back: its cache may map
 /// the handle to another characteristic. It gets them again once it is
 /// change-aware.
-#[cfg(feature = "eatt")]
 #[test]
 fn a_change_unaware_client_with_robust_caching_gets_no_notification() {
     let mut device = Device(9);
@@ -321,6 +418,23 @@ fn a_change_unaware_client_with_robust_caching_gets_no_notification() {
     assert_eq!(engine.notification(epoch, BATTERY, &[80]).err(), Some(NotifyError::ChangeUnaware));
     receive_as(&mut engine, &mut device, 4, &[0x1E], true, at(20));
     _ = assert_ok!(engine.notification(epoch, BATTERY, &[80]));
+}
+
+/// The Client Supported Features of the bond are restored with it, and
+/// those the bonded client writes go into the bond, with or without the
+/// feature `eatt`.
+#[test]
+fn the_client_features_a_bonded_client_writes_go_into_the_bond() {
+    let mut device = Device(9);
+    let (mut engine, epoch) = reconnect(bond(false, 0x04, false));
+    let [features0, features1] = CLIENT_FEATURES.to_le_bytes();
+    receive_as(&mut engine, &mut device, 4, &[0x0A, features0, features1], true, at(20));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(20))), [[0x0B, 0x04]]);
+    assert_eq!(engine.take_event(epoch), None);
+    receive_as(&mut engine, &mut device, 4, &[0x12, features0, features1, 0x05], true, at(30));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(30))), [[0x13]]);
+    assert_eq!(updated(&mut engine, epoch).client_features, 0x05);
+    assert_eq!(engine.bond().map(|stored| stored.client_features), Some(0x05));
 }
 
 /// A change-unaware client without Robust Caching is notified, as in Zephyr:
@@ -352,4 +466,96 @@ fn a_bond_from_a_table_without_service_changed_gets_no_indication_it_never_enabl
     let report = assert_ok!(engine.notification(epoch, BATTERY, &[80]));
     assert_eq!(report.bytes().get(4..), Some(&[0x1B, BATTERY.handle().to_le_bytes()[0], 0, 80][..]));
     assert!(!assert_some!(engine.bond()).layout_known(&DB));
+}
+
+/// The calls of the link layer the engine asks for at `now`, with nothing
+/// in flight.
+fn commands(engine: &mut Engine, now: Instant) -> Vec<Command> {
+    let mut taken = Vec::new();
+    while let Some(command) = engine.take_command(0, now) {
+        taken.push(command);
+    }
+    taken
+}
+
+/// An indication the client never confirms fails its ATT transaction 30 s
+/// after it went, as Zephyr's `att_timeout` fails it: the link ends with
+/// Remote User Terminated, the fixed channel takes and sends no ATT PDU
+/// more, so a late confirmation counts for nothing, and the bond keeps its
+/// layout, so the next link indicates again.
+#[test]
+fn an_unconfirmed_indication_times_out_and_ends_the_link() {
+    let mut device = Device(9);
+    let (mut engine, epoch) = reconnect(bond(true, 0, true));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(10))), [INDICATION]);
+    engine.on_time(at(30_009));
+    assert_eq!(engine.next_deadline(), Some(at(10).checked_add(ATT_TIMEOUT).unwrap_or(Instant::MAX)));
+    assert!(
+        !commands(&mut engine, at(30_009))
+            .iter()
+            .any(|command| matches!(command, Command::Disconnect { epoch: _, reason: _ }))
+    );
+    // A request whose response waits when the transaction times out.
+    receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(30_009));
+    engine.on_time(at(30_010));
+    assert_eq!(commands(&mut engine, at(30_010)), [Command::Disconnect { epoch, reason: REMOTE_USER }]);
+    assert!(att_pdus(&drain(&mut engine, 4, at(30_010))).is_empty(), "the response is dropped");
+    receive_as(&mut engine, &mut device, 4, &[0x1E], true, at(30_020));
+    receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(30_020));
+    assert!(att_pdus(&drain(&mut engine, 4, at(30_020))).is_empty(), "nothing on the fixed channel");
+    assert!(!engine.has_output());
+    assert_eq!(engine.notification(epoch, BATTERY, &[80]).err(), Some(NotifyError::Disconnected));
+    assert_eq!(engine.take_event(epoch), Some(ConnEvent::Ready));
+    assert_eq!(engine.take_event(epoch), None, "no layout to store");
+    let kept = assert_some!(engine.bond()).clone();
+    assert!(!kept.layout_known(&DB));
+    engine.on_event(&Event::Disconnected(0x16), at(30_030));
+    assert_eq!(engine.take_event(epoch), Some(ConnEvent::Disconnected(0x16)));
+    let (mut next, _) = reconnect(kept);
+    assert_eq!(att_pdus(&drain(&mut next, 4, at(10))), [INDICATION]);
+}
+
+/// A confirmation within the 30 s completes the transaction: its timer
+/// stops, and the link goes on.
+#[test]
+fn a_confirmation_in_time_stops_the_transaction_timer() {
+    let mut device = Device(9);
+    let (mut engine, epoch) = reconnect(bond(true, 0, true));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(10))), [INDICATION]);
+    receive_as(&mut engine, &mut device, 4, &[0x1E], true, at(29_000));
+    assert!(updated(&mut engine, epoch).layout_known(&DB));
+    engine.on_time(at(60_000));
+    assert!(
+        !commands(&mut engine, at(60_000))
+            .iter()
+            .any(|command| matches!(command, Command::Disconnect { epoch: _, reason: _ }))
+    );
+    assert!(engine.next_deadline().is_none_or(|deadline| deadline > at(60_000)));
+    receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(60_000));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(60_000))), [[0x0B, 90]]);
+}
+
+/// The timeout fails the fixed channel only, as Zephyr detaches only the
+/// bearer that timed out: an enhanced bearer still serves its requests until
+/// the link ends.
+#[cfg(feature = "eatt")]
+#[test]
+fn the_timeout_leaves_the_enhanced_bearers_serving_until_the_link_ends() {
+    use super::sim::{Kernel, On, Sim};
+    let mut sim = Sim::reconnect(Engine::new(&DB, example::CONFIG), bond(true, 0, true), Kernel::linux());
+    sim.encrypt();
+    assert!(sim.kernel.notifications.iter().any(|entry| entry.0 == On::Fixed && entry.1.as_slice() == INDICATION));
+    sim.kernel.connect_eatt(2);
+    sim.pump();
+    let bearers = sim.kernel.bearers();
+    let bearer = *assert_some!(bearers.first());
+    sim.advance(ATT_TIMEOUT.as_millis());
+    let answered = sim.kernel.responses.len();
+    sim.kernel.request_on(On::Fixed, &read_battery());
+    sim.pump();
+    assert_eq!(sim.kernel.responses.len(), answered, "the fixed channel answers no more");
+    sim.kernel.request_on(On::Chan(bearer), &read_battery());
+    sim.pump();
+    let served = assert_some!(sim.kernel.responses.last());
+    assert_eq!((served.0, served.2.clone()), (On::Chan(bearer), vec![0x0B, 90]));
 }

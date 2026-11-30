@@ -402,6 +402,44 @@ fn a_central_on_a_private_address_without_an_identity_gets_no_bond() {
 }
 
 #[test]
+fn a_key_refresh_without_a_bond_gets_the_pairing_s_key_until_the_link_ends() {
+    // A central on a resolvable private address that sends no identity
+    // address gets no bond, but its link keeps the pairing's key, as Zephyr's
+    // `conn->le.keys` does: the central pauses the encryption and starts it
+    // again with that key.
+    let mut engine = Engine::new(&example::DB, example::CONFIG);
+    let mut device = Device(9);
+    let identity = identity();
+    let rpa = Peer::new([1, 2, 3, 4, 5, 0x45], true);
+    let (epoch, ltk) = pair(&mut engine, &mut device, &identity, rpa, false);
+    assert_eq!(drain(&mut engine, 4, at(0)).len(), 2);
+    assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
+    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_event(epoch), None, "no bond is reported");
+    assert!(engine.bond().is_none());
+    for millis in [5, 50] {
+        engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(millis));
+        assert_eq!(engine.take_command(0, at(millis)), Some(Command::LtkReply { epoch, key: Some(ltk) }));
+        engine.on_event(&Event::Encryption { on: true, refresh: true, status: 0 }, at(millis.strict_add(1)));
+        assert_eq!(engine.security(epoch), Some(Sec::Encrypted));
+        assert_eq!(engine.take_event(epoch), None, "a refresh reports nothing");
+    }
+    // Only for EDIV 0 and Rand 0, as the bond's key.
+    engine.on_event(&Event::LtkRequest { ediv: 1, rand: [0; 8] }, at(60));
+    assert_eq!(engine.take_command(0, at(60)), Some(Command::LtkReply { epoch, key: None }));
+    // The key ends with the link: the next link from the same address finds
+    // none.
+    engine.on_event(&Event::Disconnected(0x13), at(70));
+    assert_eq!(engine.take_command(0, at(70)), Some(Command::HoldLatency(false)));
+    let mut next = info(rpa, None);
+    next.epoch = Epoch::for_test(2);
+    engine.connected(&next, at(80));
+    assert_eq!(engine.take_command(0, at(80)), Some(Command::HoldLatency(true)));
+    engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(80));
+    assert_eq!(engine.take_command(0, at(80)), Some(Command::LtkReply { epoch: next.epoch, key: None }));
+}
+
+#[test]
 fn an_all_zero_identity_address_is_no_identity_address() {
     // The central's identity address is dropped with its key: from a private
     // address on the air, the pairing makes no bond.

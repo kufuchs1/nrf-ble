@@ -63,15 +63,16 @@
 //!   of each rejection (`ConnEvent::ParamsRejected`); the engine's own request
 //!   is then not made on that link.
 //! - It answers a long term key request with EDIV 0 and Rand 0 only: with the
-//!   key of the pairing under way, or with the bond's if the central is the
-//!   bonded one, by its resolved identity or its identity address on the air,
-//!   or because a pairing on the link made the bond, so a key refresh on that
-//!   link gets its key also from a central on a resolvable private address. Any
-//!   other request gets the negative reply. Only an encryption with the
-//!   pairing's key completes a pairing: one with the bond's, asked for before
-//!   our `DHKey` check of a pairing on the bonded link, leaves the pairing
-//!   waiting until its timer ends it, so no bond and no authenticated level is
-//!   ever given to a link encrypted with an older key.
+//!   key of the pairing under way, with that of a pairing on the link that made
+//!   no bond, or with the bond's if the central is the bonded one, by its
+//!   resolved identity or its identity address on the air, or because a pairing
+//!   on the link made the bond, so a key refresh on that link gets its key also
+//!   from a central on a resolvable private address. Any other request gets the
+//!   negative reply. Only an encryption with the pairing's key completes a
+//!   pairing: one with the bond's, asked for before our `DHKey` check of a
+//!   pairing on the bonded link, leaves the pairing waiting until its timer
+//!   ends it, so no bond and no authenticated level is ever given to a link
+//!   encrypted with an older key.
 //! - It gives the ATT server, for each request, the security the request was
 //!   received with: encrypted only if each of its fragments was received
 //!   encrypted ([`crate::link::AclIn::encrypted`]) on a link whose key the
@@ -83,23 +84,29 @@
 //!   the encryption, which also keeps the link layer's buffers free for the
 //!   pairing's burst. Whatever the bonded central writes later goes into the
 //!   bond, and [`ConnEvent::BondUpdated`] hands it to the application to store
-//!   when it changed. With the feature `eatt` the Client Supported Features go
-//!   the same way, except that the bond's are added to those the client wrote
-//!   before the encryption, as a client never clears one. With the feature
-//!   `directed-advertising`, so does a link that arrived right after a directed
-//!   phase went unanswered, answering the undirected advertising after it, once
-//!   it is encrypted with the bond's key: the bond no longer directs
-//!   ([`Bond::directed_works`], `Engine::directed_unanswered`).
+//!   when it changed. The Client Supported Features go the same way, except
+//!   that the bond's are added to those the client wrote before the encryption,
+//!   as a client never clears one. With the feature `directed-advertising`, so
+//!   does a link that arrived right after a directed phase went unanswered,
+//!   answering the undirected advertising after it, once it is encrypted with
+//!   the bond's key: the bond no longer directs ([`Bond::directed_works`],
+//!   `Engine::directed_unanswered`).
 //! - It gives the security manager the identity the advertising was set up with
 //!   ([`Engine::advertise`]), so pairing distributes the identity our
 //!   resolvable private address was made from, and builds the bond from the
 //!   pairing's outcome: the central's identity from
-//!   [`crate::host::smp::Bonded::identity`], or when it sent none its resolved
-//!   identity or its address on the air, and our variant. A bond keeps only an
+//!   [`crate::host::smp::Bonded::identity`], or when it sent none the identity
+//!   of the bond an earlier pairing on the link made, its resolved identity or
+//!   its address on the air, and our variant. A bond keeps only an
 //!   [`IdentityAddress`]: a central that paired from a private address and sent
-//!   no identity address gets no bond, and its link stays encrypted with the
-//!   pairing's key without [`ConnEvent::Bonded`]; a key refresh on that link
-//!   finds no key and ends it. It reports [`ConnEvent::Bonded`] only once the
+//!   no identity address, on a link that made no bond before, gets no bond, and
+//!   its link stays encrypted with the pairing's key without
+//!   [`ConnEvent::Bonded`]. The link keeps that key, and with the feature
+//!   `passkey` whether its pairing was authenticated, until it ends, as
+//!   Zephyr's `conn->le.keys` does: a key refresh on it gets the key and keeps
+//!   the level. No bond keeps it: without the central's identity the next link
+//!   could not be told to be the same central's, and a bond would take the
+//!   place of one that can. It reports [`ConnEvent::Bonded`] only once the
 //!   central acknowledged every fragment sent so far, our Identity Address
 //!   Information among them: the kernel stores its bond only when that PDU
 //!   arrives, and a bond the firmware stored without it would make every
@@ -163,14 +170,23 @@
 //! indication for the handles 0x0001 to 0xFFFF goes out on the fixed channel,
 //! after any ATT response waiting there, as soon as the client enabled it,
 //! restored from the bond or written on the link: once per link, as Zephyr's
-//! `sc_indicate` sends it on such a reconnection. Its confirmation, or with
-//! the feature `eatt` Robust Caching's way, makes the client change-aware;
-//! the bond then records the table's layout, and
-//! [`ConnEvent::BondUpdated`] hands it to the application to store. Without
-//! a confirmation, which `BlueZ` sends for every indication, the client stays
-//! change-unaware, and no other indication follows on the link: there is no
-//! 30 s transaction timer. A new bond keeps the table's layout and sends
-//! nothing.
+//! `sc_indicate` sends it on such a reconnection. Its confirmation, or
+//! Robust Caching's way, makes the client change-aware; the bond then records
+//! the table's layout, and [`ConnEvent::BondUpdated`] hands it to the
+//! application to store.
+//!
+//! The indication is an ATT transaction, which its confirmation completes
+//! within [`ATT_TIMEOUT`] (30 s) of when the link layer took it (Core
+//! specification, volume 3, part F, section 3.3.3). Without one, the
+//! transaction has failed: as Zephyr's `att_timeout` does, the fixed channel
+//! sends and takes no more ATT PDUs, its response waiting is dropped, the
+//! application's notifications are refused, and the link ends with
+//! [`REMOTE_USER`]. With the feature `eatt` the enhanced bearers serve on
+//! until the link ends, as Zephyr detaches only the bearer that timed out.
+//! The client stays change-unaware and the bond keeps its layout, so the
+//! next link sends the indication again; a confirmation that comes later
+//! counts for nothing. No other indication follows on a link. A new bond
+//! keeps the table's layout and sends nothing.
 //!
 //! Not served: other indications; the LE credit based channels of LE Credit
 //! Based Flow Control mode, and without the feature `eatt` the enhanced ones;
@@ -238,6 +254,14 @@ pub const PARAMS_IDLE: Duration = Duration::from_millis(1500);
 pub const NOTIFY_DEPTH: u8 = 2;
 /// The longest wait for the response to our connection parameter request.
 pub const SIGNALLING_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest wait for the confirmation of an indication.
+///
+/// It is the ATT transaction timeout (Core specification, volume 3, part F,
+/// section 3.3.3), counted from when the link layer took the indication.
+/// Then the transaction has failed, the fixed channel sends and takes no
+/// more ATT PDUs, and the link ends with [`REMOTE_USER`], as Zephyr's
+/// `att_timeout` ends it.
+pub const ATT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest wait for our Pairing Failed to be acknowledged before the
 /// link ends.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -464,11 +488,12 @@ enum Inputs {
 enum Key {
     /// The bond's.
     Bond,
-    /// The pairing's under way.
+    /// The pairing's: the one under way, or one on the link that made no
+    /// bond ([`LinkState::pairing_key`]).
     Pairing,
-    /// The pairing's under way, which is Passkey Entry: recorded when the
-    /// key went to the link layer, so a later Pairing Request on the link
-    /// cannot change it.
+    /// The pairing's, which is Passkey Entry: recorded when the key went to
+    /// the link layer, so a later Pairing Request on the link cannot change
+    /// it.
     #[cfg(feature = "passkey")]
     Passkey,
 }
@@ -503,12 +528,35 @@ struct LinkState {
     inputs:          Inputs,
     /// The key the host gave for the link.
     key:             Option<Key>,
+    /// The key of a pairing on this link that made no bond, least
+    /// significant octet first, with its kind: [`Key::Pairing`], or with the
+    /// feature `passkey` `Key::Passkey` after Passkey Entry. The central
+    /// paired from a private address and sent no identity address. A key
+    /// refresh on the link gets it, as Zephyr's `conn->le.keys` gives it; no
+    /// bond keeps it, as nothing could find the central again without its
+    /// identity, and it is overwritten when the link ends.
+    pairing_key:     Option<([u8; 16], Key)>,
     /// The connection parameters.
     params:          ConnectionParams,
     /// When the link has to be encrypted.
     security:        Option<Instant>,
     /// Where the link is with the Service Changed indication.
     service_changed: Indication,
+    /// The fixed channel's transaction of an indication.
+    transaction:     Transaction,
+}
+
+/// The fixed channel's transaction of an indication, which waits for its
+/// confirmation for [`ATT_TIMEOUT`] at most.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Transaction {
+    /// It timed out: the fixed channel sends and takes no more ATT PDUs, and
+    /// the link ends.
+    Failed,
+    /// No indication waits for its confirmation.
+    Idle,
+    /// An indication waits for its confirmation until the instant.
+    Waiting(Instant),
 }
 
 /// Where a link is with the Service Changed indication, which goes once to a
@@ -665,6 +713,11 @@ impl Engine {
     /// response slot `slot`.
     fn att_pdu(&mut self, app: &dyn Handler, slot: AttSlot, pdu: &[u8], encrypted: bool, now: Instant) {
         let Some(link) = self.link.as_mut() else { return };
+        if slot == AttSlot::Fixed && link.transaction == Transaction::Failed {
+            // A transaction of the fixed channel timed out: it takes no more
+            // ATT PDUs, not even a late confirmation.
+            return;
+        }
         link.activity = now;
         let received = if encrypted && link.key.is_some() { Sec::Encrypted } else { Sec::Open };
         if received == Sec::Encrypted {
@@ -678,11 +731,14 @@ impl Engine {
         if pdu.first() == Some(&att::CONFIRMATION)
             && slot == AttSlot::Fixed
             && let Some(confirmed) = self.link.as_mut()
+            && mem::replace(&mut confirmed.transaction, Transaction::Idle) != Transaction::Idle
             && confirmed.service_changed == Indication::Sent
         {
+            // The confirmation completes the transaction of the indication
+            // waiting for it, Service Changed's.
             confirmed.service_changed = Indication::Idle;
             #[cfg(feature = "eatt")]
-            self.att.set_enhanced_open(BearerId::all().any(|bearer| self.ecfc.is_open(bearer)));
+            self.note_bearers();
             if self.att.confirm_service_changed() {
                 self.learn_layout();
             }
@@ -701,13 +757,13 @@ impl Engine {
         #[cfg(not(feature = "passkey"))]
         let level = received;
         #[cfg(feature = "eatt")]
-        self.att.set_enhanced_open(BearerId::all().any(|bearer| self.ecfc.is_open(bearer)));
+        self.note_bearers();
         let mut out: [u8; ATT_MAX] = [0; ATT_MAX];
         let answer = match slot {
             #[cfg(feature = "eatt")]
             AttSlot::Eatt(bearer) => {
                 let Some(mtu) = self.ecfc.att_mtu(bearer) else { return };
-                self.att.handle_on(Bearer::Enhanced { mtu }, pdu, level, app, &mut out)
+                self.att.handle_on(Bearer::Enhanced { bearer, mtu }, pdu, level, app, &mut out)
             },
             AttSlot::Fixed => self.att.handle(pdu, level, app, &mut out),
         };
@@ -744,6 +800,29 @@ impl Engine {
             self.update_bond();
         }
         self.learn_layout();
+    }
+
+    /// Fails the fixed channel's transaction, which timed out, as Zephyr's
+    /// `att_timeout` does: the channel sends and takes no more ATT PDUs, its
+    /// response waiting is dropped, unless it is part sent and goes on to its
+    /// end, and the link ends with [`REMOTE_USER`], unless it ends already.
+    /// An unconfirmed Service Changed indication leaves the client
+    /// change-unaware and the bond with the layout it kept, so the next link
+    /// sends the indication again.
+    fn att_timeout(&mut self) {
+        let Some(link) = self.link.as_mut() else { return };
+        warn!("att: no confirmation of the indication in 30 s: the link ends");
+        link.transaction = Transaction::Failed;
+        let sending = self
+            .sending
+            .is_some_and(|(source, segmenter)| source == Source::Att(AttSlot::Fixed) && segmenter.is_mid_pdu());
+        if !sending && self.response.take().is_some() && link.inputs == Inputs::Answering(AttSlot::Fixed) {
+            link.inputs = Inputs::Open;
+        }
+        if !link.fate.closing && link.ending.is_none() {
+            link.fate.closing = true;
+            self.commands.disconnect = Some((link.info.epoch, REMOTE_USER));
+        }
     }
 
     /// Whether the link is encrypted with a key of authenticated pairing:
@@ -804,9 +883,11 @@ impl Engine {
             info:            *info,
             inputs:          Inputs::Open,
             key:             None,
+            pairing_key:     None,
             params:          info.params,
             security:        Some(security),
             service_changed: Indication::Idle,
+            transaction:     Transaction::Idle,
         });
         self.events.epoch = Some(info.epoch);
         self.events.flags = 0;
@@ -838,8 +919,9 @@ impl Engine {
 
     /// Forgets the link `epoch`, which ended for `reason` at `now`.
     fn disconnected(&mut self, epoch: Epoch, reason: u8, now: Instant) {
-        if self.link.as_ref().is_none_or(|link| link.info.epoch != epoch) {
-            return;
+        let Some(link) = self.link.as_mut().filter(|link| link.info.epoch == epoch) else { return };
+        if let Some(entry) = link.pairing_key.as_mut() {
+            wipe(&mut entry.0);
         }
         self.link = None;
         self.events.ended = Some((epoch, reason));
@@ -1068,10 +1150,18 @@ impl Engine {
                 self.response_sent(slot, now);
             },
             #[cfg(feature = "eatt")]
-            Source::Ecfc(signal) => self.ecfc.signal_sent(signal, now),
+            Source::Ecfc(signal) => {
+                // Our connection response opens the bearers it answers. The
+                // server sees them closed first, so that a bearer opened in
+                // the slot of one that gave Database Out Of Sync gives it
+                // again, also with no ATT PDU since the old one closed.
+                self.note_bearers();
+                self.ecfc.signal_sent(signal, now);
+            },
             Source::Indication => {
                 if let Some(link) = self.link.as_mut() {
                     link.service_changed = Indication::Sent;
+                    link.transaction = Transaction::Waiting(now.checked_add(ATT_TIMEOUT).unwrap_or(Instant::MAX));
                 }
             },
             Source::Reply => self.sig_replies.pop(),
@@ -1261,6 +1351,14 @@ impl Engine {
         level
     }
 
+    /// The key a pairing on the link that made no bond gives the link layer's
+    /// request with `ediv` and `rand`, with its kind: only EDIV 0 and Rand 0,
+    /// as the bond's.
+    const fn link_key(&self, ediv: u16, rand: [u8; 8]) -> Option<([u8; 16], Key)> {
+        let Some(link) = self.link.as_ref() else { return None };
+        if ediv == 0 && rand == [0; 8] { link.pairing_key } else { None }
+    }
+
     /// Answers the link layer's long term key request.
     fn ltk_request(&mut self, ediv: u16, rand: [u8; 8]) {
         #[cfg(not(feature = "passkey"))]
@@ -1271,7 +1369,9 @@ impl Engine {
         let kind = if self.smp.is_authenticating() { Key::Passkey } else { Key::Pairing };
         #[cfg(feature = "passkey")]
         let pairing = self.smp.ltk_request(ediv, rand).map(|key| (key, kind));
-        let answer = pairing.or_else(|| self.bond_key(ediv, rand).map(|key| (key, Key::Bond)));
+        let answer = pairing
+            .or_else(|| self.link_key(ediv, rand))
+            .or_else(|| self.bond_key(ediv, rand).map(|key| (key, Key::Bond)));
         let Some(link) = self.link.as_mut() else { return };
         link.key = answer.map(|(_, source)| source);
         if answer.is_none() {
@@ -1313,12 +1413,17 @@ impl Engine {
         let ready = (link.encrypted && !link.discovery.ready).then(|| link.activity.checked_add(link.ready_idle()));
         let params = (link.discovery.ready && !link.asked && self.config.params.is_some())
             .then(|| link.activity.checked_add(PARAMS_IDLE));
+        let confirmation = match link.transaction {
+            Transaction::Waiting(deadline) => Some(deadline),
+            Transaction::Failed | Transaction::Idle => None,
+        };
         [
             self.smp.deadline(),
             link.security,
             ready.flatten(),
             params.flatten(),
             link.asking,
+            confirmation,
             link.ending.map(|end| end.1),
             #[cfg(feature = "eatt")]
             self.ecfc.deadline(),
@@ -1349,6 +1454,17 @@ impl Engine {
         };
         self.sending = Some((source, segmenter));
         segmenter.fragment(payload.bytes.get(..payload.len)?)
+    }
+
+    /// Tells the ATT server which enhanced bearers are open, before it takes
+    /// a PDU and before a bearer opens: Robust Caching counts Database Out Of
+    /// Sync on each bearer once, and on the fixed channel only while it is
+    /// the only bearer.
+    #[cfg(feature = "eatt")]
+    fn note_bearers(&mut self) {
+        for bearer in BearerId::all() {
+            self.att.set_enhanced_open(bearer, self.ecfc.is_open(bearer));
+        }
     }
 
     /// The notification of `data` for `characteristic` on the link `epoch`,
@@ -1531,6 +1647,7 @@ impl Engine {
             link.asking = None;
             self.signal.cancel();
         }
+        let timed_out = matches!(link.transaction, Transaction::Waiting(deadline) if now >= deadline);
         let idle = now.checked_duration_since(link.activity).unwrap_or(Duration::MIN);
         if link.encrypted && !link.discovery.ready && idle >= link.ready_idle() {
             link.discovery.ready = true;
@@ -1546,6 +1663,9 @@ impl Engine {
                 self.sig_req = self.signal.request_params(range);
             }
         }
+        if timed_out {
+            self.att_timeout();
+        }
     }
 
     /// Takes what a step of the security manager came to, at `now`.
@@ -1558,22 +1678,39 @@ impl Engine {
                 // address sends an all-zero key, as the Core specification
                 // allows: that is no key, so that the bond is stored and
                 // directed advertising reaches the central. A central that
-                // sent no identity address is known by its resolved identity
-                // or its address on the air, if that is an identity address.
+                // sent no identity address is the bond's if an earlier
+                // pairing on the link made it, whatever its address on the
+                // air, and keeps that bond's identity and key; otherwise it
+                // is known by its resolved identity or its address on the
+                // air, if that is an identity address.
                 let known = match bonded.identity {
                     Some(identity) => Some((identity.address, (identity.irk != [0; 16]).then_some(identity.irk))),
-                    None => link
-                        .info
-                        .identity
-                        .and_then(IdentityAddress::new)
-                        .or_else(|| IdentityAddress::new(link.info.peer))
-                        .map(|peer| (peer, None)),
+                    None => match self.bond.as_ref().filter(|_| link.bonded) {
+                        Some(earlier) => Some((earlier.peer, earlier.peer_irk)),
+                        None => link
+                            .info
+                            .identity
+                            .and_then(IdentityAddress::new)
+                            .or_else(|| IdentityAddress::new(link.info.peer))
+                            .map(|peer| (peer, None)),
+                    },
                 };
+                // A key an earlier pairing on the link left is replaced.
+                if let Some(entry) = link.pairing_key.as_mut() {
+                    wipe(&mut entry.0);
+                }
+                link.pairing_key = None;
                 let Some((peer, irk)) = known else {
                     // A private address changes: a bond with it would never
-                    // find the central again. The link stays encrypted with
-                    // the pairing's key, and nothing is reported to store.
+                    // find the central again, and would take the place of
+                    // the one that does. The link keeps the pairing's key
+                    // for a key refresh, and nothing is reported to store.
                     warn!("pairing: the central has no identity address, so no bond");
+                    #[cfg(feature = "passkey")]
+                    let kind = if bonded.authenticated { Key::Passkey } else { Key::Pairing };
+                    #[cfg(not(feature = "passkey"))]
+                    let kind = Key::Pairing;
+                    link.pairing_key = Some((bonded.ltk, kind));
                     wipe(&mut bonded.ltk);
                     self.events.changed = true;
                     return;
@@ -1598,7 +1735,6 @@ impl Engine {
                 // `take_command`.
                 link.discovery.bonding = true;
                 // The Client Supported Features the client wrote so far.
-                #[cfg(feature = "eatt")]
                 self.update_bond();
             },
             Outcome::Failed { by_central, reason } => {
@@ -1740,9 +1876,9 @@ impl Engine {
     /// Restores the bond's subscriptions, once the link is encrypted with
     /// the bond's key; with the feature `directed-advertising`, forgets
     /// there that directed advertising works if it went unanswered
-    /// ([`Self::directed_unanswered`]). With the feature `eatt`, adds the
-    /// bond's Client Supported Features to those the client wrote before the
-    /// encryption, and puts the sum into the bond if it is more.
+    /// ([`Self::directed_unanswered`]). Adds the bond's Client Supported
+    /// Features to those the client wrote before the encryption, and puts the
+    /// sum into the bond if it is more.
     fn restore(&mut self) {
         #[cfg(feature = "directed-advertising")]
         self.forget_directed();
@@ -1753,7 +1889,6 @@ impl Engine {
         link.discovery.restored = true;
         if let Some(bond) = self.bond.as_ref() {
             self.att.restore(bond.subscriptions(self.db));
-            #[cfg(feature = "eatt")]
             self.att.restore_client_features(bond.client_features);
             if !bond.layout_known(self.db) {
                 // A table that changed since the client last learned it:
@@ -1991,23 +2126,18 @@ impl Engine {
         self.outcome(outcome, now);
     }
 
-    /// Puts the live subscriptions into the bond, if the link is encrypted
-    /// with its key and they changed; with the feature `eatt`, the Client
-    /// Supported Features too. Only once the bond's were restored: the live
-    /// ones are the bond's and the written ones together, so a write before
-    /// that would drop the bond's. A bond not yet reported carries them in
-    /// [`ConnEvent::Bonded`].
+    /// Puts the live subscriptions and Client Supported Features into the
+    /// bond, if the link is encrypted with its key and they changed. Only once
+    /// the bond's were restored: the live ones are the bond's and the written
+    /// ones together, so a write before that would drop the bond's. A bond not
+    /// yet reported carries them in [`ConnEvent::Bonded`].
     const fn update_bond(&mut self) {
         let Some(link) = self.link.as_ref().filter(const |link| link.key == Some(Key::Bond)) else { return };
         if !link.discovery.restored {
             return;
         }
         let bits = self.att.subscriptions().bits();
-        #[cfg(not(feature = "eatt"))]
-        let changed = self.bond.as_ref().is_some_and(const |bond| bond.cccd != bits);
-        #[cfg(feature = "eatt")]
         let features = self.att.client_features();
-        #[cfg(feature = "eatt")]
         let changed =
             self.bond.as_ref().is_some_and(const |bond| bond.cccd != bits || bond.client_features != features);
         if changed && let Some(bond) = self.bond.as_mut() {
@@ -2016,10 +2146,7 @@ impl Engine {
                 self.events.flags |= EV_BOND_UPDATED;
                 self.events.changed = true;
             }
-            #[cfg(feature = "eatt")]
-            {
-                bond.client_features = features;
-            }
+            bond.client_features = features;
         }
     }
 }

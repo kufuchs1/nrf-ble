@@ -54,10 +54,73 @@ fn the_stored_form_has_the_documented_layout() {
     assert_eq!(bytes[..8], [BOND_VERSION, 0x00, 1, 2, 3, 4, 5, 6]);
     assert_eq!(bytes[8..24], [0; 16]);
     assert_eq!(bytes[24..40], LTK);
-    assert_eq!(bytes[40..42], [0x00, 0x03]);
-    assert_eq!(bytes[42..46], [0x55, 0x01, 0x00, 0x00]);
-    assert_eq!(bytes[46..], [0; 4]);
+    assert_eq!(bytes[40..45], [0x00, 0x03, 0x00, 0x00, 0x00]);
+    assert_eq!(bytes[45..49], [0x55, 0x01, 0x00, 0x00]);
+    assert_eq!(bytes[49..], [0; 4]);
     assert!(Bond::from_bytes(&bytes) == Some(bond));
+}
+
+#[test]
+fn the_variant_keeps_every_octet_of_the_generation() {
+    let mut bond = example_bond();
+    bond.local = Variant::new(2, 0x8765_4321);
+    let bytes = bond.to_bytes();
+    assert_eq!(bytes[40..45], [0x02, 0x21, 0x43, 0x65, 0x87]);
+    assert_eq!(assert_some!(Bond::from_bytes(&bytes)).local, Variant::new(2, 0x8765_4321));
+}
+
+/// `bond` as version 1 stored it, with its 8-bit generation, `generation`.
+fn v1_bytes(bond: &Bond, generation: u8) -> [u8; BOND_V1_LEN] {
+    let current = bond.to_bytes();
+    let mut bytes = [0; BOND_V1_LEN];
+    bytes[..40].copy_from_slice(&current[..40]);
+    bytes[0] = 1;
+    bytes[40..42].copy_from_slice(&[bond.local.slot(), generation]);
+    bytes[42..].copy_from_slice(&current[45..]);
+    bytes
+}
+
+#[test]
+fn a_version_1_record_loads_as_the_same_bond_under_the_same_identity() {
+    let mut bond = Bond::new(
+        IdentityAddress::valid(Peer::new([9, 8, 7, 6, 5, 0xC4], true)),
+        Some(IRK),
+        LTK,
+        Variant::new(2, 0xFF),
+        &CHANGED_DB,
+    );
+    bond.authenticated = true;
+    bond.directed_works = false;
+    bond.client_features = 0x05;
+    bond.cccd = 0b10_01;
+    let old = v1_bytes(&bond, 0xFF);
+    // The layout of version 1: the two-octet variant at 40, the
+    // configuration bits at 42 and the layout at 46.
+    assert_eq!(old[..2], [1, 0xBF]);
+    assert_eq!(old[40..42], [0x02, 0xFF]);
+    assert_eq!(old[42..46], [0b10_01, 0, 0, 0]);
+    assert_eq!(old[46..], CHANGED_DB.hash()[..4]);
+    let decoded = assert_some!(Bond::from_v1_bytes(&old));
+    assert!(decoded == bond);
+    assert_eq!(decoded.local, Variant::new(2, 0xFF));
+    // Stored again in the current form, it reads back the same.
+    assert!(Bond::from_bytes(&decoded.to_bytes()) == Some(bond.clone()));
+    // Each form refuses the other's version, and the old one what it
+    // refused before.
+    assert!(Bond::from_v1_bytes(&[0xFF; BOND_V1_LEN]).is_none());
+    assert!(Bond::from_v1_bytes(&[0; BOND_V1_LEN]).is_none());
+    let mut current_version = old;
+    current_version[0] = BOND_VERSION;
+    assert!(Bond::from_v1_bytes(&current_version).is_none());
+    let mut no_ltk = old;
+    no_ltk[24..40].fill(0);
+    assert!(Bond::from_v1_bytes(&no_ltk).is_none());
+    let mut stray_layout = v1_bytes(&example_bond(), 3);
+    stray_layout[46] = 1;
+    assert!(Bond::from_v1_bytes(&stray_layout).is_none());
+    let mut old_version = bond.to_bytes();
+    old_version[0] = 1;
+    assert!(Bond::from_bytes(&old_version).is_none());
 }
 
 #[test]
@@ -74,7 +137,7 @@ fn every_field_survives_the_round_trip() {
     let bytes = bond.to_bytes();
     assert_eq!(bytes[1], 0x0F);
     assert_eq!(bytes[8..24], IRK);
-    assert_eq!(bytes[46..], CHANGED_DB.hash()[..4]);
+    assert_eq!(bytes[49..], CHANGED_DB.hash()[..4]);
     let decoded = assert_some!(Bond::from_bytes(&bytes));
     assert!(decoded == bond);
     assert_eq!(decoded.peer.peer(), Peer::new([9, 8, 7, 6, 5, 0xC4], true));
@@ -106,8 +169,9 @@ fn directed_advertising_that_went_unanswered_is_stored_in_bit_4() {
 
 #[test]
 fn the_stored_form_keeps_its_length_and_version() {
-    assert_eq!(BOND_LEN, 50);
-    assert_eq!(BOND_VERSION, 1);
+    assert_eq!(BOND_LEN, 53);
+    assert_eq!(BOND_VERSION, 2);
+    assert_eq!(BOND_V1_LEN, 50);
 }
 
 #[test]
@@ -159,9 +223,9 @@ fn a_record_from_before_client_features_reads_none() {
     record[2..8].copy_from_slice(&[9, 8, 7, 6, 5, 0xC4]);
     record[8..24].copy_from_slice(&IRK);
     record[24..40].copy_from_slice(&LTK);
-    record[40..42].copy_from_slice(&[0x02, 0x01]);
-    record[42..46].copy_from_slice(&[0x05, 0, 0, 0]);
-    record[46..].copy_from_slice(&[0xA1, 0xB2, 0xC3, 0xD4]);
+    record[40..45].copy_from_slice(&[0x02, 0x01, 0, 0, 0]);
+    record[45..49].copy_from_slice(&[0x05, 0, 0, 0]);
+    record[49..].copy_from_slice(&[0xA1, 0xB2, 0xC3, 0xD4]);
     let decoded = assert_some!(Bond::from_bytes(&record));
     assert_eq!(decoded.client_features, 0);
     assert_eq!(decoded.peer.peer(), Peer::new([9, 8, 7, 6, 5, 0xC4], true));
@@ -208,7 +272,7 @@ fn contradicting_fields_are_refused() {
     assert!(refused(&|bytes| bytes[8] = 1));
     assert!(refused(&|bytes| bytes[1] |= FLAG_IRK));
     // A layout without its flag.
-    assert!(refused(&|bytes| bytes[49] = 1));
+    assert!(refused(&|bytes| bytes[52] = 1));
     // No long term key.
     assert!(refused(&|bytes| bytes[24..40].fill(0)));
     // No address, and a random identity address that is not static.

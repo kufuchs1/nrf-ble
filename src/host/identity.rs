@@ -16,8 +16,12 @@
 //! with. Neither value reveals the factory device ID, and a central that
 //! knows the identity of one variant cannot tell that of another from it.
 //!
-//! The variant is a slot number in its low octet and a generation in its high
-//! one; a device that bonds with one central uses slot 0. Each time the
+//! The variant is a slot number and a 32-bit generation; a device that
+//! bonds with one central uses slot 0. The block the roots encrypt is the
+//! slot octet, then the generation least significant octet first, then
+//! zeros. The MX firmwares encrypt a 16-bit variant, the slot in its low
+//! octet and an 8-bit generation in its high one: for every generation below
+//! 256 the two blocks are the same, and so are the identities. Each time the
 //! device enters pairing mode it takes the next generation
 //! ([`Variant::next_generation`]), so it pairs again under a new identity
 //! and `BlueZ`, which keeps the old bond under the old address, needs no
@@ -33,8 +37,9 @@
 //! a generation `BlueZ` may hold a bond with; nor does a pairing `BlueZ`
 //! completed whose bond the device never stored. The bond itself keeps the
 //! variant it was made under ([`crate::host::bond::Bond::local`]), which
-//! reconnection advertises with. The generation wraps after 256 pairing
-//! modes.
+//! reconnection advertises with. A generation comes back only after 2^32
+//! pairing modes: a flash that stores a record for each wears out long
+//! before.
 //!
 //! The identity resolving key is kept least significant octet first, the
 //! order the Identity Information PDU carries it in and
@@ -42,6 +47,9 @@
 //! comes, as the MX firmwares hand it to the controller.
 
 use crate::{crypto::wipe, host::Aes, pdu::Peer};
+
+/// Octets of a stored [`Variant`] ([`Variant::to_bytes`]).
+pub const VARIANT_LEN: usize = 5;
 
 /// The device secret the identities derive from: the encryption root and the
 /// identity root, 16 octets each. Both are overwritten when it is dropped.
@@ -64,10 +72,14 @@ pub struct Local {
     variant: Variant,
 }
 
-/// Which identity the device takes: a slot in the low octet and a generation
-/// in the high one.
+/// Which identity the device takes: a slot and a generation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Variant(u16);
+pub struct Variant {
+    /// The generation, which each pairing mode bumps.
+    generation: u32,
+    /// The slot.
+    slot:       u8,
+}
 
 impl DeviceSecret {
     /// The roots in FICR: ER and IR, each read as four words, every word
@@ -162,49 +174,48 @@ impl Drop for Local {
 }
 
 impl Variant {
-    /// The variant as stored: the slot in the low octet, the generation in
-    /// the high one.
-    #[inline]
-    #[must_use = "the value is only read"]
-    pub const fn bits(self) -> u16 { self.0 }
-
-    /// The AES block the roots encrypt: the variant least significant octet
-    /// first, then zeros.
+    /// The AES block the roots encrypt: the stored variant, then zeros.
     const fn block(self) -> [u8; 16] {
-        let [low, high] = self.0.to_le_bytes();
-        [low, high, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        let [slot, generation0, generation1, generation2, generation3] = self.to_bytes();
+        [slot, generation0, generation1, generation2, generation3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     }
 
-    /// The variant stored as `bits`.
+    /// The variant stored as `bytes` ([`Self::to_bytes`]).
     #[inline]
     #[must_use = "the variant is only built"]
-    pub const fn from_bits(bits: u16) -> Self { Self(bits) }
+    pub const fn from_bytes(bytes: [u8; VARIANT_LEN]) -> Self {
+        let [slot, generation0, generation1, generation2, generation3] = bytes;
+        Self { generation: u32::from_le_bytes([generation0, generation1, generation2, generation3]), slot }
+    }
 
     /// The generation, which each pairing mode bumps.
     #[inline]
     #[must_use = "the generation is only read"]
-    pub const fn generation(self) -> u8 {
-        let [_, high] = self.0.to_le_bytes();
-        high
-    }
+    pub const fn generation(self) -> u32 { self.generation }
 
     /// The variant of `slot` in `generation`.
     #[inline]
     #[must_use = "the variant is only built"]
-    pub const fn new(slot: u8, generation: u8) -> Self { Self(u16::from_le_bytes([slot, generation])) }
+    pub const fn new(slot: u8, generation: u32) -> Self { Self { generation, slot } }
 
     /// The same slot in the next generation, for a new pairing mode; after
-    /// 255 comes 0.
+    /// `u32::MAX` comes 0.
     #[inline]
     #[must_use = "the variant is only built"]
-    pub const fn next_generation(self) -> Self { Self::new(self.slot(), self.generation().wrapping_add(1)) }
+    pub const fn next_generation(self) -> Self { Self::new(self.slot, self.generation.wrapping_add(1)) }
 
     /// The slot.
     #[inline]
     #[must_use = "the slot is only read"]
-    pub const fn slot(self) -> u8 {
-        let [low, _] = self.0.to_le_bytes();
-        low
+    pub const fn slot(self) -> u8 { self.slot }
+
+    /// The variant as stored: the slot, then the generation least
+    /// significant octet first.
+    #[inline]
+    #[must_use = "the octets are only built"]
+    pub const fn to_bytes(self) -> [u8; VARIANT_LEN] {
+        let [generation0, generation1, generation2, generation3] = self.generation.to_le_bytes();
+        [self.slot, generation0, generation1, generation2, generation3]
     }
 }
 

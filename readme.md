@@ -38,14 +38,19 @@ What it holds:
   key as a first pairing ends with the encryption; only an encryption with the pairing's own key ends it, so a refresh
   with the bond's key that the central started before our `DHKey` check leaves the pairing waiting until its 30 s
   timer ends the link, and gives no bond and no authenticated level. After a pairing that showed the central our
-  public key failed, or lost its link, a Pairing Request gets Repeated Attempts (0x09) for a waiting interval that
-  outlives the link: 2 s after the first failure, doubled with each further one up to 60 s, back to 2 s after 60 s
-  without one past the interval, and ended by a bond (see `host::smp`). A pairing that ends before our public key went
-  out used up no key pair and starts no interval, so a central cannot lock others out of pairing with a cheap Pairing
-  Failed. The P-256 multiplications are
-  jobs it hands out for a task of their own; the 30 s timer is a deadline the engine drives. It is tested against a
-  reference central built from the toolbox, octet for octet, with every refusal, failure and the timeout. With the
-  feature `passkey` it is also a keyboard's Passkey Entry responder (see [Optional features](#optional-features)).
+  public key failed, or lost its link, that central's Pairing Request gets Repeated Attempts (0x09) for a waiting
+  interval that outlives the link: 2 s after its first failure, doubled with each further one up to 60 s, halved by
+  each minute without one past the interval, and ended by a bond. The intervals are kept for the last 4 centrals that
+  failed, by identity address where the link layer resolved the central's address, otherwise by its address on the
+  air; every other central waits for one more interval, which the failures of centrals not in that table extend from
+  the second on. So a central that keeps failing never keeps another from pairing, while one that changes its address
+  at each attempt backs off as one central does, and all failed pairings together get about one try a minute for each
+  entry and one more (80 bytes of RAM; see `host::smp`). A pairing that ends before our public key went out used up no
+  key pair and starts no interval, so a central cannot lock others out of pairing with a cheap Pairing Failed. The
+  P-256 multiplications are jobs it hands out for a task of their own; the 30 s timer is a deadline the engine drives.
+  It is tested against a reference central built from the toolbox, octet for octet, with every refusal, failure and
+  the timeout. With the feature `passkey` it is also a keyboard's Passkey Entry responder (see
+  [Optional features](#optional-features)).
 - L2CAP (`host::l2cap`: the fixed channels, reassembly into one 72 octet buffer that is overwritten after each PDU, a dropped one
   too, as   are the engine's copy of the PDU and the run task's received fragment, fragmenting on demand), LE signalling
   (`host::signal`: the connection parameter update request and command rejects), with the feature `eatt` the credit
@@ -54,12 +59,13 @@ What it holds:
   Value Notifications, on the fixed channel and each enhanced bearer), and the GATT table (`host::gatt`: the `gatt!`
   macro, per-link CCCD state and the Database Hash of the specification, an AES-CMAC computed while the table is
   compiled; the table itself is the device's).
-- Our identity (`host::identity`: the address and identity resolving key derived from the device secret the way the MX
-  firmwares do), advertising (`host::adv`: the advertising data writer, the pairing and reconnect modes with their
-  phases, an optional directed first phase of a reconnection with the feature `directed-advertising`, high duty cycle,
-  or low duty cycle with `extended-advertising`, and their setup of the link layer's accept list, resolving list and
-  privacy) and the bond (`host::bond`: the record of the one central with its fixed 50 octet stored form; bits 5 to 7
-  of its flags hold the central's Client Supported Features bits 0 to 2).
+- Our identity (`host::identity`: the address and identity resolving key derived from the device secret and a variant, a
+  slot and a 32-bit generation, the way the MX firmwares do for every generation below 256), advertising (`host::adv`:
+  the advertising data writer, the pairing and reconnect modes with their phases, an optional directed first phase of a
+  reconnection with the feature `directed-advertising`, high duty cycle, or low duty cycle with `extended-advertising`,
+  and their setup of the link layer's accept list, resolving list and privacy) and the bond (`host::bond`: the record of
+  the one central with its fixed 53 octet stored form; bits 5 to 7 of its flags hold the central's Client Supported
+  Features bits 0 to 2, and the 50 octet form of version 1, with an 8-bit generation, still loads as the same bond).
 - The engine (`host::engine::Engine`): all of the host's protocol state for one link, without futures. It takes the
   link layer's events and fragments, the time and the results of the P-256 jobs, and gives the fragments to send (pulled
   one at a time, the connection parameter request leaving one place of the link layer's queue free), the calls of the
@@ -113,30 +119,44 @@ A table whose layout can change, as a firmware update may change it, declares th
 (0x2A05, indicate only, no value, open, with its client characteristic configuration) first in the GATT service, after
 only services whose layout never changes, so its handles never move; `gatt::Db::new` refuses it anywhere else. The
 host then keeps each bonded client's change-aware state (Core, Vol 3, Part G, 2.5.2.1) in its bond, as the first four
-octets of the Database Hash the client last learned (`Bond::layout`, stored in octets 46 to 49). Once a reconnection is
-encrypted with the bond's key and the bond keeps another layout than the table's, the client is change-unaware:
+octets of the Database Hash the client last learned (`Bond::layout`, stored in octets 49 to 52). A table with Service
+Changed and the Database Hash (0x2B2A) also declares the Client Supported Features (0x2B29, read and write, open,
+`gatt::Value::ClientFeatures`) in its GATT service, with or without the feature `eatt`: the specification asks such a
+server to serve Robust Caching, which the client asks for with bit 0 of them, and `Host::new` refuses the table
+without them. The client's features (bits 0 to 2 of the octet it writes) are kept for the link and in the bond, flags
+bits 5 to 7: a client may add bits but never clear one (Value Not Allowed, 0x13), a reconnection adds the bond's bits
+to those written before the encryption, and only a change makes a `ConnEvent::BondUpdated`, so BlueZ's write on every
+connection costs no flash write. Once a reconnection is encrypted with the bond's key and the bond keeps another
+layout than the table's, the client is change-unaware:
 
 - the Service Changed indication for handles 0x0001 to 0xFFFF goes out on the fixed channel as soon as the client
   enabled it, restored from the bond or written on the link, once per link, as Zephyr sends it on such a reconnection;
-- with `eatt`, a client that set Robust Caching gets Database Out Of Sync (0x12) for each request that names attribute
-  handles (Read, Read Blob, Read Multiple Variable Length, Write, Prepare Write, Read By Type but for includes,
+- a client that set Robust Caching gets Database Out Of Sync (0x12) for each request that names attribute handles
+  (Read, Read Blob, Write, with `eatt` Read Multiple Variable Length and Prepare Write, Read By Type but for includes,
   characteristic declarations or the whole range), and its Write Commands are ignored, as in Zephyr; discovery by
   group, Find Information and the Database Hash's read over the whole range, as BlueZ makes it, are served;
-- with `eatt`, a client that set Robust Caching gets no notification, which `Conn::notify` and `Conn::notify_multiple`
+- a client that set Robust Caching gets no notification, which `Conn::notify` and `Conn::notify_multiple`
   refuse with `NotifyError::ChangeUnaware`, as Zephyr's `bt_gatt_notify_cb` does; a client without Robust Caching is
   notified as before, as in Zephyr, since one that never enabled the indication would otherwise get none again.
 
 The client becomes change-aware when it confirms the indication, which counts for a client with Robust Caching only
-while no enhanced bearer is open, as in Zephyr, or, with Robust Caching, when it read the Database Hash or got the
-error on the fixed channel alone and then sends another request. The bond then records the table's
-layout and `ConnEvent::BondUpdated` hands it to the firmware to store. A bond made under a table without Service
+while no enhanced bearer is open, as in Zephyr, or, with Robust Caching, when it read the Database Hash or got the error
+on the fixed channel alone and then sends another request of any kind, as the specification has it (Zephyr counts
+only the requests it gates and Read By Type). Each bearer gives the error once, as the specification asks
+and Zephyr counts it for each channel; while an enhanced bearer is open, a later such request on a bearer that gave it
+is served and the client stays change-unaware until it read the hash. Zephyr answers that request with nothing, which
+leaves it to the 30 s transaction timeout; the bearer carries one request at a time, so it came after the client learned
+on that bearer that its cache is invalid. A bearer opened anew gives the error once again. The bond then records the
+table's layout and `ConnEvent::BondUpdated` hands it to the firmware to store. A bond made under a table without Service
 Changed is taken as change-unaware, its subscriptions moved to the places the new descriptor gives them
 (`Bond::for_table`). Its client never enabled the indication, which the table did not have, so the indication cannot
 tell it: only a client that reads the Database Hash on reconnection, as BlueZ does, finds the change and discovers
-again. A client that caches the table of a bonded device without reading the hash, as Windows and macOS may, keeps
-its old handles, and when adding Service Changed moved them, it has to pair again once. The indication tells any
-client that enabled it. There is no 30 s confirmation timer: without a confirmation the client stays change-unaware,
-and the next link sends the indication again.
+again. A client that caches the table of a bonded device without reading the hash, as Windows and macOS may, keeps its
+old handles, and when adding Service Changed moved them, it has to pair again once. The indication tells any client that
+enabled it. The indication is an ATT transaction, which the client's confirmation is to complete within 30 s
+(`ATT_TIMEOUT`); without one the transaction fails as in Zephyr: the fixed channel sends and takes no more ATT PDUs, the
+enhanced bearers serve on until the link ends with Remote User Terminated (0x13), and the client stays change-unaware,
+so the next link sends the indication again.
 
 ## Optional features
 
@@ -231,12 +251,11 @@ Each is off by default, so a device without it builds exactly as without the fea
   request. The setting is global: it also offers EATT to other devices of the computer. The table declares
   the Client Supported Features (0x2B29, read and write) and the Server Supported Features (0x2B3A, read) in its GATT
   service, each without encryption, with `gatt::Value::ClientFeatures` and `gatt::Value::ServerFeatures`; `Host::new`
-  refuses a table without them, and a table that declares them without the feature does not build. A firmware lists them
-  under `#[cfg(feature = "eatt")]` (the `gatt!` macro takes one `#[cfg]` on a `char` without descriptors), which changes
-  the table's hash, so BlueZ discovers it again once. The client's features (bits 0 to 2 of the octet it writes) are
-  kept for the link and in the bond, flags bits 5 to 7: a client may add bits but never clear one (Value Not Allowed,
-  0x13), a reconnection adds the bond's bits to those written before the encryption, and only a change makes a
-  `ConnEvent::BondUpdated`, so BlueZ's write on every connection costs no flash write. The server serves Read Multiple
+  refuses a table without them, and a table that declares the Server Supported Features without the feature does not
+  build. A firmware lists those under `#[cfg(feature = "eatt")]` (the `gatt!` macro takes one `#[cfg]` on a `char`
+  without descriptors), which changes the table's hash, so BlueZ discovers it again once; a table with Service Changed
+  declares the Client Supported Features in every build (see [Service Changed](#service-changed)), where they are kept
+  as described there. The server serves Read Multiple
   Variable Length (0x20), Prepare and Execute Write for one value of up to 22 octets (`att::PREPARE_MAX`; anything else
   gets Prepare Queue Full, 0x09), and `Conn::notify_multiple` sends a Multiple Handle Value Notification (0x23) of two
   values or more in one PDU of 23 octets to a client that set bit 2 of its features (`NotifyError::Unsupported`
@@ -326,10 +345,16 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   alone and completes when the central's procedure ends, with the update or with the reason it ended. Every packet
   from the central gets an answer, also one with a CRC error, and sets the anchor; a control PDU of the wrong length
   is answered as unknown, except while encryption starts or pauses (see below), when it ends the link. A central's
-  `LL_PHY_REQ` is answered with `LL_PHY_RSP` and our preferences also when it names no PHY this side has. As in
-  Zephyr, a PDU of the reserved LLID 0b00 is acknowledged and dropped, and so is any PDU without payload, whatever its
-  LLID: it carries no MIC on an encrypted link (Core, Vol 6, Part B, 2.4), uses no packet counter, and reaches neither
-  the host nor the control procedures, in every encryption phase.
+  `LL_PHY_REQ` is answered with `LL_PHY_RSP` and our preferences also when it names no PHY this side has. A central
+  that answers a procedure of ours with `LL_UNKNOWN_RSP` ends it with Unsupported Remote Feature (0x1A), reported
+  where the procedure reports, and is not asked for it again on the link: a later `Link::set_phy` or
+  `Link::read_remote_features` completes at once with 0x1A, `Link::request_params` returns `Error::UnsupportedRemote`,
+  and the data length is not offered again. Zephyr does the same for all but the feature exchange, which it asks for
+  again; a central without it on the link refuses it again, so it is not asked here. LE Ping is asked again when it is due, as the unknown response is an
+  authenticated packet too, and an unknown response to our `LL_VERSION_IND`, which every link layer has, ends the link
+  with LMP PDU Not Allowed (0x24). As in Zephyr, a PDU of the reserved LLID 0b00 is acknowledged and dropped, and so
+  is any PDU without payload, whatever its LLID: it carries no MIC on an encrypted link (Core, Vol 6, Part B, 2.4),
+  uses no packet counter, and reaches neither the host nor the control procedures, in every encryption phase.
 - **Link end:** a link whose central sends nothing in its first six connection intervals ends with Connection Failed
   to be Established (0x3E); the supervision timeout runs from the central's first packet on, also where it is shorter
   than those six intervals (Core, Vol 6, Part B, 4.5.2), and starts again at the instant of a connection update, with
@@ -348,8 +373,9 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
 - **Encryption:** AES-CCM. A central can refresh the key of an encrypted link: encryption pauses and starts again with
   the new key without a disconnection. From the central's `LL_ENC_REQ` or `LL_PAUSE_ENC_REQ` until the procedure has
   finished, for a first start as for a refresh and also while the host looks up the key, the central may send only the
-  procedure's next PDU, `LL_TERMINATE_IND`, or an `LL_REJECT_IND` or `LL_REJECT_EXT_IND` that rejects a procedure of
-  ours still running (Core, Vol 6, Part B, 5.1.3), which ends that procedure: any other PDU, data or control, ends the
+  procedure's next PDU, `LL_TERMINATE_IND`, or an `LL_REJECT_IND`, `LL_REJECT_EXT_IND` or `LL_UNKNOWN_RSP` that
+  refuses a procedure of ours still running (Core, Vol 6, Part B, 5.1.3), which ends that procedure as at any other
+  time, and nothing answers it: any other PDU, data or control, and one that names nothing of ours that runs, ends the
   link unanswered, with Connection Terminated due to MIC Failure (0x3D), as in Zephyr. An encrypted link has to carry
   a packet with a valid MIC at least every 30 s, or as long as the host sets: after three quarters of that time
   without one, the link layer pings the central at the next connection event it listens to anyway, so the ping breaks
@@ -360,7 +386,8 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   `Error::Gone` and has no effect on the next link.
 - **Connection parameter requests from the host** run one at a time: `Link::request_params` returns
   `Error::Disallowed` until the previous one reported its `Event::ParamsUpdated`, and `Error::UnsupportedRemote` for a
-  central without the connection parameters request procedure, for which the host sends the L2CAP request.
+  central without the connection parameters request procedure or one that answered it as unknown, for which the host
+  sends the L2CAP request.
 - **Data length extension** (feature `data-length`, nRF52 chips only): payloads of up to 251 octets each way instead of
   27. The link layer receives 251 octets from the start and tells a central that asks (LL_LENGTH_REQ). It sends longer
   packets once the host allows them for the link (`Link::set_data_length`) or for new links
@@ -406,7 +433,13 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   as a retransmission, and never sends the received packet back; within the interframe space nothing writes to the
   buffer the radio points at but that header byte. The nRF52 chips prepare the next PDU while their answer goes out,
   so an event carries several PDUs of ours; the nRF51 prepares between events only and sends one new PDU per event
-  until its timing is measured.
+  until its timing is measured. Within an event the turnaround after a packet is armed once the one before it
+  enabled the radio; one armed only after its packet had ended, by a CPU held up for about 130 µs, would never
+  enable the radio on the nRF52 chips, and on the nRF51, whose radio follows the shortcuts set at the END, the
+  turnaround after our answer would come after the shortcut to send had ramped up a second packet. So the link layer
+  checks the packet's END once it armed the turnaround: the turnaround after our answer then stops the radio and ends
+  the event as without more data, and the one to answer the central's packet ends it as after a packet not heard,
+  unanswered, which the central sends again.
 - **Host data before an event:** the next PDU is prepared before the link layer sleeps towards an event, and the sleep
   wakes on the host's signal, so data the host queues meanwhile is prepared again and goes out at that event while at
   least 500 µs remain. The sleep listens for the host only until the crystal starts, 300 µs plus the crystal's lead
@@ -568,8 +601,8 @@ So the multiplications run only where a pairing needs them:
 - The Diffie-Hellman key, once our public key and confirm value are queued; with Passkey Entry, while the user types.
 - A new key pair after a pairing that used ours ended without a bond (failed by either side, timed out or cut by the
   end of the link), while the engine is pairable, from 32 fresh octets of the RNG as for any key pair. The engine ends
-  a link whose pairing failed, so this runs while that link ends, and the next pairable call advertises at once (its
-  Pairing Request answered with Repeated Attempts until the waiting interval of the failure is over). Never
+  a link whose pairing failed, so this runs while that link ends, and the next pairable call advertises at once (the
+  failed central's Pairing Request answered with Repeated Attempts until its waiting interval is over). Never
   during a pairing; a pairing that starts before it is done waits for it.
 
 Nothing else is computed. A reconnection computes nothing, so a device that wakes from System OFF and reconnects gets
@@ -823,16 +856,17 @@ nrf-pac's build script with "Multiple nrfxx Cargo features enabled", as both chi
   from the start of `Connection::respond` to the packet pointer, and about 100 more from the wake-up at the END
   (emulated on an nRF51 firmware's release build). The 10 s report and the end of each link log its counters: `R retx (A
   with ack), K acked (D data), L late (La on ack), U unsent, answer max X us (ack Y us), F fallback, prepare max P us,
-  setup max S us`, where `late` counts answers in place only after the radio started sending, `unsent` on the nRF52
-  chips the answers with different PHYs per direction whose start from TIMER0 had passed once they were in place,
-  which are not sent, so that the central sends its packet again, `answer max` the time from the END
-  until the answer was in place, `retx with ack` the central's retransmissions that acknowledged ours, which also follow
-  late answers without an acknowledgement (`late` less `on ack`), as those sent our PDU with its previous flags, so that
-  only a count beyond those points to an answer the central did not take, such as an echo of its packet, `prepare max`
-  the time preparing and sealing the next PDU takes between events, and `setup max` the time from TIMER0's restart,
-  300 µs before the radio's start, until that start is programmed: a late crystal and the radio's setup. The first eight
-  events of a link log both headers of their first exchange, every control PDU of ours logs when it is sent and
-  acknowledged, and the radio's packet layout is logged once per link.
+  setup max S us`, where `late` counts answers in place only after the radio started sending, `unsent` the answers
+  not sent as their start had passed once armed, so that the central sends its packet again: on the nRF52 chips those
+  with different PHYs per direction whose start from TIMER0 had passed once they were in place, and on every chip
+  those to a packet within an event whose turnaround was armed only once that packet had ended, `answer max` the time
+  from the END until the answer was in place, `retx with ack` the central's retransmissions that acknowledged ours,
+  which also follow late answers without an acknowledgement (`late` less `on ack`), as those sent our PDU with its
+  previous flags, so that only a count beyond those points to an answer the central did not take, such as an echo of
+  its packet, `prepare max` the time preparing and sealing the next PDU takes between events, and `setup max` the
+  time from TIMER0's restart, 300 µs before the radio's start, until that start is programmed: a late crystal and the
+  radio's setup. The first eight events of a link log both headers of their first exchange, every control PDU of ours
+  logs when it is sent and acknowledged, and the radio's packet layout is logged once per link.
   On the nRF51 the answer sets the turnaround after it at once, as the radio's own turnaround follows the END of our
   answer, about 230 µs after the central's for an empty PDU, also when the answer is late.
   The advertiser points the radio at the scan response once a request's access address came and stops at once for
@@ -954,8 +988,12 @@ Everything that makes a device what it is lives in the device's own crate, typic
   reconnections skip that phase (`Mode::skips`); a new pairing directs again. The all-zero key that a central without
   one may send with its identity address counts as none, and its bond is stored. A bond keeps only an identity address
   (`pdu::IdentityAddress`): a central that pairs from a private address and sends no identity address gets no bond and
-  no `ConnEvent::Bonded`, its link staying encrypted with the pairing's key; a key refresh on that link finds no key and
-  ends it. In pairing mode a directed phase advertises undirected at 20 ms instead, for the same time (`Mode::directs`).
+  no `ConnEvent::Bonded`, its link staying encrypted with the pairing's key, unless an earlier pairing on that link made
+  the bond: that is the central's bond, whose identity the new key goes into. The link keeps that key, and whether its
+  pairing was authenticated, until it ends, as Zephyr's `conn->le.keys` does: a key refresh on that link gets the key
+  and keeps its security level. It is kept in no bond: without the central's identity the next link cannot be told to
+  be the same central's, and a bond would take the place of one that can. In pairing mode a directed phase advertises
+  undirected at 20 ms instead, for the same time (`Mode::directs`).
   With `extended-advertising` as well, which has no high duty cycle directed advertising, the directed phase is low duty
   cycle directed advertising instead: an `AUX_ADV_IND` with `TargetA` (the central's identity, or the resolvable private
   address made with its key, `RxAdd` set) every 20 ms plus the random advDelay, connectable only by that central (its

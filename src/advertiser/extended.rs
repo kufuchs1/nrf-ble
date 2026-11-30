@@ -830,6 +830,9 @@ fn listen(
     // until the radio is disabled.
     unsafe { radio.set_buffer(buffer) }
     radio.wait_switched();
+    // Armed before the access address of the `AUX_ADV_IND` is cleared, as in
+    // the legacy advertiser: a request that ended before the arming loses
+    // its address, and the listen times out with the radio stopped.
     radio.set_turnaround(Turnaround::Transmit);
     radio.clear_address();
     let sent = clock.end_time();

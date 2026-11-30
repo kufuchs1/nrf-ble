@@ -19,14 +19,33 @@ fn secret() -> DeviceSecret {
 
 #[test]
 fn variants_hold_a_slot_and_a_generation() {
-    let variant = Variant::new(2, 5);
-    assert_eq!(variant.bits(), 0x0502);
-    assert_eq!((variant.slot(), variant.generation()), (2, 5));
-    assert_eq!(Variant::from_bits(0x0502), variant);
-    assert_eq!(variant.block()[..3], [0x02, 0x05, 0x00]);
-    assert_eq!(variant.next_generation(), Variant::new(2, 6));
-    // The generation wraps and the slot stays.
-    assert_eq!(Variant::new(1, 255).next_generation(), Variant::new(1, 0));
+    let variant = Variant::new(2, 0x0403_0201);
+    assert_eq!(variant.to_bytes(), [0x02, 0x01, 0x02, 0x03, 0x04]);
+    assert_eq!((variant.slot(), variant.generation()), (2, 0x0403_0201));
+    assert_eq!(Variant::from_bytes([0x02, 0x01, 0x02, 0x03, 0x04]), variant);
+    assert_eq!(variant.block(), [0x02, 0x01, 0x02, 0x03, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(Variant::new(2, 5).next_generation(), Variant::new(2, 6));
+    // The generation goes on past 255, and wraps only after 2^32.
+    assert_eq!(Variant::new(1, 255).next_generation(), Variant::new(1, 256));
+    assert_eq!(Variant::new(1, u32::MAX).next_generation(), Variant::new(1, 0));
+}
+
+#[test]
+fn a_generation_below_256_encrypts_the_16_bit_variant_of_the_mx_firmwares() {
+    // Their variant: the slot in the low octet, the generation in the high
+    // one, least significant octet first, then zeros.
+    for (slot, generation) in [(0, 0), (0, 1), (2, 1), (2, 255)] {
+        let mx = [slot, generation, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(Variant::new(slot, u32::from(generation)).block(), mx);
+    }
+    // Past 255, the higher octets of the generation make other identities.
+    let secret = secret();
+    let low = Local::derive(&Software, &secret, Variant::new(0, 1));
+    for generation in [0x101, 0x1_0001, 0x100_0001] {
+        let high = Local::derive(&Software, &secret, Variant::new(0, generation));
+        assert_ne!(high.address(), low.address());
+        assert_ne!(high.irk(), low.irk());
+    }
 }
 
 #[test]
@@ -70,7 +89,8 @@ fn every_variant_gives_a_static_random_identity_of_its_own() {
     let mut seen = [([0; 6], [0; 16]); 64];
     for (index, entry) in seen.iter_mut().enumerate() {
         let number: u8 = index.strict_cast();
-        let identity = Local::derive(&Software, &secret, Variant::new(number.strict_rem(4), number.strict_div(4)));
+        let identity =
+            Local::derive(&Software, &secret, Variant::new(number.strict_rem(4), u32::from(number.strict_div(4))));
         assert_eq!(identity.address()[5] & 0xC0, 0xC0);
         assert_ne!(identity.irk(), [0; 16]);
         *entry = (identity.address(), identity.irk());

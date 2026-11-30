@@ -151,7 +151,13 @@ fn random_requests_get_answers_that_fit() {
                     let mtu = rng.pick(&[0_usize, 1, 22, 23, 64, 65, 66, 517, usize::MAX]);
                     let mut slot = [0_u8; 2 * ATT_MAX];
                     let enhanced = random_level(&mut rng);
-                    if let Some(len) = server.handle_on(Bearer::Enhanced { mtu }, &pdu, enhanced, &app, &mut slot) {
+                    if let Some(len) = server.handle_on(
+                        Bearer::Enhanced { bearer: BearerId::FIRST, mtu },
+                        &pdu,
+                        enhanced,
+                        &app,
+                        &mut slot,
+                    ) {
                         assert!(len <= mtu.clamp(MTU, ATT_MAX), "seed {seed}, request {pdu:02X?} on mtu {mtu}");
                     }
                 }

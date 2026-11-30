@@ -70,26 +70,44 @@
 //!
 //! A pairing that sent the central our public key and then failed, by
 //! either side or by its timer, or whose link ended, starts a waiting
-//! interval (Core specification, volume 3, part H, section 2.3.6), in which
-//! a Pairing Request gets Repeated Attempts (0x09): [`RETRY_WAIT`] (2 s)
-//! after the first failure, doubled with each further one up to
-//! [`RETRY_WAIT_MAX`] (60 s, from the sixth on). A failure [`RETRY_QUIET`]
-//! (60 s) or more after the end of the last interval waits 2 s again, and a
-//! bond ends the intervals. The state outlives the link, as the key pair
-//! slot does: the engine ends a link whose pairing failed, and the next
-//! attempt comes on a new one. It is global rather than by central, as a
-//! central that pairs from a resolvable private address has a new one at
-//! each attempt. Only such a pairing used up a key pair, two P-256
+//! interval for that central (Core specification, volume 3, part H, section
+//! 2.3.6), in which its Pairing Request gets Repeated Attempts (0x09):
+//! [`RETRY_WAIT`] (2 s) after its first failure, doubled with each further
+//! one up to [`RETRY_WAIT_MAX`] (60 s, from the sixth on). Each
+//! [`RETRY_QUIET`] (60 s) without a failure after the end of the interval
+//! halves the next one, down to 2 s, and a bond of the central ends its
+//! intervals. The state outlives the link, as the key pair slot does: the
+//! engine ends a link whose pairing failed, and the next attempt comes on a
+//! new one.
+//!
+//! The intervals are kept for the last [`OFFENDERS`] (4) centrals that
+//! failed, by the address the central claims: its identity address where the
+//! link layer resolved its resolvable private address, otherwise its address
+//! on the air. Every other central waits for one more interval, which the
+//! failures of centrals not in the table extend from the second one on: one
+//! central that keeps failing never keeps another from pairing, while a
+//! central that pairs from a new resolvable private address at each attempt
+//! is a new central each time, and backs off as one central does, to about
+//! one try a minute after seven failures. A full table gives the entry whose
+//! interval ended first to the next central that fails, and a central that
+//! enters it under that pressure starts at the interval of the others, or one
+//! doubling above that of the entry it takes while that entry is still held,
+//! so a new address never restarts a back-off. The table and that interval
+//! take 80 octets.
+//!
+//! Only a pairing that showed our public key used up a key pair, two P-256
 //! multiplications with its refill, or could tell a central guessing a
 //! passkey anything. A refused request is no attempt, nor is a pairing that
 //! ends before our public key went out: it neither starts nor extends an
-//! interval, so a central cannot cheaply lock every central out of pairing
-//! with a Pairing Failed right after our Pairing Response. A pairing cut by
-//! the end of its link after our public key counts, so a central that drops
-//! each link there backs off as one that fails does. So a user who mistyped a
-//! passkey pairs again after 2 s, about the time the central takes to start the
-//! next attempt, while a central guessing passkeys gets about one try a minute
-//! after six failures, and as few by waiting for the quiet time.
+//! interval, so a central cannot cheaply lock centrals out of pairing with a
+//! Pairing Failed right after our Pairing Response. A pairing cut by the end
+//! of its link after our public key counts, so a central that drops each link
+//! there backs off as one that fails does. So a user who mistyped a passkey
+//! pairs again after 2 s, about the time the central takes to start the next
+//! attempt, while a central guessing passkeys gets about one try a minute
+//! after six failures, and fewer by waiting for the quiet time; together, all
+//! the centrals that keep failing get about one try a minute for each entry
+//! of the table and one for the others.
 //!
 //! # The timer
 //!
@@ -210,6 +228,8 @@
 //! Security Request, sending Keypress Notifications and signing keys; without
 //! the feature `passkey`, Passkey Entry.
 
+/// Repeated Attempts: the waiting intervals after failed pairings.
+mod attempts;
 /// P-256: the key pair, the check of the central's public key and the
 /// Diffie-Hellman key.
 pub mod ecc;
@@ -226,6 +246,7 @@ use crate::{
     link::Info,
     pdu::{IdentityAddress, Peer, concat_into},
 };
+use attempts::Attempts;
 use core::{array::TryFromSliceError, fmt, mem};
 use ecc::{KEY_LEN, KeyError, KeyPair, PUBLIC_KEY_LEN, check_public_key};
 use embassy_time::{Duration, Instant};
@@ -263,17 +284,23 @@ pub const KEYPRESS_NOTIFICATION: u8 = 0x0E;
 pub const PDU_MAX: usize = 1_usize.strict_add(PUBLIC_KEY_LEN);
 /// The time a pairing has from the last PDU the security manager queued.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
-/// Repeated Attempts: the waiting interval after a failed pairing.
+/// Repeated Attempts: a central's waiting interval after its first failed
+/// pairing.
 ///
-/// A Pairing Request in it gets Pairing Failed with Repeated Attempts
-/// (0x09). It doubles with each further failure, up to [`RETRY_WAIT_MAX`].
+/// A Pairing Request of that central in it gets Pairing Failed with Repeated
+/// Attempts (0x09). It doubles with each further failure of the central, up
+/// to [`RETRY_WAIT_MAX`].
 pub const RETRY_WAIT: Duration = Duration::from_secs(2);
-/// The longest waiting interval of Repeated Attempts, reached after the
-/// sixth failure in a row.
+/// The longest waiting interval of Repeated Attempts, reached after a
+/// central's sixth failure in a row.
 pub const RETRY_WAIT_MAX: Duration = Duration::from_secs(60);
-/// The time without a failed pairing after the waiting interval from which
-/// the next failure waits [`RETRY_WAIT`] again.
+/// The time without a failed pairing after a central's waiting interval
+/// that halves its next one, down to [`RETRY_WAIT`].
 pub const RETRY_QUIET: Duration = Duration::from_secs(60);
+/// Repeated Attempts: the centrals whose waiting intervals are kept, the
+/// last ones whose pairing failed; every other central waits for one more
+/// interval, which the failures of such centrals extend.
+pub const OFFENDERS: usize = 4;
 /// The doublings of [`RETRY_WAIT`] that reach [`RETRY_WAIT_MAX`]: 2 s to
 /// 64 s, capped at 60 s.
 const RETRY_DOUBLINGS: u8 = 5;
@@ -493,6 +520,10 @@ pub struct Responder {
     /// Our own static random identity address, least significant octet
     /// first.
     address:        [u8; 6] = [0; 6],
+    /// Repeated Attempts: the waiting intervals of the centrals whose
+    /// pairings failed. Kept across links, as the next attempt comes on a
+    /// new one.
+    attempts:       Attempts = Attempts::new(),
     /// Whether the pairing under way is Passkey Entry.
     #[cfg(feature = "passkey")]
     authenticating: bool = false,
@@ -501,6 +532,10 @@ pub struct Responder {
     /// The central's `DHKey` check Ea, most significant octet first, until
     /// it is verified; then ours, Eb.
     check:          [u8; 16] = [0; 16],
+    /// The address the central claims, which its waiting interval of
+    /// Repeated Attempts is kept under: its identity address where the link
+    /// layer resolved its address on the air, otherwise that address.
+    claimant:       Peer = Peer::new([0; 6], false),
     /// Our confirm value Cb, most significant octet first.
     confirm:        [u8; 16] = [0; 16],
     /// When the pairing times out.
@@ -572,13 +607,6 @@ pub struct Responder {
     received:       u8 = 0,
     /// Our identity keys the pairing distributes: 0 or [`KEY_DIST_ID`].
     resp_dist:      u8 = 0,
-    /// Repeated Attempts: the failed pairings in a row, less one, up to
-    /// [`RETRY_DOUBLINGS`]: the doublings of the waiting interval.
-    /// Kept across links, as the next attempt comes on a new one.
-    retries:        u8 = 0,
-    /// Repeated Attempts: the end of the waiting interval after the last
-    /// failed pairing, until a pairing bonds. Kept across links.
-    retry:          Option<Instant> = None,
     /// The job being run, with its number.
     running:        Option<(Task, u8)> = None,
     /// What our side of pairing protects against.
@@ -848,6 +876,7 @@ impl Responder {
     pub fn connected(&mut self, info: &Info) {
         self.forget();
         self.central = info.peer;
+        self.claimant = info.identity.unwrap_or(info.peer);
         self.local = info.local;
     }
 
@@ -987,9 +1016,8 @@ impl Responder {
         // No refill after a bond: the link is in use, and the next pairing
         // needs pairable advertising again, which makes its key pair first.
         self.key_use = KeyUse::Unused;
-        // Nor any waiting for the next.
-        self.retry = None;
-        self.retries = 0;
+        // Nor any waiting for the central's next.
+        self.attempts.bonded(self.claimant);
         self.keys = LinkKeys::Bonded;
         self.end();
         Some(Outcome::Bonded(bonded))
@@ -1261,7 +1289,7 @@ impl Responder {
         if !self.pairable {
             return Err(Reason::PAIRING_NOT_SUPPORTED);
         }
-        if self.retry.is_some_and(|until| now < until) {
+        if !self.attempts.admits(self.claimant, now) {
             return Err(Reason::REPEATED_ATTEMPTS);
         }
         if io > IO_CAPABILITY_MAX || oob > 1 || !(KEY_SIZE_MIN..=KEY_SIZE).contains(&key_size) {
@@ -1518,19 +1546,11 @@ impl Responder {
             && !self.is_pairing()
     }
 
-    /// Starts the waiting interval of Repeated Attempts (Core specification,
-    /// volume 3, part H, section 2.3.6) for a pairing that failed at `now`:
-    /// [`RETRY_WAIT`], doubled for each failure in a row up to
-    /// [`RETRY_WAIT_MAX`]. A failure [`RETRY_QUIET`] or more after the end of
-    /// the last interval counts as the first again.
-    fn retry_later(&mut self, now: Instant) {
-        let quiet =
-            self.retry.is_none_or(|until| now.checked_duration_since(until).is_some_and(|since| since >= RETRY_QUIET));
-        self.retries = if quiet { 0 } else { self.retries.saturating_add(1).min(RETRY_DOUBLINGS) };
-        let ticks = RETRY_WAIT.as_ticks().checked_shl(u32::from(self.retries)).unwrap_or(u64::MAX);
-        let wait = Duration::from_ticks(ticks).min(RETRY_WAIT_MAX);
-        self.retry = Some(now.checked_add(wait).unwrap_or(Instant::MAX));
-    }
+    /// Starts or extends the central's waiting interval of Repeated
+    /// Attempts (Core specification, volume 3, part H, section 2.3.6) for a
+    /// pairing that failed at `now` (see [repeated
+    /// attempts](self#repeated-attempts)).
+    fn retry_later(&mut self, now: Instant) { self.attempts.failed(self.claimant, now); }
 
     /// Queues our confirm value of `round` of Passkey Entry, with a fresh
     /// nonce: `Cbi = f4(PKbx, PKax, Nbi, 0x80 | r_i)`.
