@@ -38,14 +38,19 @@ What it holds:
   key as a first pairing ends with the encryption; only an encryption with the pairing's own key ends it, so a refresh
   with the bond's key that the central started before our `DHKey` check leaves the pairing waiting until its 30 s
   timer ends the link, and gives no bond and no authenticated level. After a pairing that showed the central our
-  public key failed, or lost its link, a Pairing Request gets Repeated Attempts (0x09) for a waiting interval that
-  outlives the link: 2 s after the first failure, doubled with each further one up to 60 s, back to 2 s after 60 s
-  without one past the interval, and ended by a bond (see `host::smp`). A pairing that ends before our public key went
-  out used up no key pair and starts no interval, so a central cannot lock others out of pairing with a cheap Pairing
-  Failed. The P-256 multiplications are
-  jobs it hands out for a task of their own; the 30 s timer is a deadline the engine drives. It is tested against a
-  reference central built from the toolbox, octet for octet, with every refusal, failure and the timeout. With the
-  feature `passkey` it is also a keyboard's Passkey Entry responder (see [Optional features](#optional-features)).
+  public key failed, or lost its link, that central's Pairing Request gets Repeated Attempts (0x09) for a waiting
+  interval that outlives the link: 2 s after its first failure, doubled with each further one up to 60 s, halved by
+  each minute without one past the interval, and ended by a bond. The intervals are kept for the last 4 centrals that
+  failed, by identity address where the link layer resolved the central's address, otherwise by its address on the
+  air; every other central waits for one more interval, which the failures of centrals not in that table extend from
+  the second on. So a central that keeps failing never keeps another from pairing, while one that changes its address
+  at each attempt backs off as one central does, and all failed pairings together get about one try a minute for each
+  entry and one more (80 bytes of RAM; see `host::smp`). A pairing that ends before our public key went out used up no
+  key pair and starts no interval, so a central cannot lock others out of pairing with a cheap Pairing Failed. The
+  P-256 multiplications are jobs it hands out for a task of their own; the 30 s timer is a deadline the engine drives.
+  It is tested against a reference central built from the toolbox, octet for octet, with every refusal, failure and
+  the timeout. With the feature `passkey` it is also a keyboard's Passkey Entry responder (see
+  [Optional features](#optional-features)).
 - L2CAP (`host::l2cap`: the fixed channels, reassembly into one 72 octet buffer that is overwritten after each PDU, a dropped one
   too, as   are the engine's copy of the PDU and the run task's received fragment, fragmenting on demand), LE signalling
   (`host::signal`: the connection parameter update request and command rejects), with the feature `eatt` the credit
@@ -592,8 +597,8 @@ So the multiplications run only where a pairing needs them:
 - The Diffie-Hellman key, once our public key and confirm value are queued; with Passkey Entry, while the user types.
 - A new key pair after a pairing that used ours ended without a bond (failed by either side, timed out or cut by the
   end of the link), while the engine is pairable, from 32 fresh octets of the RNG as for any key pair. The engine ends
-  a link whose pairing failed, so this runs while that link ends, and the next pairable call advertises at once (its
-  Pairing Request answered with Repeated Attempts until the waiting interval of the failure is over). Never
+  a link whose pairing failed, so this runs while that link ends, and the next pairable call advertises at once (the
+  failed central's Pairing Request answered with Repeated Attempts until its waiting interval is over). Never
   during a pairing; a pairing that starts before it is done waits for it.
 
 Nothing else is computed. A reconnection computes nothing, so a device that wakes from System OFF and reconnects gets

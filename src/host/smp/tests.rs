@@ -829,7 +829,19 @@ fn show_public_key(responder: &mut Responder, device: &mut Device, central: &Cen
 /// and if it started, the public keys and the central's Pairing Failed at
 /// once.
 fn attempt(responder: &mut Responder, device: &mut Device, central: &Central, now: u64) -> Option<Outcome> {
-    responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
+    attempt_from(responder, device, central, &info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()), now)
+}
+
+/// [`attempt`] on a new link of `link`: from its address on the air, and
+/// its identity if the link layer resolved one.
+fn attempt_from(
+    responder: &mut Responder,
+    device: &mut Device,
+    central: &Central,
+    link: &Info,
+    now: u64,
+) -> Option<Outcome> {
+    responder.connected(link);
     let outcome = responder.receive(device, &central.request, false, at(now));
     let answer = out(responder, at(now)).0;
     if outcome == Some(Outcome::Started) {
@@ -857,14 +869,6 @@ fn a_request_within_the_waiting_interval_gets_repeated_attempts() {
         failed += wait;
         assert_eq!(attempt(&mut responder, &mut device, &central, failed), Some(Outcome::Started), "{wait}");
     }
-    // Quiet time after the interval: the next failure waits 2 s again.
-    let quiet = failed + 60_000 + 60_000;
-    assert_eq!(attempt(&mut responder, &mut device, &central, quiet), Some(Outcome::Started));
-    assert_eq!(attempt(&mut responder, &mut device, &central, quiet + 1_999), refused);
-    assert_eq!(attempt(&mut responder, &mut device, &central, quiet + 2_000), Some(Outcome::Started));
-    // A failure within the quiet time doubles.
-    assert_eq!(attempt(&mut responder, &mut device, &central, quiet + 5_999), refused);
-    assert_eq!(attempt(&mut responder, &mut device, &central, quiet + 6_000), Some(Outcome::Started));
     // The timer's end counts as a failure.
     responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
     assert_eq!(responder.receive(&mut device, &central.request, false, at(100_000_000)), Some(Outcome::Started));
@@ -895,7 +899,7 @@ fn a_pairing_that_ends_before_our_public_key_is_no_failed_attempt() {
             _ => responder.disconnected(at(0)),
         }
         assert!(!responder.is_pairing(), "end {end}");
-        assert_eq!(responder.retry, None, "end {end}");
+        assert!(responder.attempts.admits(Peer::new(CENTRAL_ADDRESS, false), at(40_000)), "end {end}");
         responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
         assert_eq!(
             responder.receive(&mut device, &central.request, false, at(40_001)),
@@ -913,13 +917,16 @@ fn a_pairing_that_ends_before_our_public_key_is_no_failed_attempt() {
 fn a_link_that_ends_after_our_public_key_counts_as_a_failed_attempt() {
     let (mut responder, mut device, central) = pairing_at(1);
     responder.disconnected(at(10));
-    assert_eq!(responder.retry, Some(at(2_010)));
+    let peer = Peer::new(CENTRAL_ADDRESS, false);
+    assert!(!responder.attempts.admits(peer, at(2_009)));
+    assert!(responder.attempts.admits(peer, at(2_010)));
     responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
     let refused = Some(Outcome::Refused(Reason::REPEATED_ATTEMPTS));
     assert_eq!(responder.receive(&mut device, &central.request, false, at(11)), refused);
     // Each such link doubles the wait, as a failure does.
     assert_eq!(attempt(&mut responder, &mut device, &central, 2_010), Some(Outcome::Started));
-    assert_eq!(responder.retry, Some(at(6_010)));
+    assert!(!responder.attempts.admits(peer, at(6_009)));
+    assert!(responder.attempts.admits(peer, at(6_010)));
 }
 
 #[test]
@@ -936,11 +943,14 @@ fn a_refused_request_and_a_cut_pairing_are_no_failed_attempts() {
 }
 
 #[test]
-fn a_bond_ends_the_waiting_intervals() {
+fn a_bond_ends_the_central_s_waiting_intervals() {
     let (mut responder, mut device, central) = pair_up_to_encryption(BOTH_WAYS);
-    // Earlier failures, the last interval over.
-    responder.retries = 4;
-    responder.retry = Some(at(START));
+    // Failures of the central, counted while it pairs, the last waiting 16 s.
+    let peer = Peer::new(CENTRAL_ADDRESS, false);
+    for _ in 0_u8..4 {
+        responder.attempts.failed(peer, at(START));
+    }
+    assert!(!responder.attempts.admits(peer, at(START + 90)));
     assert!(responder.ltk_request(0, [0; 8]).is_some());
     assert_eq!(responder.encryption_changed(true, at(START + 75)), None);
     out(&mut responder, at(START + 80));
@@ -949,12 +959,132 @@ fn a_bond_ends_the_waiting_intervals() {
     let mut address = [IDENTITY_ADDRESS_INFORMATION, 0x00, 0, 0, 0, 0, 0, 0];
     address[2..].copy_from_slice(&CENTRAL_IDENTITY);
     assert!(matches!(responder.receive(&mut device, &address, true, at(START + 90)), Some(Outcome::Bonded(_))));
-    assert_eq!((responder.retries, responder.retry), (0, None));
+    assert!(responder.attempts.admits(peer, at(START + 90)));
     // The next failure waits 2 s.
     responder.prepare_key_pair();
     run_jobs(&mut responder, &mut device);
     assert_eq!(attempt(&mut responder, &mut device, &central, 10_000), Some(Outcome::Started));
-    assert_eq!(responder.retry, Some(at(12_000)));
+    assert!(!responder.attempts.admits(peer, at(11_999)));
+    assert!(responder.attempts.admits(peer, at(12_000)));
+}
+
+/// The link of another central than the reference one, at `address`, a
+/// resolvable private address the link layer did not resolve.
+fn other_central(address: u8) -> Info { info(Peer::new([address, 0x22, 0x33, 0x44, 0x55, 0x66], true), local_rpa()) }
+
+/// The failures of one central (Core specification, volume 3, part H,
+/// section 2.3.6) keep only that central waiting: another one pairs while
+/// the first waits a minute between attempts.
+#[test]
+fn a_central_in_its_waiting_interval_keeps_no_other_from_pairing() {
+    let (mut responder, mut device, central) = pairing_at(1);
+    let refused = Some(Outcome::Refused(Reason::REPEATED_ATTEMPTS));
+    assert!(responder.receive(&mut device, &[PAIRING_FAILED, 0x04], false, at(0)).is_some());
+    for now in [2_000, 6_000, 14_000, 30_000, 62_000] {
+        assert_eq!(attempt(&mut responder, &mut device, &central, now), Some(Outcome::Started), "{now}");
+    }
+    // The reference central waits 60 s now, until 122 s; another central
+    // pairs at once, and right after its own failure the reference one is
+    // still refused.
+    assert_eq!(attempt(&mut responder, &mut device, &central, 62_001), refused);
+    assert_eq!(attempt_from(&mut responder, &mut device, &central, &other_central(1), 62_002), Some(Outcome::Started));
+    assert_eq!(attempt(&mut responder, &mut device, &central, 62_003), refused);
+    // A third central too, and the second waits 2 s after its own failure.
+    assert_eq!(attempt_from(&mut responder, &mut device, &central, &other_central(2), 62_004), Some(Outcome::Started));
+    assert_eq!(attempt_from(&mut responder, &mut device, &central, &other_central(1), 64_001), refused);
+    assert_eq!(attempt_from(&mut responder, &mut device, &central, &other_central(1), 64_002), Some(Outcome::Started));
+    assert_eq!(attempt(&mut responder, &mut device, &central, 121_999), refused);
+    assert_eq!(attempt(&mut responder, &mut device, &central, 122_000), Some(Outcome::Started));
+}
+
+/// A central that pairs from a new resolvable private address at each
+/// attempt is a new central each time, which the interval of the centrals
+/// not in the table holds back as one central's interval holds it back.
+#[test]
+fn a_central_that_changes_its_address_backs_off_as_one_central() {
+    let (mut responder, mut device, central) = pairing_at(1);
+    let refused = Some(Outcome::Refused(Reason::REPEATED_ATTEMPTS));
+    assert!(responder.receive(&mut device, &[PAIRING_FAILED, 0x04], false, at(0)).is_some());
+    // The first failure holds no other central back.
+    let mut failed = 0_u64;
+    let mut address = 0_u8;
+    for wait in [0, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
+        if wait > 0 {
+            address = address.strict_add(1);
+            let link = other_central(address);
+            assert_eq!(
+                attempt_from(&mut responder, &mut device, &central, &link, failed + wait - 1),
+                refused,
+                "{wait}"
+            );
+        }
+        failed += wait;
+        address = address.strict_add(1);
+        let link = other_central(address);
+        assert_eq!(
+            attempt_from(&mut responder, &mut device, &central, &link, failed),
+            Some(Outcome::Started),
+            "{wait}"
+        );
+    }
+    // A central that enters the table now waits as long: 60 s.
+    let last = other_central(address);
+    assert_eq!(attempt_from(&mut responder, &mut device, &central, &last, failed + 59_999), refused);
+    assert_eq!(attempt_from(&mut responder, &mut device, &central, &last, failed + 60_000), Some(Outcome::Started));
+}
+
+/// A central whose resolvable private address the link layer resolved is
+/// kept under its identity address: a new address of the same identity
+/// still waits, and one that resolves to another identity does not.
+#[test]
+fn a_resolved_central_waits_under_its_identity() {
+    let (mut responder, mut device, central) = pairing_at(1);
+    let refused = Some(Outcome::Refused(Reason::REPEATED_ATTEMPTS));
+    assert!(responder.receive(&mut device, &[PAIRING_FAILED, 0x04], false, at(0)).is_some());
+    let identity = Peer::new(CENTRAL_IDENTITY, false);
+    let resolved = |address, claimed| Info { identity: Some(claimed), ..other_central(address) };
+    assert_eq!(attempt_from(&mut responder, &mut device, &central, &resolved(1, identity), 0), Some(Outcome::Started));
+    assert_eq!(attempt_from(&mut responder, &mut device, &central, &resolved(2, identity), 1_999), refused);
+    assert_eq!(
+        attempt_from(&mut responder, &mut device, &central, &resolved(3, identity), 2_000),
+        Some(Outcome::Started)
+    );
+    // It waits 4 s now; another identity from the same address pairs.
+    let other = Peer::new([0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F], false);
+    assert_eq!(attempt_from(&mut responder, &mut device, &central, &resolved(3, other), 2_001), Some(Outcome::Started));
+    assert_eq!(attempt_from(&mut responder, &mut device, &central, &resolved(4, identity), 5_999), refused);
+    assert_eq!(
+        attempt_from(&mut responder, &mut device, &central, &resolved(4, identity), 6_000),
+        Some(Outcome::Started)
+    );
+}
+
+/// Each quiet minute after a central's interval halves its next one, down
+/// to 2 s, where the central is forgotten (Core specification, volume 3,
+/// part H, section 2.3.6: the waiting interval decreases exponentially when
+/// no new failed attempts come).
+#[test]
+fn a_central_s_waiting_interval_halves_with_each_quiet_minute() {
+    let (mut responder, mut device, central) = pairing_at(1);
+    let refused = Some(Outcome::Refused(Reason::REPEATED_ATTEMPTS));
+    assert!(responder.receive(&mut device, &[PAIRING_FAILED, 0x04], false, at(0)).is_some());
+    for now in [2_000, 6_000, 14_000, 30_000, 62_000] {
+        assert_eq!(attempt(&mut responder, &mut device, &central, now), Some(Outcome::Started), "{now}");
+    }
+    // 60 s from 62 s, then a quiet minute: halved to 32 s, the failure
+    // doubles it back to 60 s.
+    assert_eq!(attempt(&mut responder, &mut device, &central, 182_000), Some(Outcome::Started));
+    assert_eq!(attempt(&mut responder, &mut device, &central, 241_999), refused);
+    // Three quiet minutes: 60 s halved three times, doubled once, 16 s.
+    assert_eq!(attempt(&mut responder, &mut device, &central, 422_000), Some(Outcome::Started));
+    assert_eq!(attempt(&mut responder, &mut device, &central, 437_999), refused);
+    // Within its interval's end, a failure doubles: 32 s.
+    assert_eq!(attempt(&mut responder, &mut device, &central, 438_000), Some(Outcome::Started));
+    assert_eq!(attempt(&mut responder, &mut device, &central, 469_999), refused);
+    // Five quiet minutes forget the central: 2 s, as at its first failure.
+    assert_eq!(attempt(&mut responder, &mut device, &central, 770_000), Some(Outcome::Started));
+    assert_eq!(attempt(&mut responder, &mut device, &central, 771_999), refused);
+    assert_eq!(attempt(&mut responder, &mut device, &central, 772_000), Some(Outcome::Started));
 }
 
 #[test]
@@ -1749,4 +1879,75 @@ fn a_just_works_responder_with_the_feature_answers_as_without_it() {
     // The default security: the response and checks of Just Works.
     let (.., bond) = assert_some!(pair(BOTH_WAYS));
     assert!(!bond.authenticated);
+}
+
+/// The attempts a central gets in `minutes`, trying once a second with the
+/// first of `pool` addresses whose request is taken, and a new address when
+/// none is.
+fn attempts_in(minutes: u64, pool: u8) -> u64 {
+    let mut attempts = Attempts::new();
+    let mut taken = 0_u64;
+    let mut fresh = 0_u64;
+    for second in 0..minutes.strict_mul(60) {
+        let now = at(second.strict_mul(1_000));
+        let known = (0..pool).map(|n| Peer::new([n, 0, 0, 0, 0, 0x40], true)).find(|&peer| attempts.admits(peer, now));
+        let peer = known.unwrap_or_else(|| {
+            fresh = fresh.strict_add(1);
+            let octets = fresh.to_le_bytes();
+            Peer::new([octets[0], octets[1], octets[2], 1, 0, 0x40], true)
+        });
+        if attempts.admits(peer, now) {
+            attempts.failed(peer, now);
+            taken = taken.strict_add(1);
+        }
+    }
+    taken
+}
+
+/// However a central picks its addresses, the attempts it gets stay bounded
+/// by the intervals: about one a minute from new addresses, and about one a
+/// minute more for each entry of the table it fills.
+#[test]
+fn the_attempts_of_a_central_that_changes_its_address_stay_bounded() {
+    // New addresses only: six in the first minute, then one a minute.
+    assert_eq!(attempts_in(1, 0), 6);
+    assert!(attempts_in(60, 0) <= 66, "{}", attempts_in(60, 0));
+    // Addresses kept in the table too: one a minute for each entry more.
+    let entries = u64::try_from(OFFENDERS).unwrap_or(u64::MAX);
+    for pool in [1, 4, 16] {
+        let hour = attempts_in(60, pool);
+        let bound = entries.min(u64::from(pool)).strict_add(1).strict_mul(60).strict_add(entries.strict_mul(6));
+        assert!(hour <= bound, "pool {pool}: {hour} > {bound}");
+    }
+}
+
+/// A full table gives the entry whose interval ended first to the next
+/// central that fails; the central it held waits for the interval of the
+/// centrals not in the table from then on.
+#[test]
+fn a_full_table_gives_up_the_entry_whose_interval_ends_first() {
+    let mut attempts = Attempts::new();
+    let peer = |n| Peer::new([n, 0, 0, 0, 0, 0x40], true);
+    // 16 s from 0 s, 8 s from 1 s, 16 s from 2 s and from 3 s.
+    for (n, failures) in [(1_u8, 4_u8), (2, 3), (3, 3), (4, 2)] {
+        for _ in 0..failures {
+            attempts.failed(peer(n), at(u64::from(n).strict_sub(1).strict_mul(1_000)));
+        }
+    }
+    assert!(attempts.admits(peer(2), at(9_000)));
+    // A fifth central takes the entry of the second, whose interval ends
+    // first, and waits as the others do: 16 s, their fifth failure.
+    attempts.failed(peer(5), at(4_000));
+    for (n, until) in [(1_u8, 16_000_u64), (2, 20_000), (3, 18_000), (4, 19_000), (5, 20_000)] {
+        assert!(!attempts.admits(peer(n), at(until.strict_sub(1))), "central {n}");
+        assert!(attempts.admits(peer(n), at(until)), "central {n}");
+    }
+}
+
+/// The waiting intervals of Repeated Attempts take 16 octets for each
+/// central of the table and 16 for the others.
+#[test]
+fn the_waiting_intervals_take_80_octets() {
+    assert_eq!(size_of::<Attempts>(), 16_usize.strict_mul(OFFENDERS).strict_add(16));
+    assert_eq!(size_of::<Attempts>(), 80);
 }
