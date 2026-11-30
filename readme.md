@@ -471,8 +471,11 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   wakes on the host's signal, so data the host queues meanwhile is prepared again and goes out at that event while at
   least 500 µs remain. The sleep listens for the host only until the crystal starts, 300 µs plus the crystal's lead
   before the radio. On the nRF52 chips, what the host queued since is prepared once TIMER0 runs again, 300 µs before the
-  radio, while 200 µs remain (the preparation takes a few microseconds there, the radio's setup about as long): data
-  queued until TIMER0's restart goes out at the coming event, a limit the crystal's lead, 0.3 to 1.5 ms, closer to it.
+  radio, while 200 µs remain (a plain preparation takes a few microseconds there, the radio's setup about as long):
+  data queued until TIMER0's restart goes out at the coming event, a limit the crystal's lead, 0.3 to 1.5 ms, closer
+  to it. On an encrypted link the seal takes longer, about 190 µs for 27 octets of payload and about 1.1 ms for 251
+  at 2 Mbit/s; one that runs past the radio's start makes the start late, which counts as a missed event, and the PDU
+  goes out at the next.
   The same holds where TIMER0 kept running because the event follows the last one within 3 ms: the sleep then waits
   on a timer and the host's signal until 300 µs before the radio, and a wake too late for the 500 µs rule is prepared
   at that point instead of waiting a whole interval.
@@ -841,8 +844,8 @@ nrf-pac's build script with "Multiple nrfxx Cargo features enabled", as both chi
 - **Not available:** LE 2M (the link layer neither claims nor asks for it, answers a central's PHY request as unknown,
   refuses a `Link::set_phy` or `Link::set_default_phy` that names LE 2M or LE Coded with `Error::Unsupported`, and
   completes a `Link::set_phy` for LE 1M at once), the data length extension (the CCM encrypts 27 octets at most;
-  `data-length` does not build for the nRF51), the fast ramp-up, and +3 dBm: the power steps through -20, -16, -12,
-  -8, -4, 0 and +4 dBm.
+  `data-length` does not build for the nRF51), the fast ramp-up, and -40 dBm and +3 dBm: the power steps through -20,
+  -16, -12, -8, -4, 0 and +4 dBm.
 - **Turnarounds:** the radio's own interframe timing, with the shortcuts from the end of a packet over the disabled
   state to the next TXEN or RXEN, as Nordic's nRF51 SoftDevices and Zephyr do. `Radio::new` takes only `RADIO` and
   `RNG`; TIMER1, TIMER2 and the PPI channels 4 and 5 stay free. The link layer uses the programmable PPI channels 0, 1
@@ -906,9 +909,9 @@ nrf-pac's build script with "Multiple nrfxx Cargo features enabled", as both chi
   anything but a scan request, so a late scan request decision sends the scan response, never the request; such late
   decisions are logged. A scan response armed only once the request ended, or the radio's end armed only once the scan
   response ended, stops the radio, which cuts short a second scan response the shortcut to send started at that END;
-  such late turnarounds are logged too. The ramp-up time is still to be confirmed against the nRF51802 product specification. The
-  power control's 12 dB between stepping down and up assumes the nRF52832's RSSI accuracy; the nRF51's is coarser and
-  may make the power step back and forth (see `src/power_control.rs`).
+  such late turnarounds are logged too. The ramp-up time is still to be confirmed against the nRF51802 product
+  specification. The power control's 12 dB between stepping down and up assumes the nRF52832's RSSI accuracy; the
+  nRF51's is coarser and may make the power step back and forth (see `src/power_control.rs`).
 
 Embassy assumes 128 KB of flash on the nRF51, so its `Nvmc` cannot write the upper half of an nRF51802's 256 KB.
 

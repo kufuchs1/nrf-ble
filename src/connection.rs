@@ -280,18 +280,21 @@ const TRACE_EVENTS: u16 = 8;
 /// Control PDUs sent or acknowledged per event that the log shows.
 const TRACE_CONTROLS: usize = 4;
 /// Time preparing the next PDU again may take, copy and sealing included,
-/// after the host woke the sleep before an event, on top of [`SETUP_US`].
-/// The seal of a long PDU takes longer, up to about 1.1 ms on the nRF52
-/// chips: one that runs past the radio's setup makes the start late, which
+/// after the host woke the sleep before an event, on top of [`SETUP_US`]:
+/// enough for the seal of 27 octets of payload, about 190 us on the nRF52
+/// chips. The seal of a longer PDU takes longer, up to about 1.1 ms for 251
+/// octets: one that runs past the radio's setup makes the start late, which
 /// counts as a missed event, and the PDU goes out at the next.
 const PREPARE_AGAIN_US: Micros = Micros(200);
 /// Time that has to remain until the radio's start for preparing the next
 /// PDU once TIMER0 restarted for the event, where the chip does
-/// ([`chip::PREPARE_AFTER_RESTART`]): the preparation, 100 us, and the
-/// radio's setup after it, 100 us. TIMER0 restarts [`SETUP_US`] before the
-/// start, so a crystal that comes up more than about 100 us after the
-/// restart leaves the data for the next event. The seal of a long PDU takes
-/// longer, as [`PREPARE_AGAIN_US`] says, and then makes the start late.
+/// ([`chip::PREPARE_AFTER_RESTART`]): the preparation of a plain PDU,
+/// 100 us, and the radio's setup after it, 100 us. TIMER0 restarts
+/// [`SETUP_US`] before the start, so a crystal that comes up more than about
+/// 100 us after the restart leaves the data for the next event. Any seal
+/// takes longer than that share, about 190 us for 27 octets of payload and
+/// up to about 1.1 ms for 251 ([`PREPARE_AGAIN_US`]), and makes the start
+/// late once it runs past the radio's setup.
 const PREPARE_LATE_US: Micros = Micros(200);
 // A crystal up to 70 us late still leaves the time.
 const _: () =

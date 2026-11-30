@@ -104,7 +104,7 @@ pub const PAYLOAD_MAX: usize = 37;
 /// uses: the nRF51 has 16 programmable channels and no FORK.
 const FORK_OFFSET: usize = 8;
 /// Transmit power levels in dBm, lowest first: the radio's levels from
-/// -20 dBm up, without the +3 dBm of the nRF52832.
+/// -20 dBm up, without the -40 dBm and +3 dBm of the nRF52832.
 pub const LEVELS_DBM: [i8; 7] = [-20, -16, -12, -8, -4, 0, 4];
 /// Whether the radio has LE 2M.
 pub const PHY_2M: bool = false;

@@ -2250,9 +2250,11 @@ impl<'shared> Link<'shared> {
     }
 
     /// Asks for other PHYs on the link, as [`Self::set_default_phy`] takes
-    /// them. [`Event::PhyUpdated`] reports the outcome: Unsupported Remote
-    /// Feature (0x1A) at once with a central whose features name neither
-    /// LE 2M nor LE Coded, or that answered the procedure as unknown.
+    /// them. [`Event::PhyUpdated`] reports the outcome: on the nRF52 chips
+    /// Unsupported Remote Feature (0x1A) at once with a central whose
+    /// features name neither LE 2M nor LE Coded, or that answered the
+    /// procedure as unknown; on the nRF51, which has LE 1M alone, success at
+    /// once.
     ///
     /// # Errors
     ///

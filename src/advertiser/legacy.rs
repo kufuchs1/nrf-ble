@@ -261,10 +261,12 @@ fn on_channel(
         return None;
     }
     // The answer is armed before the access address of our packet is
-    // cleared: a request that ended before the arming, which would start no
-    // answer, stops the radio, and one that ends just after loses its address
-    // with ours, and the listen ends at its deadline with the radio stopped,
-    // as for a request not heard.
+    // cleared: a request that ended before the check after the arming, which
+    // would start no answer, stops the radio. One whose address came before
+    // the clearing but that ends after the check loses its address with
+    // ours, yet its END still starts the armed answer, which then sends the
+    // request back from `rx`; that takes a CPU held up for about 40 to 176
+    // us exactly here.
     if !turn_to_scan_response(radio) {
         return None;
     }
