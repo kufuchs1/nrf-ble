@@ -1460,6 +1460,19 @@ fn parameter_request(code: u8) -> [u8; 24] {
 }
 
 #[test]
+fn a_parameter_response_from_the_central_is_unknown() {
+    // Only a peripheral sends it: the central learns it is unknown, and the
+    // link goes on.
+    let mut link = encrypted();
+    link.handle_control(&parameter_request(OP_CONNECTION_PARAM_RSP), true);
+    assert_eq!(link.abort, None);
+    assert_eq!(
+        link.queue.front().copied().map(|queued| queued.data[..2] == [OP_UNKNOWN_RSP, OP_CONNECTION_PARAM_RSP]),
+        Some(true)
+    );
+}
+
+#[test]
 fn a_central_parameter_request_is_accepted_or_rejected_when_invalid() {
     let mut link = encrypted();
     link.handle_control(&parameter_request(OP_CONNECTION_PARAM_REQ), true);

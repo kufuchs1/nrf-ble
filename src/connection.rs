@@ -2155,7 +2155,7 @@ impl Connection {
             return;
         }
         match code {
-            OP_CONNECTION_UPDATE_IND | OP_CONNECTION_PARAM_REQ | OP_CONNECTION_PARAM_RSP => {
+            OP_CONNECTION_UPDATE_IND | OP_CONNECTION_PARAM_REQ => {
                 self.handle_parameters(code, params);
             },
             OP_CHANNEL_MAP_IND => {
@@ -2203,6 +2203,11 @@ impl Connection {
             OP_PING_REQ => self.enqueue(Llid::Control, &[OP_PING_RSP]),
             OP_PING_RSP => self.ping_request = None,
             OP_VERSION_IND | OP_PHY_RSP | OP_POWER_CONTROL_RSP | OP_POWER_CHANGE_IND => {},
+            // Among them `LL_CONNECTION_PARAM_RSP`, which a central never
+            // sends: it answers our request with `LL_CONNECTION_UPDATE_IND`
+            // or `LL_REJECT_EXT_IND` (Core, Vol 6, Part B, 5.1.7.2), and
+            // learns it is unknown as in Zephyr (`ull_llcp_remote.c`, which
+            // maps it to `PROC_UNKNOWN` for either role).
             _ => self.enqueue(Llid::Control, &[OP_UNKNOWN_RSP, code]),
         }
         info!("control {=u8:#04x}", code);
@@ -2296,11 +2301,6 @@ impl Connection {
                     self.param_update = Some(update);
                     self.remote_update = None;
                 }
-            },
-            OP_CONNECTION_PARAM_RSP => {
-                // Only a peripheral sends this PDU; a central answers our
-                // request with UPDATE_IND or REJECT_EXT_IND (Core 5.1.7.2).
-                self.abort = Some(ERROR_PDU_NOT_ALLOWED);
             },
             OP_CONNECTION_PARAM_REQ => {
                 if !valid_request(params) {
