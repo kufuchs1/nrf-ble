@@ -13,9 +13,13 @@ pub const ANOMALY_182: Option<(usize, u32)> = Some((0x4000_173C, 1_u32.strict_sh
 /// frequency can be off by more than 500 ppm after a calibration during
 /// which the CPU slept.
 pub const ANOMALY_192: Option<usize> = Some(0x4000_0C34);
-/// Transmit power levels in dBm, lowest first: the radio's levels from
-/// -20 dBm up.
-pub const LEVELS_DBM: [i8; 8] = [-20, -16, -12, -8, -4, 0, 3, 4];
+/// Transmit power levels in dBm, lowest first: every TXPOWER setting of the
+/// nRF52832 PAC, -40 dBm and -20 to +4 dBm, but for -30 dBm, which the PAC
+/// marks as deprecated and documents as -40 dBm. Zephyr's
+/// `hal_radio_tx_power_floor` and `hal_radio_tx_power_value` for this chip
+/// (`radio_nrf52832.h`) skip it too, and its `hal_radio_tx_power_min_get`
+/// gives -40 dBm.
+pub const LEVELS_DBM: [i8; 9] = [-40, -20, -16, -12, -8, -4, 0, 3, 4];
 
 /// No HFXO debounce register: the nRF52832's crystal reports its start
 /// after a time the chip fixes.
@@ -95,6 +99,7 @@ mod tests {
     #[test]
     fn every_level_is_a_txpower_setting_of_the_pac() {
         let settings = [
+            Txpower::Neg40dBm,
             Txpower::Neg20dBm,
             Txpower::Neg16dBm,
             Txpower::Neg12dBm,

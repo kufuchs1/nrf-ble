@@ -406,15 +406,15 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   encrypted link or not.
 - **LE power control:** a central can ask for another transmit power, learns of the link layer's own changes and how far
   it could lower its own power. The transmit power also follows the link on its own: the radio measures the signal of
-  every packet from the central and, taking the path as symmetric, lowers the power from 0 dBm in steps down to -20 dBm
-  (-40 dBm on the nRF52833) while the central would still hear the device well, and raises it again, up to the ceiling
-  (by way of +3 dBm on the nRF52832, and of +2 and +3 dBm on the nRF52833), when the signal weakens or the central does
-  not acknowledge a packet that went out in time; after that it waits 64 packets before stepping down. On the nRF52833
-  it steps down only to a level at which the central would still hear the device within the window, so the 20 dB
-  between -40 and -20 dBm do not make it step back and forth. The ceiling is +4 dBm, the highest level of the nRF52832
-  and the nRF51, and a central's requests stop at it too. Only the nRF52833 has `Link::set_max_tx_power`, which sets
-  another ceiling for the links that start afterwards, between 0 dBm and +8 dBm (see [nRF52833](#nrf52833)); on the
-  other chips the ceiling is fixed and costs nothing at run time.
+  every packet from the central and, taking the path as symmetric, lowers the power from 0 dBm in steps down to -40 dBm
+  on the nRF52 chips (-20 dBm on the nRF51) while the central would still hear the device well, and raises it again, up
+  to the ceiling (by way of +3 dBm on the nRF52832, and of +2 and +3 dBm on the nRF52833), when the signal weakens or
+  the central does not acknowledge a packet that went out in time; after that it waits 64 packets before stepping down.
+  On the nRF52 chips it steps down only to a level at which the central would still hear the device within the window,
+  so the 20 dB between -40 and -20 dBm do not make it step back and forth. The ceiling is +4 dBm, the highest level of
+  the nRF52832 and the nRF51, and a central's requests stop at it too. Only the nRF52833 has `Link::set_max_tx_power`,
+  which sets another ceiling for the links that start afterwards, between 0 dBm and +8 dBm (see [nRF52833](#nrf52833));
+  on the other chips the ceiling is fixed and costs nothing at run time.
   A power a central asked for is kept as a floor for 1024 received packets (about 8 s of traffic at 7.5 ms); then the
   link layer decides again and reports each change to a central that asked for reports. Some centrals ask for the
   maximum once and never again. Advertising always uses 0 dBm.
