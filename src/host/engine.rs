@@ -1148,7 +1148,14 @@ impl Engine {
                 self.response_sent(slot, now);
             },
             #[cfg(feature = "eatt")]
-            Source::Ecfc(signal) => self.ecfc.signal_sent(signal, now),
+            Source::Ecfc(signal) => {
+                // Our connection response opens the bearers it answers. The
+                // server sees them closed first, so that a bearer opened in
+                // the slot of one that gave Database Out Of Sync gives it
+                // again, also with no ATT PDU since the old one closed.
+                self.note_bearers();
+                self.ecfc.signal_sent(signal, now);
+            },
             Source::Indication => {
                 if let Some(link) = self.link.as_mut() {
                     link.service_changed = Indication::Sent;
@@ -1448,8 +1455,9 @@ impl Engine {
     }
 
     /// Tells the ATT server which enhanced bearers are open, before it takes
-    /// a PDU: Robust Caching counts Database Out Of Sync on each bearer once,
-    /// and on the fixed channel only while it is the only bearer.
+    /// a PDU and before a bearer opens: Robust Caching counts Database Out Of
+    /// Sync on each bearer once, and on the fixed channel only while it is
+    /// the only bearer.
     #[cfg(feature = "eatt")]
     fn note_bearers(&mut self) {
         for bearer in BearerId::all() {

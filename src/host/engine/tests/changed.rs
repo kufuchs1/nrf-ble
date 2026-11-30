@@ -324,6 +324,42 @@ fn with_a_bearer_open_each_bearer_gives_the_error_once_and_the_hash_ends_it() {
     assert!(assert_some!(sim.engine.bond()).layout_known(&DB));
 }
 
+/// A bearer that the client closes and opens again in the same slot, with
+/// no ATT PDU in between, gives Database Out Of Sync once more, as a new
+/// bearer does: the error went out on the old one only.
+#[cfg(feature = "eatt")]
+#[test]
+fn a_bearer_reopened_between_two_requests_gives_the_error_again() {
+    use super::sim::{Kernel, On, Sim};
+    let mut sim = Sim::reconnect(Engine::new(&DB, example::CONFIG), bond(false, 0x03, true), Kernel::linux());
+    sim.encrypt();
+    sim.kernel.connect_eatt(2);
+    sim.pump();
+    let old = assert_some!(sim.kernel.bearers().first().copied());
+    let [handle0, handle1] = BATTERY.handle().to_le_bytes();
+    let refused = vec![0x01, 0x0A, handle0, handle1, 0x12];
+    sim.kernel.request_on(On::Chan(old), &read_battery());
+    sim.pump();
+    let first = assert_some!(sim.kernel.responses.last());
+    assert_eq!((first.0, first.2.clone()), (On::Chan(old), refused.clone()));
+    // Closed and opened again by signalling alone: the new channel takes
+    // the free slot of the old one.
+    _ = sim.kernel.close(old);
+    sim.pump();
+    sim.kernel.connect_eatt(2);
+    sim.pump();
+    let new = assert_some!(sim.kernel.bearers().first().copied());
+    sim.kernel.request_on(On::Chan(new), &read_battery());
+    sim.pump();
+    let again = assert_some!(sim.kernel.responses.last());
+    assert_eq!((again.0, again.2.clone()), (On::Chan(new), refused));
+    sim.kernel.request_on(On::Chan(new), &read_battery());
+    sim.pump();
+    let served = assert_some!(sim.kernel.responses.last());
+    assert_eq!((served.0, served.2.clone()), (On::Chan(new), vec![0x0B, 90]));
+    assert!(!assert_some!(sim.engine.bond()).layout_known(&DB));
+}
+
 /// Without an enhanced bearer the confirmation makes a client with Robust
 /// Caching change-aware.
 #[test]
