@@ -340,7 +340,9 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
 - **Connections:** as peripheral, with channel selection algorithm 1 or 2, as the central chooses. It answers the LL
   control procedures a central starts. A host that called `Link::set_host_decides_params` decides on the parameters a central
   asks for (`Event::ParamsRequested`, `Link::reply_params`), and has them rejected if it does not answer in 30 s;
-  otherwise the link layer accepts any valid parameters. Our own procedures wait until the central's update arrives. A
+  otherwise the link layer accepts any valid parameters. Invalid ones, among them a preferred periodicity above the
+  maximum interval, are rejected with Invalid LL Parameters (0x1E) before the host sees them, as in Zephyr's
+  `cu_check_conn_parameters`. Our own procedures wait until the central's update arrives. A
   `Link::request_params` the host makes while it answers is part of that answer: it leaves an own request of the host
   alone and completes when the central's procedure ends, with the update or with the reason it ended. Every packet
   from the central gets an answer, also one with a CRC error, and sets the anchor; a control PDU of the wrong length

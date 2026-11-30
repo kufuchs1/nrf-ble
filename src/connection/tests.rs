@@ -1498,6 +1498,27 @@ fn a_central_parameter_request_is_accepted_or_rejected_when_invalid() {
 }
 
 #[test]
+fn a_central_parameter_request_with_a_periodicity_beyond_its_range_is_rejected() {
+    // Interval_Max is 24: a periodicity of 24 is allowed, 25 is not.
+    let mut request = parameter_request(OP_CONNECTION_PARAM_REQ);
+    request[9] = 24;
+    let mut link = encrypted();
+    link.handle_control(&request, true);
+    assert!(link.remote_request.is_some());
+    request[9] = 25;
+    link = encrypted();
+    link.handle_control(&request, true);
+    assert!(link.remote_request.is_none());
+    assert_eq!(
+        link.queue
+            .front()
+            .copied()
+            .map(|queued| queued.data[..3] == [OP_REJECT_EXT_IND, OP_CONNECTION_PARAM_REQ, ERROR_INVALID_PARAMETERS]),
+        Some(true)
+    );
+}
+
+#[test]
 fn the_host_asks_for_parameters_only_after_features_and_phy_and_learns_a_refusal() {
     let shared = Shared::new();
     let mut link = encrypted();

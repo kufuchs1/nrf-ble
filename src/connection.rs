@@ -4054,9 +4054,13 @@ const fn is_ping(opcode: u8) -> bool { matches!(opcode, OP_PING_REQ | OP_PING_RS
 const fn limit_flags(level: usize, top: usize) -> u8 { u8::from(level == 0) | u8::from(level >= top).wrapping_shl(1) }
 
 /// Whether a connection parameter request or response has parameters within
-/// the specification: an interval range, latency and supervision timeout.
+/// the specification: an interval range, latency, supervision timeout and a
+/// preferred periodicity no greater than the range's maximum (Core, Vol 6,
+/// Part B, 2.4.2.16), as Zephyr's `cu_check_conn_parameters`
+/// (`ull_llcp_conn_upd.c`) checks.
 const fn valid_request(params: &[u8]) -> bool {
-    let Some([min0, min1, max0, max1, latency0, latency1, timeout0, timeout1]) = field::<8>(params, 0) else {
+    let Some([min0, min1, max0, max1, latency0, latency1, timeout0, timeout1, periodicity]) = field::<9>(params, 0)
+    else {
         return false;
     };
     let min = u16::from_le_bytes([min0, min1]);
@@ -4064,6 +4068,7 @@ const fn valid_request(params: &[u8]) -> bool {
     let latency = u16::from_le_bytes([latency0, latency1]);
     let timeout = u16::from_le_bytes([timeout0, timeout1]);
     min <= max
+        && u16::from_le_bytes([periodicity, 0]) <= max
         && ParamCheck { interval: min, latency, timeout, win_offset: 0, win_size: 1 }.is_valid()
         && ParamCheck { interval: max, latency, timeout, win_offset: 0, win_size: 1 }.is_valid()
 }
