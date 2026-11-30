@@ -2514,6 +2514,32 @@ fn the_data_length_on_le_coded_follows_the_coded_time_on_the_air() {
     assert_eq!(link.tx_payload_max(), 251);
 }
 
+/// A link that starts on LE Coded starts with its initial effective times,
+/// 2704 us each way (Core, Vol 6, Part B, 4.5.10): no change the host
+/// learns of, as with Zephyr's `ull_dle_init`.
+#[test]
+#[cfg(feature = "coded-phy")]
+fn a_link_started_on_le_coded_reports_no_data_length_change() {
+    let shared = Shared::with_all_events();
+    shared.set_connected(true);
+    let setup = Setup { phy: Phy::CodedS8, window_delay_us: 3750 };
+    let mut link = critical_section::with(|_| Connection::new(&REQUEST, 100, setup));
+    assert_eq!(link.length.effective(), [27, 2704, 27, 2704]);
+    link.drive_length(&shared);
+    assert!(link.notifications.iter().all(Option::is_none));
+    assert_eq!(queued(&shared), 0);
+    // So with the host's suggested length, as the controller sets it.
+    link.set_suggested_length(LENGTH_MAX);
+    link.drive_length(&shared);
+    assert!(link.notifications.iter().all(Option::is_none));
+    assert_eq!(queued(&shared), 0);
+    // A later change is reported: with the data length extension the
+    // central may send longer, beyond 27 octets in 2704 us.
+    link.length.take_peer(&[251, 0, 0x90, 0x42, 251, 0, 0x90, 0x42]);
+    link.drive_length(&shared);
+    assert_eq!(queued(&shared), usize::from(cfg!(feature = "data-length")));
+}
+
 /// While a PHY procedure may move this side's transmissions to LE Coded,
 /// the PDUs it prepares fit the effective time there as well, 2704 us, 27
 /// octets with a MIC with S=8: one still unacknowledged at the instant goes

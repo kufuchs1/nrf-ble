@@ -2636,7 +2636,13 @@ impl Connection {
             #[cfg(not(feature = "coded-phy"))]
             length: DataLength::new(LENGTH_DEFAULT),
             #[cfg(feature = "coded-phy")]
-            length: DataLength { time_floor: [time_floor(setup.phy); 2], ..DataLength::new(LENGTH_DEFAULT) },
+            length: {
+                let mut length =
+                    DataLength { time_floor: [time_floor(setup.phy); 2], ..DataLength::new(LENGTH_DEFAULT) };
+                // The initial effective times of the PHY are no change.
+                length.reported = length.effective();
+                length
+            },
             notifications: [None; RETAINED_EVENTS],
             anchor: ended,
             announced_power: [DEFAULT_LEVEL; POWER_PHYS],
@@ -3512,9 +3518,13 @@ impl Connection {
         #[cfg(feature = "coded-phy")]
         let floor = self.length.time_floor;
         self.length = DataLength::new(length);
+        // On LE Coded the initial effective times are 2704 us (Core, Vol 6,
+        // Part B, 4.5.10): no change to report, as Zephyr's `ull_dle_init`
+        // discards whether its first `ull_dle_update_eff` changed anything.
         #[cfg(feature = "coded-phy")]
         {
             self.length.time_floor = floor;
+            self.length.reported = self.length.effective();
         }
     }
 

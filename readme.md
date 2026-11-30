@@ -779,7 +779,8 @@ the specification's, not measured with this crate.
   their event are encrypted at 2 Mbit/s. `radio::Ppi::new` takes `PPI_CH18` as its fifth token, and
   `nrf_ble::PPI_CHANNELS` holds channel 18.
 - **Data length:** on LE Coded each direction's effective time is at least 2704 µs, 27 octets with a MIC with S=8
-  (Core, Vol 6, Part B, 4.5.10), the link layer announces the time of its longest reception with S=8, and with
+  (Core, Vol 6, Part B, 4.5.10); a link that starts on LE Coded starts with these times and reports no
+  `Event::DataLength` for them, as Zephyr's `ull_dle_init`. The link layer announces the time of its longest reception with S=8, and with
   `data-length` `link::LENGTH_MAX` allows 17040 µs, 251 octets with S=8. On LE 1M and LE 2M the effective time has
   only the least of 328 µs, as in 4.5.10 and in Zephyr: with a central that announces 17040 µs it is 17040 µs, more
   than the 2120 µs that 251 octets take there, and the octets bound the packets. From an `LL_PHY_RSP` or `LL_PHY_REQ`
