@@ -299,8 +299,10 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
 - **Events:** `Link::next(&mut acl)` returns `Rx::Event` and `Rx::Acl`, which leaves the fragment in `acl`. The event
   queue holds 6 events of 12 bytes, as the thread executor stalls for about 3 s during a P-256 multiplication; the
   connection keeps 3 more until there is room.
-  `Event::Connected` comes before the first received fragment of its link and `Event::Disconnected` after its last;
-  events and fragments are not otherwise in one order.
+  `Event::Connected` comes before the first received fragment of its link and `Event::Disconnected` after its last,
+  and after every event the connection kept back for want of room, among them `Event::Encryption` and the
+  `Event::ParamsUpdated` that ends a parameter request of the host's; events and fragments are not otherwise in one
+  order.
 - **Received data:** each `AclIn` carries an `encrypted` flag, set when the link layer received the PDU, so a security
   check does not depend on when the host learns of the encryption.
 - **Sending:** `try_send` and `send` queue one fragment of up to 27 octets (251 with `data-length`), `tx_room` gives

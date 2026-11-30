@@ -331,7 +331,7 @@ where
 }
 
 #[test]
-fn a_held_encryption_change_reaches_the_host_before_the_end_of_the_link() {
+fn held_outcomes_reach_the_host_before_the_end_of_the_link() {
     let lengths = Event::DataLength([27, 328, 27, 328]);
     let encrypted = Event::Encryption { on: true, refresh: false, status: 0 };
     let empty = Shared::new();
@@ -342,6 +342,18 @@ fn a_held_encryption_change_reaches_the_host_before_the_end_of_the_link() {
     assert!(link.encryption_change.is_none());
     assert_eq!(empty.take_event(), Some(lengths));
     assert_eq!(empty.take_event(), Some(encrypted));
+    assert_eq!(empty.take_event(), None);
+
+    // So does the outcome of the host's own parameter request that waited
+    // for room, after the parameter updates owed to it.
+    let mut asked = connection();
+    asked.param_status = Some(ERROR_UNSUPPORTED_FEATURE);
+    asked.updates_owed = (1, STATUS_SUCCESS, asked.current_params());
+    assert_eq!(poll_once(pin!(asked.flush_after_disconnect(&empty))), Some(true));
+    assert!(asked.param_status.is_none());
+    let params = asked.current_params();
+    assert_eq!(empty.take_event(), Some(Event::ParamsUpdated { params, status: STATUS_SUCCESS }));
+    assert_eq!(empty.take_event(), Some(Event::ParamsUpdated { params, status: ERROR_UNSUPPORTED_FEATURE }));
     assert_eq!(empty.take_event(), None);
 
     // With the queue full the flush waits for room, and the change still
