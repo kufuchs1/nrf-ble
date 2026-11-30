@@ -496,7 +496,13 @@ impl<'peripherals> Radio<'peripherals> {
         if REGS.state().read().state() != State::Disabled {
             REGS.events_disabled().write_value(0);
             REGS.tasks_disable().write_value(1);
-            Self::sleep_on(|w| w.set_disabled(true), || self.is_disabled());
+            // By the state as well: a radio that became disabled on its own,
+            // through the END to DISABLE shortcut, between the state's read
+            // and the event's clearing raises no second DISABLED.
+            Self::sleep_on(
+                |w| w.set_disabled(true),
+                || self.is_disabled() || REGS.state().read().state() == State::Disabled,
+            );
         }
         REGS.events_disabled().write_value(0);
         // Not in `wait_disabled` or `wait_stopped`: on the nRF52 chips a
