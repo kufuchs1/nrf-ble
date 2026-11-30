@@ -205,7 +205,8 @@ Each is off by default, so a device without it builds exactly as without the fea
   `AuxPtr` names the same 30 us unit; a packet whose start is too close when the radio is armed is skipped and
   counted, and so is a request decided late: its answer in place only after the radio started sending it, or its check
   ended only after the answer did, when a refusal no longer stops it (342 us after the request on LE 1M, 250 us on LE
-  2M; both counters in the log with `defmt`, with a timing sample every 1024th event). The answer's `TargetA` is the
+  2M; both counters in the log with `defmt`, with a timing sample every 1024th event); on the nRF51 the radio then
+  stops, which cuts short a second answer its shortcut to send started after the first. The answer's `TargetA` is the
   request's `InitA` also for a central in device privacy mode that sends its identity address, against a
   recommendation of the specification, as initiators take no other. With the feature the link layer sets bit 12 (LE
   Extended Advertising) of its features. No legacy advertising is compiled in. With `directed-advertising`, a directed

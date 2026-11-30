@@ -1,5 +1,6 @@
 //! Tests of extended advertising: the timing plan, the data limits, the
-//! renewal of the advertising set and the PDUs of the settings.
+//! renewal of the advertising set, the PDUs of the settings and the end of
+//! the nRF51's answer to a request.
 
 use super::*;
 #[cfg(feature = "directed-advertising")]
@@ -8,6 +9,7 @@ use crate::{
     advertiser::tests::{CENTRAL, directed},
     chip::ADV_MAXLEN,
     pdu::Adi,
+    radio::tests::{EMPTY_US, Exchange as _, Shortcuts, T_IFS_US},
 };
 
 /// Our address: a static random one.
@@ -572,4 +574,26 @@ fn the_listens_are_logged_after_an_address_or_every_128() {
     assert_eq!(counters.listens_logged, (LISTENS_LOGGED_EVERY.strict_add(1), 1));
     assert_eq!(counters.listens.address_us, None);
     assert_eq!(counters.listens.started, LISTENS_LOGGED_EVERY.strict_add(1));
+}
+
+/// On the nRF51's shortcuts, the shortcut to send disarmed in time sends one
+/// `AUX_CONNECT_RSP`; disarmed only once that answer ended, the second answer
+/// the shortcut started at its DISABLED is stopped before it goes out. The
+/// stand-in's central takes the initiator's part: its first packet is the
+/// request.
+#[test]
+fn an_answer_disarmed_only_after_it_ended_is_not_sent_again() {
+    let mut in_time = Shortcuts::new(&[]);
+    in_time.wait_end();
+    end_with_answer(&mut in_time);
+    in_time.run_to(in_time.now().strict_add(1000));
+    assert!(!in_time.hung() && in_time.stopped().is_none());
+    assert_eq!(in_time.packets(), (1, 1));
+    let past_end = [(T_IFS_US.strict_add(EMPTY_US).strict_add(20), 0)];
+    let mut ended = Shortcuts::new(&past_end);
+    ended.wait_end();
+    end_with_answer(&mut ended);
+    ended.run_to(ended.now().strict_add(1000));
+    assert!(ended.stopped().is_some());
+    assert_eq!(ended.packets(), (1, 1), "a second AUX_CONNECT_RSP went out");
 }

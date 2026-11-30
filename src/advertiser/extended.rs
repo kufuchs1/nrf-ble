@@ -61,7 +61,7 @@ use crate::{
         ext_primary,
         retarget,
     },
-    radio::{self, Buffer, Phy, Radio, Turnaround},
+    radio::{self, Buffer, Phy, Radio, Switching, Turnaround},
 };
 use core::{
     array,
@@ -771,8 +771,9 @@ pub(crate) fn event(
 /// Those whose `AUX_CONNECT_RSP` was pointed at only after the radio had
 /// started sending, refused as the answer it sent may name nobody, and
 /// those whose check ended only after the answer had, past
-/// [`decision_budget_us`], when a refusal no longer stops it and an
-/// accepted request's answer may have gone out twice. A refusal that stops an
+/// [`decision_budget_us`], when a refusal no longer stops it: on the nRF51
+/// the shortcut to send may then have started a second answer, which the
+/// radio's stop cuts short. A refusal that stops an
 /// answer under way within the budget, of a central the filter policy or the
 /// directed target refuses, is no timing failure and not counted. On LE
 /// Coded, whose answer is armed once the request ended, also those whose
@@ -887,11 +888,7 @@ fn listen(
     let late = radio.tx_started();
     listens.rssi_heard = radio.rssi();
     if radio::TURNAROUND_IN_ANSWER {
-        // The nRF51's DISABLED to TXEN shortcut started the answer a few
-        // microseconds after the request's END. Disarmed now, it cannot
-        // send the answer again once it ended, however long the check takes.
-        radio.wait_switched();
-        radio.set_turnaround(Turnaround::None);
+        end_with_answer(radio);
     }
     let request = (!late).then(|| accepted_request(settings, &buffer.0)).flatten();
     // Late: the answer was pointed at after it started, or it ended before
@@ -916,9 +913,28 @@ fn listen(
         radio.set_turnaround(Turnaround::None);
     }
     // By the radio's state: the answer may have ended, and its events been
-    // cleared by `wait_switched`, before.
+    // cleared by `wait_switched`, before, or been stopped by
+    // `end_with_answer` once it ended.
     radio.wait_stopped();
     request.map(|accepted| (accepted, end))
+}
+
+/// Disarms the nRF51's DISABLED to TXEN shortcut once it started the
+/// `AUX_CONNECT_RSP`, a few microseconds after the request's END, before the
+/// check of the request.
+///
+/// Disarmed before the answer ended, the shortcut cannot send it again,
+/// however long the check takes. Disarmed only after, by a CPU held up past
+/// the answer, it has ramped up a second answer at the first one's DISABLED:
+/// the radio is stopped, which cuts that one short
+/// ([`radio::arm_after_answer`]), and an accepted request stands, as the first
+/// answer went out whole. The check counts it in [`late_connect_decisions`] by
+/// the answer's END.
+fn end_with_answer<Switch>(radio: &mut Switch)
+where
+    Switch: Switching,
+{
+    radio::arm_after_answer(radio, Turnaround::None);
 }
 
 /// Listens for an `AUX_CONNECT_REQ` after the `AUX_ADV_IND` on LE Coded with
