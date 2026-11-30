@@ -883,6 +883,7 @@ pub struct Connection {
     /// Security notification retained until the host event queue has room:
     /// the status, whether the link is encrypted, and the kind of start it
     /// reports, taken when the start ended ([`Self::change_encryption`]).
+    /// The next start's key request waits for it.
     encryption_change:      Option<(u8, bool, Procedure)>,
     /// Deadline for accepting the first packet of a new connection.
     establishment_deadline: Option<At>,
@@ -1329,15 +1330,11 @@ impl Connection {
     /// the link encrypted if `on`, as the start the encryption state names
     /// reports it: a first start or a key refresh. The kind is kept with the
     /// change, as the central may pause and start again before the host has
-    /// room for the event. A first start the host has yet to learn of stays
-    /// one when a later start overwrites it, so that the host learns that
-    /// the link is encrypted at all.
+    /// room for the event. No other change is retained then: a start ends
+    /// only with the host's key answer, and the key request waits until the
+    /// previous change reached the host ([`Self::drive_encryption`]).
     const fn change_encryption(&mut self, status: u8, on: bool) {
-        let procedure = match self.encryption_change {
-            Some((_, _, Procedure::First)) => Procedure::First,
-            Some((_, _, Procedure::Refresh)) | None => self.encryption.procedure,
-        };
-        self.encryption_change = Some((status, on, procedure));
+        self.encryption_change = Some((status, on, self.encryption.procedure));
     }
 
     /// Keeps authenticated packets coming (LE Ping): pings the central once
@@ -1617,9 +1614,13 @@ impl Connection {
         if !requested {
             // The request reaches the host after the events retained before
             // it, the link's start first: a host without the link would
-            // drop it and leave the central waiting for its key.
+            // drop it and leave the central waiting for its key. So does the
+            // outcome of the previous encryption procedure, which this one
+            // then cannot replace either, as it cannot end without the key:
+            // Zephyr queues a notification of its own for each (`rp_enc_ntf`
+            // in `ull_llcp_enc.c`). The procedure timeout bounds the wait.
             self.flush_notifications(shared);
-            if self.notifications[0].is_some() {
+            if self.notifications[0].is_some() || !self.flush_encryption_change(shared) {
                 return;
             }
             if shared.request_ltk(lookup.rand, lookup.ediv) {
@@ -2145,6 +2146,19 @@ impl Connection {
                 return false;
             }
             self.updates_owed.0 = owed.saturating_sub(1);
+        }
+        true
+    }
+
+    /// Pushes the retained outcome of an encryption procedure once the host
+    /// has room for it. Returns whether none is left.
+    fn flush_encryption_change(&mut self, shared: &Shared) -> bool {
+        if let Some((status, enabled, procedure)) = self.encryption_change {
+            let event = Event::Encryption { on: enabled, refresh: procedure == Procedure::Refresh, status };
+            if !shared.try_push_event(event) {
+                return false;
+            }
+            self.encryption_change = None;
         }
         true
     }
@@ -3073,12 +3087,7 @@ impl Connection {
             }
             crypto::wipe(&mut packet.bytes);
         }
-        if let Some((status, enabled, procedure)) = self.encryption_change {
-            let event = Event::Encryption { on: enabled, refresh: procedure == Procedure::Refresh, status };
-            if shared.try_push_event(event) {
-                self.encryption_change = None;
-            }
-        }
+        self.flush_encryption_change(shared);
         self.report_parameters(shared);
         if self.completed != 0 {
             shared.acknowledged(mem::take(&mut self.completed));

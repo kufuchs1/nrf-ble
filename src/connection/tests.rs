@@ -341,16 +341,57 @@ fn a_waiting_encryption_event_keeps_its_kind_across_a_refresh() {
     link.handle_control(&[OP_START_ENC_RSP], true);
     link.process(&available);
     assert_eq!(available.take_event(), Some(Event::Encryption { on: true, refresh: true, status: 0 }));
-    // Two starts the host had no room for come as the first.
-    let mut both = connection();
-    both.encryption.phase = Phase::AwaitingStartResponse;
-    both.handle_control(&[OP_START_ENC_RSP], true);
-    both.encryption.procedure = Procedure::Refresh;
-    both.encryption.phase = Phase::AwaitingStartResponse;
-    both.handle_control(&[OP_START_ENC_RSP], true);
-    both.process(&available);
-    assert_eq!(available.take_event(), Some(Event::Encryption { on: true, refresh: false, status: 0 }));
     assert_eq!(queued(&available), 0);
+}
+
+/// The outcome of a start the host had no room for reaches it before the
+/// key request of the next start, which cannot replace it either: each
+/// start is reported on its own, in order.
+#[test]
+fn a_retained_encryption_change_goes_out_before_the_next_key_request() {
+    let shared = Shared::with_all_events();
+    shared.set_connected(true);
+    let prefetch = Prefetch::new();
+    fill(&shared);
+    // The first start completes while the host reads no events.
+    let mut link = connection();
+    link.encryption.phase = Phase::AwaitingStartResponse;
+    link.handle_control(&[OP_START_ENC_RSP], true);
+    link.process(&shared);
+    assert!(link.encryption_change == Some((0, true, Procedure::First)));
+    // The central pauses and refreshes the key.
+    link.encryption.phase = Phase::Paused;
+    let mut request = [0x11; 23];
+    request[0] = OP_ENC_REQ;
+    link.handle_control(&request, false);
+    assert!(link.encryption.procedure == Procedure::Refresh);
+    let lookup = KeyLookup { ediv: [0x11; 2], rand: [0x11; 8] };
+    link.encryption.phase = Phase::AwaitingKey(lookup, false);
+    // Without room nothing goes out.
+    link.drive_encryption(At(0), &shared, &prefetch);
+    assert!(link.encryption.phase == Phase::AwaitingKey(lookup, false));
+    // Room for one event: the first start's, not the key request.
+    assert_eq!(shared.take_event(), Some(Event::PayloadTimeout));
+    link.drive_encryption(At(1), &shared, &prefetch);
+    assert!(link.encryption.phase == Phase::AwaitingKey(lookup, false));
+    assert!(link.encryption_change.is_none());
+    assert!(link.encryption.procedure == Procedure::Refresh);
+    // Room for the next: the key request.
+    assert_eq!(shared.take_event(), Some(Event::PayloadTimeout));
+    link.drive_encryption(At(2), &shared, &prefetch);
+    assert!(link.encryption.phase == Phase::AwaitingKey(lookup, true));
+    // The host's key, as `drive_encryption` takes it, without the ECB.
+    link.encryption.phase = Phase::AwaitingStartResponse;
+    link.handle_control(&[OP_START_ENC_RSP], true);
+    assert!(link.encryption_change == Some((0, true, Procedure::Refresh)));
+    let events: Vec<Event> = from_fn(|| shared.take_event()).filter(|event| *event != Event::PayloadTimeout).collect();
+    link.process(&shared);
+    let last: Vec<Event> = from_fn(|| shared.take_event()).filter(|event| *event != Event::PayloadTimeout).collect();
+    assert_eq!(events, vec![Event::Encryption { on: true, refresh: false, status: 0 }, Event::LtkRequest {
+        ediv: 0x1111,
+        rand: [0x11; 8],
+    },]);
+    assert_eq!(last, vec![Event::Encryption { on: true, refresh: true, status: 0 }]);
 }
 
 #[test]
