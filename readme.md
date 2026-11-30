@@ -190,7 +190,10 @@ Each is off by default, so a device without it builds exactly as without the fea
 - **`directed-advertising`**: a reconnection schedule may start with `Phase::directed(adv::DIRECTED_MAX)`, high duty
   cycle directed advertising to the bonded central, to a resolvable private address made with its key if it sent one
   (see [A device](#a-device)), or with `extended-advertising` low duty cycle directed advertising every 20 ms. Each
-  directed phase costs one AES block when it starts, and one more if our private address is renewed during it.
+  directed phase costs one AES block when it starts, and one more if our private address is renewed during it. That
+  renewal, six random bytes and two AES blocks for our address and the target, runs in front of the next event, so
+  in high duty cycle advertising that one event may follow the last one later than the 3.75 ms the specification sets
+  (Core, Vol 6, Part B, 4.4.2.4.3), once per private address timeout.
 - **`extended-advertising`**: Bluetooth 5 extended advertising in place of legacy advertising, for centrals that scan
   with the extended commands (Linux with a Bluetooth 5 adapter). An `ADV_EXT_IND` on each primary channel points to
   one `AUX_ADV_IND` on a secondary channel, which holds up to 245 octets of advertising data (239 when directed; 242
