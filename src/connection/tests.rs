@@ -1394,11 +1394,13 @@ fn a_central_without_le_2m_or_le_coded_gets_no_phy_request() {
 }
 
 /// A central that sent its own `LL_PHY_REQ` knows the procedure: an
-/// `LL_UNKNOWN_RSP` naming it answers nothing of ours. It changes nothing, and
-/// while encryption starts it is as unexpected as any other PDU there.
+/// `LL_UNKNOWN_RSP` naming it answers nothing of ours. It changes nothing, the
+/// central's update then completes the host's request once, and while
+/// encryption starts it is as unexpected as any other PDU there.
 #[cfg(feature = "_nrf52")]
 #[test]
 fn an_unknown_response_never_ends_the_centrals_phy_procedure() {
+    let shared = Shared::with_all_events();
     let mut link = encrypted();
     link.host_phy = Some([2, 2]);
     #[cfg(feature = "coded-phy")]
@@ -1414,9 +1416,37 @@ fn an_unknown_response_never_ends_the_centrals_phy_procedure() {
     assert_eq!(link.phy_status, None);
     assert_eq!(link.central_lacks & LACKS_PHY_UPDATE, 0);
     assert!(link.phy_ahead == ahead);
-    link.encryption.phase = Phase::Starting;
-    link.handle_control(&[OP_UNKNOWN_RSP, OP_PHY_REQ], true);
-    assert_eq!(link.abort, Some(ERROR_MIC_FAILURE));
+    link.service_queries(At(1), &shared);
+    assert_eq!(queued(&shared), 0);
+    // The central's update ends its procedure, and the host learns of it
+    // once.
+    link.handle_control(&[OP_PHY_UPDATE_IND, 0, 0, 10, 0], true);
+    assert!(link.phy_request == Request::Done);
+    link.service_queries(At(2), &shared);
+    let events: Vec<Event> = from_fn(|| shared.take_event()).collect();
+    assert_eq!(events, vec![Event::PhyUpdated {
+        rx:     link.phy.hci(),
+        status: STATUS_SUCCESS,
+        tx:     link.tx_phy.hci(),
+    }]);
+    // Once our `LL_ENC_RSP` is queued, where an unknown response may end a
+    // procedure of ours, this one is unexpected and ends the link.
+    for phase in [
+        Phase::AwaitingKey(KeyLookup { ediv: [0; 2], rand: [0; 8] }, true),
+        Phase::Starting,
+        Phase::AwaitingStartResponse,
+    ] {
+        let mut starting = connection();
+        starting.handle_control(&[OP_PHY_REQ, 2, 2], false);
+        assert!(matches!(starting.phy_request, Request::Requested(_)));
+        starting.queue.clear();
+        starting.encryption.phase = phase;
+        starting.handle_control(&[OP_UNKNOWN_RSP, OP_PHY_REQ], phase.rx_on());
+        assert_eq!(starting.abort, Some(ERROR_MIC_FAILURE));
+        assert!(matches!(starting.phy_request, Request::Requested(_)));
+        assert_eq!(starting.phy_status, None);
+        assert_eq!(starting.central_lacks & LACKS_PHY_UPDATE, 0);
+    }
 }
 
 #[cfg(feature = "coded-phy")]
