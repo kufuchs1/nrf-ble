@@ -110,10 +110,14 @@
 //! The error goes out once on each bearer (Core specification, volume 3,
 //! part G, section 2.5.2.1), as Zephyr's `ATT_OUT_OF_SYNC_SENT` of each
 //! channel counts it. The client becomes change-aware, and its request is
-//! served, at its next such request once it read the Database Hash on the
-//! link, or, while the fixed channel is its only bearer, once the fixed
-//! channel answered it with the error: as Zephyr's `bt_gatt_change_aware`,
-//! which counts the error only on the fixed channel alone. While an enhanced
+//! served, at its next request of any kind once it read the Database Hash on
+//! the link, or, while the fixed channel is its only bearer, once the fixed
+//! channel answered it with the error: as the specification has it ("and
+//! then the server receives another ATT request"), and as Zephyr's
+//! `bt_gatt_change_aware`, which counts the error only on the fixed channel
+//! alone, but which Zephyr calls only for the requests it gates and for
+//! every Read By Type, so that a discovery by group there leaves the client
+//! change-unaware. Commands count for nothing. While an enhanced
 //! bearer is open, only the Database Hash makes it change-aware, and a further
 //! such request on a bearer that already gave the error is served while the
 //! client stays change-unaware. Zephyr answers that request with nothing at
@@ -583,11 +587,6 @@ impl Server {
         };
         let out = slot.get_mut(..mtu)?;
         let (&opcode, params) = pdu.split_first()?;
-        #[cfg(feature = "eatt")]
-        if bearer != Bearer::Fixed && opcode == EXCHANGE_MTU_REQUEST {
-            // The ATT MTU of an enhanced bearer is the channel's.
-            return Some(error_response(out, opcode, 0, AttError::REQUEST_NOT_SUPPORTED));
-        }
         if self.out_of_sync_gate(bearer, opcode, params) {
             // A command is ignored; a request gets the error, naming the
             // handle it starts with.
@@ -596,6 +595,11 @@ impl Server {
             }
             let handle = params.first_chunk::<2>().map_or(0, |&bytes| u16::from_le_bytes(bytes));
             return Some(error_response(out, opcode, handle, AttError::DATABASE_OUT_OF_SYNC));
+        }
+        #[cfg(feature = "eatt")]
+        if bearer != Bearer::Fixed && opcode == EXCHANGE_MTU_REQUEST {
+            // The ATT MTU of an enhanced bearer is the channel's.
+            return Some(error_response(out, opcode, 0, AttError::REQUEST_NOT_SUPPORTED));
         }
         let answer = match opcode {
             EXCHANGE_MTU_REQUEST => {
@@ -717,15 +721,25 @@ impl Server {
     /// Read Multiple Variable Length, Write Request and Command, Prepare
     /// Write, and Read By Type, but for one of includes or characteristic
     /// declarations or over the whole range 0x0001 to 0xFFFF, by which the
-    /// client reads the Database Hash. Such a request makes the client
-    /// change-aware instead, and is served, once it read the Database Hash
-    /// before, or once the fixed channel, its only bearer, answered one with
-    /// the error (Core specification, volume 3, part G, section 2.5.2.1).
-    /// Each bearer gives the error once; a later such request on it is
-    /// served, and leaves the client change-unaware (see the module
-    /// documentation).
-    const fn out_of_sync_gate(&mut self, bearer: Bearer, opcode: u8, params: &[u8]) -> bool {
-        if self.aware || self.client_features & ROBUST_CACHING == 0 || params.len() < 2 {
+    /// client reads the Database Hash. Any request, gated or not, makes the
+    /// client change-aware instead, and is served, once it read the Database
+    /// Hash before, or once the fixed channel, its only bearer, answered one
+    /// with the error (Core specification, volume 3, part G, section 2.5.2.1:
+    /// "and then the server receives another ATT request"). Each bearer gives
+    /// the error once; a later such request on it is served, and leaves the
+    /// client change-unaware (see the module documentation).
+    fn out_of_sync_gate(&mut self, bearer: Bearer, opcode: u8, params: &[u8]) -> bool {
+        if self.aware || self.client_features & ROBUST_CACHING == 0 {
+            return false;
+        }
+        let caching = self.caching;
+        if is_request(opcode)
+            && (caching.hash_read || (caching.enhanced == 0 && caching.out_of_sync & Bearer::Fixed.bit() != 0))
+        {
+            self.set_aware();
+            return false;
+        }
+        if params.len() < 2 {
             return false;
         }
         let gated = match opcode {
@@ -748,11 +762,6 @@ impl Server {
         if opcode & COMMAND_FLAG != 0 {
             // A change-unaware client's command is ignored.
             return true;
-        }
-        let caching = self.caching;
-        if caching.hash_read || (caching.enhanced == 0 && caching.out_of_sync & Bearer::Fixed.bit() != 0) {
-            self.set_aware();
-            return false;
         }
         if caching.out_of_sync & bearer.bit() != 0 {
             // The bearer gave the error already.

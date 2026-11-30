@@ -217,6 +217,35 @@ fn a_change_unaware_client_with_robust_caching_gets_database_out_of_sync_once() 
     assert!(updated(&mut engine, epoch).layout_known(&DB));
 }
 
+/// After the error, or after reading the Database Hash, any request makes a
+/// client with Robust Caching change-aware, also one that names no handle,
+/// such as the discovery that follows (Core specification, volume 3, part
+/// G, section 2.5.2.1: "and then the server receives another ATT request").
+#[test]
+fn any_request_after_the_error_or_the_hash_makes_the_client_change_aware() {
+    let [handle0, handle1] = BATTERY.handle().to_le_bytes();
+    let groups = [0x10, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x28];
+    let information = [0x04, 0x01, 0x00, 0xFF, 0xFF];
+    let hash_read = [0x08, 0x01, 0x00, 0xFF, 0xFF, 0x2A, 0x2B];
+    for (first, next) in [(read_battery().to_vec(), groups), (hash_read.to_vec(), groups)] {
+        for then in [next.as_slice(), information.as_slice()] {
+            let mut device = Device(9);
+            let (mut engine, epoch) = reconnect(bond(false, 0x01, true));
+            receive_as(&mut engine, &mut device, 4, &first, true, at(20));
+            let answer = att_pdus(&drain(&mut engine, 4, at(20)));
+            if first == read_battery() {
+                assert_eq!(answer, [[0x01, 0x0A, handle0, handle1, 0x12]]);
+            }
+            assert_eq!(engine.take_event(epoch), None, "still change-unaware");
+            receive_as(&mut engine, &mut device, 4, then, true, at(30));
+            assert!(updated(&mut engine, epoch).layout_known(&DB), "{first:02X?} then {then:02X?}");
+            assert_eq!(att_pdus(&drain(&mut engine, 4, at(30))).len(), 1);
+            receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(40));
+            assert_eq!(att_pdus(&drain(&mut engine, 4, at(40))), [[0x0B, 90]]);
+        }
+    }
+}
+
 /// Reading the Database Hash over the whole range is served while the
 /// client is change-unaware, and makes it change-aware at its next request;
 /// a command in between is ignored.

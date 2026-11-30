@@ -141,7 +141,8 @@ layout than the table's, the client is change-unaware:
 
 The client becomes change-aware when it confirms the indication, which counts for a client with Robust Caching only
 while no enhanced bearer is open, as in Zephyr, or, with Robust Caching, when it read the Database Hash or got the error
-on the fixed channel alone and then sends another request. Each bearer gives the error once, as the specification asks
+on the fixed channel alone and then sends another request of any kind, as the specification has it (Zephyr counts
+only the requests it gates and Read By Type). Each bearer gives the error once, as the specification asks
 and Zephyr counts it for each channel; while an enhanced bearer is open, a later such request on a bearer that gave it
 is served and the client stays change-unaware until it read the hash. Zephyr answers that request with nothing, which
 leaves it to the 30 s transaction timeout; the bearer carries one request at a time, so it came after the client learned
