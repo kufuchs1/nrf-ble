@@ -1675,7 +1675,11 @@ impl Connection {
                 // (`rp_enc_send_reject_ind` in `ull_llcp_enc.c`), which the
                 // specification does not allow after a pause. A termination
                 // the host asked for is queued already, as the phase is
-                // consistent ([`Self::drive_host`]), and stays.
+                // consistent ([`Self::drive_host`]), and stays. The
+                // encryption procedure ends here: the termination's own
+                // deadline bounds the link from now on, and the host learns
+                // of PIN or Key Missing, not of a response timeout.
+                self.procedure_deadline = None;
                 if self.terminate.is_none() {
                     self.enqueue(Llid::Control, &[OP_TERMINATE_IND, ERROR_KEY_MISSING]);
                     self.terminate = Some((ERROR_KEY_MISSING, Termination::Queued));

@@ -2379,7 +2379,8 @@ fn entropy_wait_preserves_response_deadline_and_accepts_termination() {
 /// A key refresh the host has no key for ends the link by the ACL
 /// Termination procedure with PIN or Key Missing (Core, Vol 6, Part B,
 /// 5.1.3.1): the termination goes out plain on the paused link, once, and
-/// the host learns of it by its error code.
+/// the host learns of it by its error code, also once the encryption
+/// procedure's deadline passed.
 #[test]
 fn a_key_refresh_without_a_key_ends_the_link_with_its_termination() {
     let lookup = KeyLookup { ediv: [0x34, 0x12], rand: [3; 8] };
@@ -2395,10 +2396,15 @@ fn a_key_refresh_without_a_key_ends_the_link_with_its_termination() {
         link.drive_host(At(10), &shared, &prefetch);
         assert_eq!(shared.take_event(), Some(Event::LtkRequest { ediv: 0x1234, rand: [3; 8] }));
         assert_eq!(Link::new(&shared).ltk_reply(Epoch::for_test(1), None), Ok(()));
+        // The central's LL_ENC_REQ started the procedure's 40 s, which
+        // would run out before the termination's deadline after a slow
+        // host.
+        link.procedure_deadline = Some(At(25));
         link.drive_host(At(20), &shared, &prefetch);
         // Not a silent end: the link stays paused, and the termination
-        // waits for the central.
+        // waits for the central, the procedure's deadline no longer.
         assert_eq!(link.abort, None);
+        assert!(link.procedure_deadline.is_none());
         assert!(link.encryption.phase == Phase::AwaitingKey(lookup, true));
         assert!(link.terminate == Some((ERROR_KEY_MISSING, Termination::Queued)));
         assert!(link.ended(At(30)).is_none());

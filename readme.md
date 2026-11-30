@@ -387,10 +387,13 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   unanswered, with Connection Terminated due to MIC Failure (0x3D), as in Zephyr. A host without a key rejects a first
   start (`LL_REJECT_IND` with PIN or Key Missing, 0x06), and the link goes on unencrypted; after a pause the link layer
   ends the link with `LL_TERMINATE_IND` and 0x06 instead (5.1.3.1), sent plain as the paused central reads it, and the
-  host learns of the end with that reason. An encrypted link has to carry a packet with a valid MIC at least every 30 s,
-  or as long as the host sets: after three quarters of that time without one, the link layer pings the central at the
-  next connection event it listens to anyway, so the ping breaks no run of skipped events; at the latest when twice the
-  longest run of events (the latency plus one) is left of the time, and at once for a time too short for that. It then
+  host learns of the end with that reason once the central acknowledges it or keeps the link alive until the
+  termination's deadline, a supervision timeout after it was queued; the encryption procedure's own timeout no longer
+  applies then. A central that falls silent before it acknowledges ends the link by supervision timeout (0x08). An
+  encrypted link has to carry a packet with a valid MIC at least every 30 s, or as long as the host sets: after three
+  quarters of that time without one, the link layer pings the central at the next connection event it listens to
+  anyway, so the ping breaks no run of skipped events; at the latest when twice the longest run of events (the latency
+  plus one) is left of the time, and at once for a time too short for that. It then
   listens at every event until the response arrives, and the host learns when the whole time passes. A central that
   leaves the ping unanswered for 40 s ends the link with an LL response timeout, as any other procedure does. A key
   reply for a link that ended before the host answered returns `Error::Gone` and has no effect on the next link.
