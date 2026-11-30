@@ -54,12 +54,13 @@ What it holds:
   Value Notifications, on the fixed channel and each enhanced bearer), and the GATT table (`host::gatt`: the `gatt!`
   macro, per-link CCCD state and the Database Hash of the specification, an AES-CMAC computed while the table is
   compiled; the table itself is the device's).
-- Our identity (`host::identity`: the address and identity resolving key derived from the device secret the way the MX
-  firmwares do), advertising (`host::adv`: the advertising data writer, the pairing and reconnect modes with their
-  phases, an optional directed first phase of a reconnection with the feature `directed-advertising`, high duty cycle,
-  or low duty cycle with `extended-advertising`, and their setup of the link layer's accept list, resolving list and
-  privacy) and the bond (`host::bond`: the record of the one central with its fixed 50 octet stored form; bits 5 to 7
-  of its flags hold the central's Client Supported Features bits 0 to 2).
+- Our identity (`host::identity`: the address and identity resolving key derived from the device secret and a variant, a
+  slot and a 32-bit generation, the way the MX firmwares do for every generation below 256), advertising (`host::adv`:
+  the advertising data writer, the pairing and reconnect modes with their phases, an optional directed first phase of a
+  reconnection with the feature `directed-advertising`, high duty cycle, or low duty cycle with `extended-advertising`,
+  and their setup of the link layer's accept list, resolving list and privacy) and the bond (`host::bond`: the record of
+  the one central with its fixed 53 octet stored form; bits 5 to 7 of its flags hold the central's Client Supported
+  Features bits 0 to 2, and the 50 octet form of version 1, with an 8-bit generation, still loads as the same bond).
 - The engine (`host::engine::Engine`): all of the host's protocol state for one link, without futures. It takes the
   link layer's events and fragments, the time and the results of the P-256 jobs, and gives the fragments to send (pulled
   one at a time, the connection parameter request leaving one place of the link layer's queue free), the calls of the
@@ -113,7 +114,7 @@ A table whose layout can change, as a firmware update may change it, declares th
 (0x2A05, indicate only, no value, open, with its client characteristic configuration) first in the GATT service, after
 only services whose layout never changes, so its handles never move; `gatt::Db::new` refuses it anywhere else. The
 host then keeps each bonded client's change-aware state (Core, Vol 3, Part G, 2.5.2.1) in its bond, as the first four
-octets of the Database Hash the client last learned (`Bond::layout`, stored in octets 46 to 49). Once a reconnection is
+octets of the Database Hash the client last learned (`Bond::layout`, stored in octets 49 to 52). Once a reconnection is
 encrypted with the bond's key and the bond keeps another layout than the table's, the client is change-unaware:
 
 - the Service Changed indication for handles 0x0001 to 0xFFFF goes out on the fixed channel as soon as the client

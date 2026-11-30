@@ -285,7 +285,7 @@
 //! async fn crypto_task() -> ! { HOST.crypto(&mut Hardware::default(), feed_watchdog).await }
 //!
 //! /// Advertising, the bond and the reports, from the two flash records.
-//! async fn app_task(stored: [u8; BOND_LEN], mut generation: u8) {
+//! async fn app_task(stored: [u8; BOND_LEN], mut generation: u32) {
 //!     let secret = DeviceSecret::from_ficr();
 //!     let mut bond = Bond::from_bytes(&stored);
 //!     loop {
@@ -344,7 +344,7 @@
 //!
 //! # fn feed_watchdog() {}
 //! # fn store_bond(_bytes: &[u8; BOND_LEN]) {}
-//! # fn store_generation(_generation: u8) {}
+//! # fn store_generation(_generation: u32) {}
 //! # fn measure_battery() -> u8 { 90 }
 //! # async fn wait_for_key_press() -> [u8; 8] { [0; 8] }
 //! # fn main() {}

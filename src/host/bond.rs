@@ -39,14 +39,20 @@
 //! | 2 to 7 | The central's identity address, least significant octet first |
 //! | 8 to 23 | Its identity resolving key, least significant octet first, or zeros |
 //! | 24 to 39 | The long term key, least significant octet first |
-//! | 40, 41 | Our [`Variant`], least significant octet first |
-//! | 42 to 45 | The client characteristic configuration bits, least significant octet first |
-//! | 46 to 49 | The layout, the first four octets of the table's hash, or zeros |
+//! | 40 to 44 | Our [`Variant`] ([`Variant::to_bytes`]): the slot, then the generation, least significant octet first |
+//! | 45 to 48 | The client characteristic configuration bits, least significant octet first |
+//! | 49 to 52 | The layout, the first four octets of the table's hash, or zeros |
 //!
 //! Bit 4 clear reads as directed advertising working, and bits 5 to 7 clear
 //! as a central that wrote no Client Supported Features bit: both the state
 //! of a new bond. Every bit of the flags octet has a meaning: a further flag
-//! needs another version, [`BOND_VERSION`] 2, or another octet.
+//! needs another version, 3, or another octet.
+//!
+//! Version 1, [`BOND_V1_LEN`] octets, kept an 8-bit generation: our variant
+//! was two octets at 40 and 41, the slot and the generation, and the
+//! configuration bits and the layout followed at 42 and 46. Such a record
+//! still loads ([`Bond::from_v1_bytes`]), as the same bond under the same
+//! identity, and is stored again in the current form.
 //!
 //! Keys are kept least significant octet first, the order the security
 //! manager's PDUs carry them in and [`crate::link::Link::ltk_reply`] and
@@ -58,15 +64,20 @@ use crate::{
     crypto::wipe,
     host::{
         gatt::{Db, Subscriptions},
-        identity::Variant,
+        identity::{VARIANT_LEN, Variant},
     },
     pdu::{IdentityAddress, Peer, concat_into},
 };
 
 /// Octets of a stored bond.
-pub const BOND_LEN: usize = 50;
+pub const BOND_LEN: usize = 53;
+/// Octets of a bond stored in version 1, with an 8-bit generation.
+pub const BOND_V1_LEN: usize = 50;
 /// The version of the stored form, its first octet.
-pub const BOND_VERSION: u8 = 1;
+pub const BOND_VERSION: u8 = 2;
+/// Octets of a stored bond before our variant: the version, the flags, the
+/// central's address and its key, and the long term key.
+const KEYS_LEN: usize = 40;
 
 /// Flag: the central's identity address is random.
 const FLAG_RANDOM: u8 = 0x01;
@@ -130,6 +141,48 @@ pub struct Bond {
 }
 
 impl Bond {
+    /// Decodes a stored bond of `version` from its first [`KEYS_LEN`]
+    /// octets, `keys`, our variant, `local`, and the eight octets after it,
+    /// `tail`: the configuration bits and the layout. See
+    /// [`Self::from_bytes`].
+    const fn decode(version: u8, keys: &[u8; KEYS_LEN], local: Variant, tail: [u8; 8]) -> Option<Self> {
+        let (&[stored_version, flags], after_flags) = keys.split_first_chunk::<2>()?;
+        let (&address, after_address) = after_flags.split_first_chunk::<6>()?;
+        let (&irk_octets, after_irk) = after_address.split_first_chunk::<16>()?;
+        let &ltk = after_irk.first_chunk::<16>()?;
+        let (&cccd, after_cccd) = tail.split_first_chunk::<4>()?;
+        let &layout_octets = after_cccd.first_chunk::<4>()?;
+        if stored_version != version {
+            return None;
+        }
+        let peer = IdentityAddress::new(Peer::new(address, flags & FLAG_RANDOM != 0))?;
+        let peer_irk = match (flags & FLAG_IRK != 0, irk_octets == [0; 16]) {
+            (true, false) => Some(irk_octets),
+            (false, true) => None,
+            _ => return None,
+        };
+        // A layout may be zero; without one the octets must be.
+        let layout = match (flags & FLAG_LAYOUT != 0, layout_octets == [0; 4]) {
+            (true, _) => Some(u32::from_le_bytes(layout_octets)),
+            (false, true) => None,
+            (false, false) => return None,
+        };
+        if ltk == [0; 16] {
+            return None;
+        }
+        Some(Self {
+            authenticated: flags & FLAG_AUTHENTICATED != 0,
+            cccd: u32::from_le_bytes(cccd),
+            client_features: flags.unbounded_shr(CLIENT_FEATURES_SHIFT),
+            directed_works: flags & FLAG_UNDIRECTED == 0,
+            layout,
+            local,
+            ltk,
+            peer,
+            peer_irk,
+        })
+    }
+
     /// The bond as the table `db` takes it. A bond made under a table
     /// without the Service Changed characteristic, which keeps no layout,
     /// restored on a table with it: its subscriptions from the Service
@@ -161,42 +214,21 @@ impl Bond {
     #[inline]
     #[must_use = "the bond is only decoded"]
     pub const fn from_bytes(bytes: &[u8; BOND_LEN]) -> Option<Self> {
-        let (&[version, flags], after_flags) = bytes.split_first_chunk::<2>()?;
-        let (&address, after_address) = after_flags.split_first_chunk::<6>()?;
-        let (&irk_octets, after_irk) = after_address.split_first_chunk::<16>()?;
-        let (&ltk, after_ltk) = after_irk.split_first_chunk::<16>()?;
-        let (&local, after_local) = after_ltk.split_first_chunk::<2>()?;
-        let (&cccd, after_cccd) = after_local.split_first_chunk::<4>()?;
-        let &layout_octets = after_cccd.first_chunk::<4>()?;
-        if version != BOND_VERSION {
-            return None;
-        }
-        let peer = IdentityAddress::new(Peer::new(address, flags & FLAG_RANDOM != 0))?;
-        let peer_irk = match (flags & FLAG_IRK != 0, irk_octets == [0; 16]) {
-            (true, false) => Some(irk_octets),
-            (false, true) => None,
-            _ => return None,
-        };
-        // A layout may be zero; without one the octets must be.
-        let layout = match (flags & FLAG_LAYOUT != 0, layout_octets == [0; 4]) {
-            (true, _) => Some(u32::from_le_bytes(layout_octets)),
-            (false, true) => None,
-            (false, false) => return None,
-        };
-        if ltk == [0; 16] {
-            return None;
-        }
-        Some(Self {
-            authenticated: flags & FLAG_AUTHENTICATED != 0,
-            cccd: u32::from_le_bytes(cccd),
-            client_features: flags.unbounded_shr(CLIENT_FEATURES_SHIFT),
-            directed_works: flags & FLAG_UNDIRECTED == 0,
-            layout,
-            local: Variant::from_bits(u16::from_le_bytes(local)),
-            ltk,
-            peer,
-            peer_irk,
-        })
+        let (keys, after_keys) = bytes.split_first_chunk::<KEYS_LEN>()?;
+        let (&local, rest) = after_keys.split_first_chunk::<VARIANT_LEN>()?;
+        Self::decode(BOND_VERSION, keys, Variant::from_bytes(local), *rest.first_chunk::<8>()?)
+    }
+
+    /// The bond as version 1 stored it, `bytes` ([`BOND_V1_LEN`] octets,
+    /// with an 8-bit generation), or `None` as for [`Self::from_bytes`]. It
+    /// keeps the variant it was made under, so its identity stays the same.
+    #[inline]
+    #[must_use = "the bond is only decoded"]
+    pub const fn from_v1_bytes(bytes: &[u8; BOND_V1_LEN]) -> Option<Self> {
+        let (keys, after_keys) = bytes.split_first_chunk::<KEYS_LEN>()?;
+        let (&[slot, generation], rest) = after_keys.split_first_chunk::<2>()?;
+        let local = Variant::new(slot, u32::from_le_bytes([generation, 0, 0, 0]));
+        Self::decode(1, keys, local, *rest.first_chunk::<8>()?)
     }
 
     /// Whether the central knows the table's current layout, the bonded
@@ -272,7 +304,7 @@ impl Bond {
             &self.peer.peer().address,
             &self.peer_irk.unwrap_or_default(),
             &self.ltk,
-            &self.local.bits().to_le_bytes(),
+            &self.local.to_bytes(),
             &self.cccd.to_le_bytes(),
             &self.layout.unwrap_or_default().to_le_bytes(),
         ]);

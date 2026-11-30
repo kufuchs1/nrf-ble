@@ -581,7 +581,7 @@ fn host(unclaimed: Unclaimed) -> Host<MockLink> {
 }
 
 /// Our identity in generation `generation`.
-fn identity(generation: u8) -> identity::Local {
+fn identity(generation: u32) -> identity::Local {
     identity::Local::derive(&Software, &DeviceSecret::new([0x11; 16], [0x22; 16]), Variant::new(0, generation))
 }
 
