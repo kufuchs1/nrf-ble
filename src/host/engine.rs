@@ -84,13 +84,13 @@
 //!   the encryption, which also keeps the link layer's buffers free for the
 //!   pairing's burst. Whatever the bonded central writes later goes into the
 //!   bond, and [`ConnEvent::BondUpdated`] hands it to the application to store
-//!   when it changed. With the feature `eatt` the Client Supported Features go
-//!   the same way, except that the bond's are added to those the client wrote
-//!   before the encryption, as a client never clears one. With the feature
-//!   `directed-advertising`, so does a link that arrived right after a directed
-//!   phase went unanswered, answering the undirected advertising after it, once
-//!   it is encrypted with the bond's key: the bond no longer directs
-//!   ([`Bond::directed_works`], `Engine::directed_unanswered`).
+//!   when it changed. The Client Supported Features go the same way, except
+//!   that the bond's are added to those the client wrote before the encryption,
+//!   as a client never clears one. With the feature `directed-advertising`, so
+//!   does a link that arrived right after a directed phase went unanswered,
+//!   answering the undirected advertising after it, once it is encrypted with
+//!   the bond's key: the bond no longer directs ([`Bond::directed_works`],
+//!   `Engine::directed_unanswered`).
 //! - It gives the security manager the identity the advertising was set up with
 //!   ([`Engine::advertise`]), so pairing distributes the identity our
 //!   resolvable private address was made from, and builds the bond from the
@@ -168,10 +168,10 @@
 //! indication for the handles 0x0001 to 0xFFFF goes out on the fixed channel,
 //! after any ATT response waiting there, as soon as the client enabled it,
 //! restored from the bond or written on the link: once per link, as Zephyr's
-//! `sc_indicate` sends it on such a reconnection. Its confirmation, or with
-//! the feature `eatt` Robust Caching's way, makes the client change-aware;
-//! the bond then records the table's layout, and
-//! [`ConnEvent::BondUpdated`] hands it to the application to store.
+//! `sc_indicate` sends it on such a reconnection. Its confirmation, or
+//! Robust Caching's way, makes the client change-aware; the bond then records
+//! the table's layout, and [`ConnEvent::BondUpdated`] hands it to the
+//! application to store.
 //!
 //! The indication is an ATT transaction, which its confirmation completes
 //! within [`ATT_TIMEOUT`] (30 s) of when the link layer took it (Core
@@ -1709,7 +1709,6 @@ impl Engine {
                 // `take_command`.
                 link.discovery.bonding = true;
                 // The Client Supported Features the client wrote so far.
-                #[cfg(feature = "eatt")]
                 self.update_bond();
             },
             Outcome::Failed { by_central, reason } => {
@@ -1851,9 +1850,9 @@ impl Engine {
     /// Restores the bond's subscriptions, once the link is encrypted with
     /// the bond's key; with the feature `directed-advertising`, forgets
     /// there that directed advertising works if it went unanswered
-    /// ([`Self::directed_unanswered`]). With the feature `eatt`, adds the
-    /// bond's Client Supported Features to those the client wrote before the
-    /// encryption, and puts the sum into the bond if it is more.
+    /// ([`Self::directed_unanswered`]). Adds the bond's Client Supported
+    /// Features to those the client wrote before the encryption, and puts the
+    /// sum into the bond if it is more.
     fn restore(&mut self) {
         #[cfg(feature = "directed-advertising")]
         self.forget_directed();
@@ -1864,7 +1863,6 @@ impl Engine {
         link.discovery.restored = true;
         if let Some(bond) = self.bond.as_ref() {
             self.att.restore(bond.subscriptions(self.db));
-            #[cfg(feature = "eatt")]
             self.att.restore_client_features(bond.client_features);
             if !bond.layout_known(self.db) {
                 // A table that changed since the client last learned it:
@@ -2102,23 +2100,18 @@ impl Engine {
         self.outcome(outcome, now);
     }
 
-    /// Puts the live subscriptions into the bond, if the link is encrypted
-    /// with its key and they changed; with the feature `eatt`, the Client
-    /// Supported Features too. Only once the bond's were restored: the live
-    /// ones are the bond's and the written ones together, so a write before
-    /// that would drop the bond's. A bond not yet reported carries them in
-    /// [`ConnEvent::Bonded`].
+    /// Puts the live subscriptions and Client Supported Features into the
+    /// bond, if the link is encrypted with its key and they changed. Only once
+    /// the bond's were restored: the live ones are the bond's and the written
+    /// ones together, so a write before that would drop the bond's. A bond not
+    /// yet reported carries them in [`ConnEvent::Bonded`].
     const fn update_bond(&mut self) {
         let Some(link) = self.link.as_ref().filter(const |link| link.key == Some(Key::Bond)) else { return };
         if !link.discovery.restored {
             return;
         }
         let bits = self.att.subscriptions().bits();
-        #[cfg(not(feature = "eatt"))]
-        let changed = self.bond.as_ref().is_some_and(const |bond| bond.cccd != bits);
-        #[cfg(feature = "eatt")]
         let features = self.att.client_features();
-        #[cfg(feature = "eatt")]
         let changed =
             self.bond.as_ref().is_some_and(const |bond| bond.cccd != bits || bond.client_features != features);
         if changed && let Some(bond) = self.bond.as_mut() {
@@ -2127,10 +2120,7 @@ impl Engine {
                 self.events.flags |= EV_BOND_UPDATED;
                 self.events.changed = true;
             }
-            #[cfg(feature = "eatt")]
-            {
-                bond.client_features = features;
-            }
+            bond.client_features = features;
         }
     }
 }

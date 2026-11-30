@@ -1,7 +1,7 @@
 //! The Service Changed characteristic and the change-aware state of the
 //! bonded client: the indication to a change-unaware client, the bond that
-//! records the layout once the client is change-aware, and with the feature
-//! `eatt` Robust Caching's Database Out Of Sync (0x12).
+//! records the layout once the client is change-aware, and Robust Caching's
+//! Database Out Of Sync (0x12).
 
 use super::*;
 use crate::host::gatt::{CCC_INDICATE, Uuid, Value};
@@ -20,7 +20,6 @@ crate::gatt! {
         char SERVICE_CHANGED: 0x2A05 [indicate] = Value::Empty;
         ccc;
         char 0x2B2A [read] = Value::Hash;
-        #[cfg(feature = "eatt")]
         char 0x2B29 [read, write] = Value::ClientFeatures;
         #[cfg(feature = "eatt")]
         char 0x2B3A [read] = Value::ServerFeatures;
@@ -33,7 +32,6 @@ crate::gatt! {
 }
 
 /// The handle of the Client Supported Features' value.
-#[cfg(feature = "eatt")]
 const CLIENT_FEATURES: u16 = 11;
 /// The Service Changed indication for the whole range.
 const INDICATION: [u8; 7] = [0x1D, 6, 0, 0x01, 0x00, 0xFF, 0xFF];
@@ -201,7 +199,6 @@ fn a_bond_from_a_table_without_service_changed_moves_its_subscriptions_and_learn
 
 /// A client that uses Robust Caching gets Database Out Of Sync while it is
 /// change-unaware, and is change-aware at its next request.
-#[cfg(feature = "eatt")]
 #[test]
 fn a_change_unaware_client_with_robust_caching_gets_database_out_of_sync_once() {
     let mut device = Device(9);
@@ -223,7 +220,6 @@ fn a_change_unaware_client_with_robust_caching_gets_database_out_of_sync_once() 
 /// Reading the Database Hash over the whole range is served while the
 /// client is change-unaware, and makes it change-aware at its next request;
 /// a command in between is ignored.
-#[cfg(feature = "eatt")]
 #[test]
 fn reading_the_hash_makes_a_client_with_robust_caching_change_aware() {
     let mut device = Device(9);
@@ -244,7 +240,6 @@ fn reading_the_hash_makes_a_client_with_robust_caching_change_aware() {
 }
 
 /// Without Robust Caching a change-unaware client is served as any other.
-#[cfg(feature = "eatt")]
 #[test]
 fn without_robust_caching_a_change_unaware_client_is_served() {
     let mut device = Device(9);
@@ -292,7 +287,6 @@ fn the_confirmation_leaves_a_robust_caching_client_with_a_bearer_open_change_una
 
 /// Without an enhanced bearer the confirmation makes a client with Robust
 /// Caching change-aware.
-#[cfg(feature = "eatt")]
 #[test]
 fn the_confirmation_on_the_only_bearer_makes_a_robust_caching_client_change_aware() {
     let mut device = Device(9);
@@ -308,7 +302,6 @@ fn the_confirmation_on_the_only_bearer_makes_a_robust_caching_client_change_awar
 /// Service Changed indication, as Zephyr holds them back: its cache may map
 /// the handle to another characteristic. It gets them again once it is
 /// change-aware.
-#[cfg(feature = "eatt")]
 #[test]
 fn a_change_unaware_client_with_robust_caching_gets_no_notification() {
     let mut device = Device(9);
@@ -321,6 +314,23 @@ fn a_change_unaware_client_with_robust_caching_gets_no_notification() {
     assert_eq!(engine.notification(epoch, BATTERY, &[80]).err(), Some(NotifyError::ChangeUnaware));
     receive_as(&mut engine, &mut device, 4, &[0x1E], true, at(20));
     _ = assert_ok!(engine.notification(epoch, BATTERY, &[80]));
+}
+
+/// The Client Supported Features of the bond are restored with it, and
+/// those the bonded client writes go into the bond, with or without the
+/// feature `eatt`.
+#[test]
+fn the_client_features_a_bonded_client_writes_go_into_the_bond() {
+    let mut device = Device(9);
+    let (mut engine, epoch) = reconnect(bond(false, 0x04, false));
+    let [features0, features1] = CLIENT_FEATURES.to_le_bytes();
+    receive_as(&mut engine, &mut device, 4, &[0x0A, features0, features1], true, at(20));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(20))), [[0x0B, 0x04]]);
+    assert_eq!(engine.take_event(epoch), None);
+    receive_as(&mut engine, &mut device, 4, &[0x12, features0, features1, 0x05], true, at(30));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(30))), [[0x13]]);
+    assert_eq!(updated(&mut engine, epoch).client_features, 0x05);
+    assert_eq!(engine.bond().map(|stored| stored.client_features), Some(0x05));
 }
 
 /// A change-unaware client without Robust Caching is notified, as in Zephyr:

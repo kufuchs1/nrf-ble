@@ -1,12 +1,11 @@
 //! Tests of the table builder, the example table and its Database Hash.
 
 extern crate alloc;
-#[cfg(feature = "eatt")] extern crate std;
+extern crate std;
 
 use super::*;
 use crate::host::example::{self, DB, EATT_SHIFT, PARAMS, REPORT_MAP, REPORT_MAP_LEN};
 use alloc::vec::Vec;
-#[cfg(feature = "eatt")]
 use std::panic::catch_unwind;
 
 /// The example table again, with `$map` as its Report Map.
@@ -58,12 +57,12 @@ const ALTERED_MAP: [u8; REPORT_MAP_LEN] = {
     map
 };
 
+/// The Client Supported Features as the server takes them.
+const CLIENT: Characteristic = (CLIENT_SUPPORTED_FEATURES, PROP_READ | PROP_WRITE, Sec::Open, Value::ClientFeatures);
 /// The Client and Server Supported Features as `eatt` takes them.
 #[cfg(feature = "eatt")]
-const FEATURES: [Characteristic; 2] = [
-    (CLIENT_SUPPORTED_FEATURES, PROP_READ | PROP_WRITE, Sec::Open, Value::ClientFeatures),
-    (SERVER_SUPPORTED_FEATURES, PROP_READ, Sec::Open, Value::ServerFeatures),
-];
+const FEATURES: [Characteristic; 2] =
+    [CLIENT, (SERVER_SUPPORTED_FEATURES, PROP_READ, Sec::Open, Value::ServerFeatures)];
 
 example_with!(SAME, REPORT_MAP);
 example_with!(ALTERED, ALTERED_MAP);
@@ -411,16 +410,59 @@ fn features_table(service: u16, features: &[Characteristic]) -> Db {
 /// them: a constant.
 #[cfg(not(feature = "eatt"))]
 #[test]
-#[should_panic(expected = "the Client and Server Supported Features characteristics need the feature eatt")]
+#[should_panic(expected = "the Server Supported Features characteristic needs the feature eatt")]
 fn without_eatt_the_server_supported_features_are_refused() {
     features_table(GATT_SERVICE, &[(SERVER_SUPPORTED_FEATURES, PROP_READ, Sec::Open, Value::Const(&[1]))]);
 }
 
-#[cfg(not(feature = "eatt"))]
+/// The Client Supported Features, which a table may declare with or
+/// without `eatt`: taken once in the GATT service, open, with their own
+/// value, and each way to break that refused.
 #[test]
-#[should_panic(expected = "the Client and Server Supported Features characteristics need the feature eatt")]
-fn without_eatt_the_client_supported_features_are_refused() {
-    features_table(GATT_SERVICE, &[(CLIENT_SUPPORTED_FEATURES, PROP_READ | PROP_WRITE, Sec::Open, Value::Sink)]);
+fn the_client_supported_features_are_taken_and_checked() {
+    let db = features_table(GATT_SERVICE, &[CLIENT]);
+    let attr = assert_some!(db.attr(5));
+    assert_eq!((attr.uuid(), attr.value_source()), (Uuid::U16(CLIENT_SUPPORTED_FEATURES), Value::ClientFeatures));
+    assert_eq!(attr.access(), Access::from_props(PROP_READ | PROP_WRITE, Sec::Open));
+    let cases: [(u16, Vec<Characteristic>, &str); 5] = [
+        (0x180F, Vec::from([CLIENT]), "the Client Supported Features are declared once"),
+        (GATT_SERVICE, Vec::from([CLIENT, CLIENT]), "the Client Supported Features are declared once"),
+        (GATT_SERVICE, Vec::from([(CLIENT.0, PROP_READ, CLIENT.2, CLIENT.3)]), "the Client Supported Features"),
+        (GATT_SERVICE, Vec::from([(CLIENT.0, CLIENT.1, Sec::Encrypted, CLIENT.3)]), "are open, with their own values"),
+        (GATT_SERVICE, Vec::from([(0x2A19, PROP_READ, Sec::Open, Value::ClientFeatures)]), "belong to their own"),
+    ];
+    for (service, features, expected) in cases {
+        let caught = catch_unwind(|| features_table(service, &features));
+        let message = caught.err().and_then(|payload| payload.downcast_ref::<&str>().copied());
+        assert!(message.is_some_and(|text| text.contains(expected)), "{features:?}: {message:?}");
+    }
+    let sink = catch_unwind(|| features_table(GATT_SERVICE, &[(CLIENT.0, CLIENT.1, CLIENT.2, Value::Sink)]));
+    assert!(sink.err().is_some());
+}
+
+/// A table with Service Changed and the Database Hash lacks the Client
+/// Supported Features until it declares them; one without either of the two
+/// needs none.
+#[test]
+fn a_table_with_service_changed_and_the_hash_needs_the_client_supported_features() {
+    assert!(changed_table(GATT_SERVICE, false, PROP_INDICATE, Sec::Open, Value::Empty).lacks_client_features());
+    let mut attrs: Vec<Attr> = Vec::from([
+        Attr::service(Uuid::U16(GATT_SERVICE)),
+        Attr::characteristic(Uuid::U16(SERVICE_CHANGED), PROP_INDICATE),
+        Attr::value(Uuid::U16(SERVICE_CHANGED), PROP_INDICATE, Sec::Open, Value::Empty),
+        Attr::cccd(Sec::Open, 0),
+    ]);
+    let without_hash = Db::new(attrs.clone().leak());
+    assert!(!without_hash.lacks_client_features());
+    attrs.extend_from_slice(&[
+        Attr::characteristic(Uuid::U16(DATABASE_HASH), PROP_READ),
+        Attr::value(Uuid::U16(DATABASE_HASH), PROP_READ, Sec::Open, Value::Hash),
+        Attr::characteristic(Uuid::U16(CLIENT_SUPPORTED_FEATURES), CLIENT.1),
+        Attr::value(Uuid::U16(CLIENT_SUPPORTED_FEATURES), CLIENT.1, CLIENT.2, CLIENT.3),
+    ]);
+    assert!(!Db::new(attrs.leak()).lacks_client_features());
+    assert!(!features_table(GATT_SERVICE, &[]).lacks_client_features());
+    assert!(!example::DB.lacks_client_features());
 }
 
 /// Each way the feature characteristics can break the rules, refused.

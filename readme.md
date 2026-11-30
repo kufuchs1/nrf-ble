@@ -114,16 +114,23 @@ A table whose layout can change, as a firmware update may change it, declares th
 (0x2A05, indicate only, no value, open, with its client characteristic configuration) first in the GATT service, after
 only services whose layout never changes, so its handles never move; `gatt::Db::new` refuses it anywhere else. The
 host then keeps each bonded client's change-aware state (Core, Vol 3, Part G, 2.5.2.1) in its bond, as the first four
-octets of the Database Hash the client last learned (`Bond::layout`, stored in octets 49 to 52). Once a reconnection is
-encrypted with the bond's key and the bond keeps another layout than the table's, the client is change-unaware:
+octets of the Database Hash the client last learned (`Bond::layout`, stored in octets 49 to 52). A table with Service
+Changed and the Database Hash (0x2B2A) also declares the Client Supported Features (0x2B29, read and write, open,
+`gatt::Value::ClientFeatures`) in its GATT service, with or without the feature `eatt`: the specification asks such a
+server to serve Robust Caching, which the client asks for with bit 0 of them, and `Host::new` refuses the table
+without them. The client's features (bits 0 to 2 of the octet it writes) are kept for the link and in the bond, flags
+bits 5 to 7: a client may add bits but never clear one (Value Not Allowed, 0x13), a reconnection adds the bond's bits
+to those written before the encryption, and only a change makes a `ConnEvent::BondUpdated`, so BlueZ's write on every
+connection costs no flash write. Once a reconnection is encrypted with the bond's key and the bond keeps another
+layout than the table's, the client is change-unaware:
 
 - the Service Changed indication for handles 0x0001 to 0xFFFF goes out on the fixed channel as soon as the client
   enabled it, restored from the bond or written on the link, once per link, as Zephyr sends it on such a reconnection;
-- with `eatt`, a client that set Robust Caching gets Database Out Of Sync (0x12) for each request that names attribute
-  handles (Read, Read Blob, Read Multiple Variable Length, Write, Prepare Write, Read By Type but for includes,
+- a client that set Robust Caching gets Database Out Of Sync (0x12) for each request that names attribute handles
+  (Read, Read Blob, Write, with `eatt` Read Multiple Variable Length and Prepare Write, Read By Type but for includes,
   characteristic declarations or the whole range), and its Write Commands are ignored, as in Zephyr; discovery by
   group, Find Information and the Database Hash's read over the whole range, as BlueZ makes it, are served;
-- with `eatt`, a client that set Robust Caching gets no notification, which `Conn::notify` and `Conn::notify_multiple`
+- a client that set Robust Caching gets no notification, which `Conn::notify` and `Conn::notify_multiple`
   refuse with `NotifyError::ChangeUnaware`, as Zephyr's `bt_gatt_notify_cb` does; a client without Robust Caching is
   notified as before, as in Zephyr, since one that never enabled the indication would otherwise get none again.
 
@@ -234,12 +241,11 @@ Each is off by default, so a device without it builds exactly as without the fea
   request. The setting is global: it also offers EATT to other devices of the computer. The table declares
   the Client Supported Features (0x2B29, read and write) and the Server Supported Features (0x2B3A, read) in its GATT
   service, each without encryption, with `gatt::Value::ClientFeatures` and `gatt::Value::ServerFeatures`; `Host::new`
-  refuses a table without them, and a table that declares them without the feature does not build. A firmware lists them
-  under `#[cfg(feature = "eatt")]` (the `gatt!` macro takes one `#[cfg]` on a `char` without descriptors), which changes
-  the table's hash, so BlueZ discovers it again once. The client's features (bits 0 to 2 of the octet it writes) are
-  kept for the link and in the bond, flags bits 5 to 7: a client may add bits but never clear one (Value Not Allowed,
-  0x13), a reconnection adds the bond's bits to those written before the encryption, and only a change makes a
-  `ConnEvent::BondUpdated`, so BlueZ's write on every connection costs no flash write. The server serves Read Multiple
+  refuses a table without them, and a table that declares the Server Supported Features without the feature does not
+  build. A firmware lists those under `#[cfg(feature = "eatt")]` (the `gatt!` macro takes one `#[cfg]` on a `char`
+  without descriptors), which changes the table's hash, so BlueZ discovers it again once; a table with Service Changed
+  declares the Client Supported Features in every build (see [Service Changed](#service-changed)), where they are kept
+  as described there. The server serves Read Multiple
   Variable Length (0x20), Prepare and Execute Write for one value of up to 22 octets (`att::PREPARE_MAX`; anything else
   gets Prepare Queue Full, 0x09), and `Conn::notify_multiple` sends a Multiple Handle Value Notification (0x23) of two
   values or more in one PDU of 23 octets to a client that set bit 2 of its features (`NotifyError::Unsupported`

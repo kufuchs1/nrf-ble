@@ -8,6 +8,8 @@
 
 extern crate alloc;
 
+/// The Client Supported Features and Robust Caching.
+mod caching;
 /// The requests and notifications of the feature `eatt`.
 #[cfg(feature = "eatt")]
 mod eatt;
@@ -199,9 +201,7 @@ fn exchange(server: &mut Server, app: &App, request: &[u8], level: Sec) -> Optio
     assert_eq!(twin.subscriptions(), server.subscriptions(), "request {request:02X?}");
     #[cfg(feature = "att-mtu")]
     assert_eq!(twin.mtu, server.mtu, "request {request:02X?}");
-    #[cfg(feature = "eatt")]
     assert_eq!(twin.client_features, server.client_features, "request {request:02X?}");
-    #[cfg(feature = "eatt")]
     assert_eq!(
         (twin.aware, twin.caching.hash_read, twin.caching.out_of_sync),
         (server.aware, server.caching.hash_read, server.caching.out_of_sync),

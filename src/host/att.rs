@@ -38,6 +38,10 @@
 //!   last service; secondary services (0x2801) give 0x0A, any other type
 //!   Unsupported Group Type (0x10).
 //! - Write Request and Write Command; Handle Value Confirmation.
+//! - Reads and writes of the Client Supported Features (0x2B29): octet 0 is
+//!   kept, bits 0 to 2 of it, and further octets are ignored; a write that
+//!   would clear a bit the client set gets Value Not Allowed (0x13). Reads give
+//!   one octet.
 //! - With the feature `eatt`, the requests Enhanced ATT makes mandatory:
 //!   - Read Multiple Variable Length, for two handles or more. An error names
 //!     the first handle with the most important error, in the specification's
@@ -53,10 +57,8 @@
 //!     not start at offset 0 gets Invalid Offset (0x07), as only whole values
 //!     are written. The queue is emptied after each Execute Write, and with the
 //!     link.
-//!   - Writes of the Client Supported Features: octet 0 is kept, bits 0 to 2 of
-//!     it, and further octets are ignored; a write that would clear a bit the
-//!     client set gets Value Not Allowed (0x13). Reads give one octet, and the
-//!     Server Supported Features read `0x01`, EATT Supported.
+//!   - Reads of the Server Supported Features (0x2B3A), which give `0x01`, EATT
+//!     Supported.
 //!
 //!   Multiple Handle Value Notifications (`Server::notify_multiple`) go out
 //!   only to a client that set bit 2 of its Client Supported Features.
@@ -95,15 +97,15 @@
 //! ([`Server::set_change_unaware`]); it becomes change-aware when it confirms
 //! the Service Changed indication, but for a client with Robust Caching
 //! while an enhanced bearer is open ([`Server::confirm_service_changed`]).
-//! With the feature `eatt`, a change-unaware
-//! client that set Robust Caching (bit 0 of its Client Supported Features)
-//! gets Database Out Of Sync (0x12) for each request that names attribute
-//! handles, as Zephyr's ATT server answers it: Read, Read Blob, Read Multiple
-//! Variable Length, Write Request, Prepare Write, and Read By Type, but for
-//! one of includes or characteristic declarations or one over the whole range
-//! 0x0001 to 0xFFFF, as `BlueZ` reads the Database Hash with. Its Write
-//! Commands are ignored. Discovery by group, Find Information, Find By Type
-//! Value, Exchange MTU and Execute Write are served. Such a client becomes
+//! A change-unaware client that set Robust Caching (bit 0 of its Client
+//! Supported Features) gets Database Out Of Sync (0x12) for each request that
+//! names attribute handles, as Zephyr's ATT server answers it: Read, Read Blob,
+//! Write Request, with the feature `eatt` Read Multiple Variable Length and
+//! Prepare Write, and Read By Type, but for one of includes or characteristic
+//! declarations or one over the whole range 0x0001 to 0xFFFF, as `BlueZ`
+//! reads the Database Hash with. Its Write Commands are ignored. Discovery by
+//! group, Find Information, Find By Type Value, Exchange MTU and Execute
+//! Write are served. Such a client becomes
 //! change-aware, and its request is served, once it read the Database Hash
 //! on the link, or once the fixed channel answered it with the error while no
 //! enhanced bearer was open, and then sends another such request: as Zephyr's
@@ -113,10 +115,13 @@
 use crate::host::gatt::{
     AttError,
     Attr,
+    CHARACTERISTIC,
     Char,
+    DATABASE_HASH,
     DYNAMIC_MAX,
     Db,
     Handler,
+    INCLUDE,
     Kind,
     PRIMARY_SERVICE,
     PROP_NOTIFY,
@@ -126,8 +131,6 @@ use crate::host::gatt::{
     Uuid,
     Value,
 };
-#[cfg(feature = "eatt")]
-use crate::host::gatt::{CHARACTERISTIC, DATABASE_HASH, INCLUDE};
 #[cfg(feature = "eatt")] use core::mem;
 
 /// The default ATT MTU.
@@ -206,14 +209,14 @@ pub const READ_MULTIPLE_VARIABLE_RESPONSE: u8 = 0x21;
 /// Opcode of a Multiple Handle Value Notification.
 #[cfg(feature = "eatt")]
 pub const MULTIPLE_NOTIFICATION: u8 = 0x23;
-/// The Client Supported Features bits the specification defines: Robust
-/// Caching (0), Enhanced ATT Bearer (1) and Multiple Handle Value
-/// Notifications (2).
-#[cfg(feature = "eatt")]
+/// The Client Supported Features bits the specification defines.
+///
+/// Robust Caching (0), Enhanced ATT Bearer (1) and Multiple Handle Value
+/// Notifications (2). The server keeps them all, whatever it serves itself,
+/// as a client sets them once and never clears one.
 pub const CLIENT_FEATURES: u8 = 0x07;
 /// Client Supported Features bit 0: the client uses Robust Caching, and a
 /// request of it while it is change-unaware gets Database Out Of Sync (0x12).
-#[cfg(feature = "eatt")]
 pub const ROBUST_CACHING: u8 = 0x01;
 /// Client Supported Features bit 2: the client takes Multiple Handle Value
 /// Notifications.
@@ -245,7 +248,7 @@ const LOCAL_MAX: usize = DYNAMIC_MAX;
 #[non_exhaustive]
 pub enum NotifyError {
     /// The client uses Robust Caching (bit 0 of its Client Supported
-    /// Features, with the feature `eatt`) and is change-unaware
+    /// Features) and is change-unaware
     /// ([`Server::change_aware`]): no notification goes to it until it is
     /// change-aware again (Core specification, volume 3, part G, section
     /// 2.5.2.1), as Zephyr's `bt_gatt_notify_cb` refuses it.
@@ -303,12 +306,12 @@ struct Prepared {
 
 /// What Robust Caching keeps of a client on its link
 /// ([`Server::change_aware`]).
-#[cfg(feature = "eatt")]
 #[derive(Clone, Copy, Debug)]
 struct Caching {
     /// Whether an enhanced bearer is open besides the fixed channel
     /// ([`Server::set_enhanced_open`]): Database Out Of Sync on the fixed
-    /// channel then makes the client change-aware no more.
+    /// channel then makes the client change-aware no more. Never without
+    /// the feature `eatt`.
     enhanced_open: bool,
     /// Whether the client read the Database Hash on this link.
     hash_read:     bool,
@@ -327,10 +330,8 @@ pub struct Server {
     /// becomes change-aware again.
     aware:           bool,
     /// What Robust Caching keeps of the client.
-    #[cfg(feature = "eatt")]
     caching:         Caching,
     /// The client's Client Supported Features, bits 0 to 2.
-    #[cfg(feature = "eatt")]
     client_features: u8,
     /// The table.
     db:              &'static Db,
@@ -404,7 +405,6 @@ impl Server {
     /// client back: one that never enabled Service Changed's indications,
     /// such as one bonded under a table without the characteristic, would
     /// otherwise get no notification ever again.
-    #[cfg(feature = "eatt")]
     const fn check_aware(&self) -> Result<(), NotifyError> {
         if !self.aware && self.client_features & ROBUST_CACHING != 0 {
             return Err(NotifyError::ChangeUnaware);
@@ -414,7 +414,6 @@ impl Server {
 
     /// The client's Client Supported Features, bits 0 to 2: written on this
     /// link, or restored from the bond ([`Self::restore_client_features`]).
-    #[cfg(feature = "eatt")]
     #[inline]
     #[must_use = "the features are only read"]
     pub const fn client_features(&self) -> u8 { self.client_features }
@@ -422,12 +421,12 @@ impl Server {
     /// Takes the client's confirmation of the Service Changed indication,
     /// which makes it change-aware (Core specification, volume 3, part G,
     /// section 2.5.2.1) where it uses the fixed channel alone. A client that
-    /// set Robust Caching while an enhanced bearer is open, with the feature
-    /// `eatt`, stays change-unaware until it reads the
-    /// Database Hash, as Zephyr's `sc_indicate_rsp` counts the confirmation
-    /// only with `bt_att_fixed_chan_only`: a request on the bearer that the
-    /// client sent before it learned of the change would otherwise run
-    /// against the new table. Returns whether the client is change-aware.
+    /// set Robust Caching while an enhanced bearer is open (with the feature
+    /// `eatt`) stays change-unaware until it reads the Database Hash, as
+    /// Zephyr's `sc_indicate_rsp` counts the confirmation only with
+    /// `bt_att_fixed_chan_only`: a request on the bearer that the client sent
+    /// before it learned of the change would otherwise run against the new
+    /// table. Returns whether the client is change-aware.
     #[inline]
     pub const fn confirm_service_changed(&mut self) -> bool {
         #[cfg(feature = "eatt")]
@@ -560,7 +559,6 @@ impl Server {
             // The ATT MTU of an enhanced bearer is the channel's.
             return Some(error_response(out, opcode, 0, AttError::REQUEST_NOT_SUPPORTED));
         }
-        #[cfg(feature = "eatt")]
         if self.out_of_sync_gate(bearer, opcode, params) {
             // A command is ignored; a request gets the error, naming the
             // handle it starts with.
@@ -601,7 +599,6 @@ impl Server {
             _ if !is_request(opcode) => return None,
             _ => Err((0, AttError::REQUEST_NOT_SUPPORTED)),
         };
-        #[cfg(feature = "eatt")]
         if answer.is_ok() && self.reads_hash(opcode, params) {
             self.caching.hash_read = true;
         }
@@ -614,10 +611,8 @@ impl Server {
     pub const fn new(db: &'static Db) -> Self {
         Self {
             aware: true,
-            #[cfg(feature = "eatt")]
             client_features: 0,
             db,
-            #[cfg(feature = "eatt")]
             caching: Caching { enhanced_open: false, hash_read: false, out_of_sync: false },
             #[cfg(feature = "att-mtu")]
             mtu: MTU.saturating_cast(),
@@ -641,7 +636,6 @@ impl Server {
         level: Sec,
         out: &mut [u8; MTU],
     ) -> Result<usize, NotifyError> {
-        #[cfg(feature = "eatt")]
         self.check_aware()?;
         let subscribed = characteristic.cccd().is_some_and(const |index| self.subscriptions.notifying(index));
         check_notify(characteristic, subscribed, data, level)?;
@@ -698,18 +692,14 @@ impl Server {
     /// change-aware instead, and is served, once it read the Database Hash
     /// before, or once the fixed channel, its only bearer, answered one with
     /// the error (Core specification, volume 3, part G, section 2.5.2.1).
-    #[cfg(feature = "eatt")]
     fn out_of_sync_gate(&mut self, bearer: Bearer, opcode: u8, params: &[u8]) -> bool {
         if self.aware || self.client_features & ROBUST_CACHING == 0 || params.len() < 2 {
             return false;
         }
         let gated = match opcode {
-            READ_REQUEST
-            | READ_BLOB_REQUEST
-            | READ_MULTIPLE_VARIABLE_REQUEST
-            | WRITE_REQUEST
-            | WRITE_COMMAND
-            | PREPARE_WRITE_REQUEST => true,
+            READ_REQUEST | READ_BLOB_REQUEST | WRITE_REQUEST | WRITE_COMMAND => true,
+            #[cfg(feature = "eatt")]
+            READ_MULTIPLE_VARIABLE_REQUEST | PREPARE_WRITE_REQUEST => true,
             READ_BY_TYPE_REQUEST => match *params {
                 [0x01, 0x00, 0xFF, 0xFF, ..] => false,
                 [_, _, _, _, ..] => {
@@ -918,7 +908,6 @@ impl Server {
     /// Whether a request with `opcode` and `params`, answered without an
     /// error, read the Database Hash: a Read By Type of its type, or a Read,
     /// Read Blob or Read Multiple Variable Length that names its handle.
-    #[cfg(feature = "eatt")]
     fn reads_hash(&self, opcode: u8, params: &[u8]) -> bool {
         let is_hash = |bytes: &[u8; 2]| {
             self.db.attr(u16::from_le_bytes(*bytes)).is_some_and(|attr| attr.value_source() == Value::Hash)
@@ -926,6 +915,7 @@ impl Server {
         match opcode {
             READ_BY_TYPE_REQUEST => params.get(4..).is_some_and(|kind| Uuid::U16(DATABASE_HASH).matches(kind)),
             READ_REQUEST | READ_BLOB_REQUEST => params.first_chunk::<2>().is_some_and(is_hash),
+            #[cfg(feature = "eatt")]
             READ_MULTIPLE_VARIABLE_REQUEST => params.as_chunks::<2>().0.iter().any(is_hash),
             _ => false,
         }
@@ -949,7 +939,6 @@ impl Server {
     /// Adds the Client Supported Features a bond restores, `bits`, to those
     /// the client wrote on this link: a client never clears a bit, and one
     /// that wrote before the link was encrypted keeps what it wrote.
-    #[cfg(feature = "eatt")]
     #[inline]
     pub const fn restore_client_features(&mut self, bits: u8) { self.client_features |= bits & CLIENT_FEATURES; }
 
@@ -974,10 +963,7 @@ impl Server {
     /// anew.
     const fn set_aware(&mut self) {
         self.aware = true;
-        #[cfg(feature = "eatt")]
-        {
-            self.caching.out_of_sync = false;
-        }
+        self.caching.out_of_sync = false;
     }
 
     /// Notes that the client is change-aware: a pairing on the link made a
@@ -1026,7 +1012,6 @@ impl Server {
                 bytes[..16].copy_from_slice(&hash);
                 hash.len()
             },
-            #[cfg(feature = "eatt")]
             (_, Value::ClientFeatures) => {
                 bytes[0] = self.client_features;
                 1
@@ -1076,7 +1061,6 @@ impl Server {
             },
             Value::Dynamic(id) => app.write(id, data, with_response).map_err(|error| (handle, error)),
             Value::Sink => Ok(()),
-            #[cfg(feature = "eatt")]
             Value::ClientFeatures => {
                 // An empty write is 0; a client never clears a bit it set.
                 let bits = data.first().copied().unwrap_or(0) & CLIENT_FEATURES;
