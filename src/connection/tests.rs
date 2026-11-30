@@ -2021,6 +2021,30 @@ fn power_requests_for_2m_are_refused_and_round_up_without_3_dbm() {
     assert_eq!(tx_power(link.power[0].level()), 4);
 }
 
+/// A request with Delta 0 asks for no change (Core, Vol 6, Part B, 5.1.17):
+/// it reports the level in use and sets no floor, so the own control still
+/// steps down for a central close by.
+#[test]
+fn a_power_request_without_change_leaves_the_own_control_free() {
+    let mut link = connection();
+    link.handle_control(&[OP_POWER_CONTROL_REQ, 1, 0, 0], false);
+    let response = *assert_some!(link.queue.front());
+    assert_eq!(response.data[..4], [OP_POWER_CONTROL_RSP, 0, 0, LEVELS_DBM[DEFAULT_LEVEL].cast_unsigned()]);
+    assert_eq!(link.power[0].level(), DEFAULT_LEVEL);
+    // A central heard at -20 dBm: the first decision steps down.
+    for _ in 0_u8..16 {
+        link.power[0].on_packet(20);
+    }
+    assert_eq!(link.power[0].level(), DEFAULT_LEVEL - 1);
+    // A request for a change still holds the level it moves to.
+    link.handle_control(&[OP_POWER_CONTROL_REQ, 1, 0x7F, 0], false);
+    let held = link.power[0].level();
+    for _ in 0_u8..16 {
+        link.power[0].on_packet(20);
+    }
+    assert_eq!(link.power[0].level(), held);
+}
+
 #[cfg(feature = "_nrf52")]
 #[test]
 fn power_requests_validate_phy_round_up_and_keep_independent_levels() {

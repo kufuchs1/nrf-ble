@@ -17,7 +17,8 @@
 //! Afterwards the own control decides again, and each change it makes is
 //! reported to a central that asked for reports. Some centrals ask for the
 //! maximum once and never again, which a permanent floor would keep for the
-//! whole connection. A later request of the central sets a new floor.
+//! whole connection. A later request of the central sets a new floor; one
+//! with Delta 0, which asks for no change, sets none.
 //!
 //! The power never rises above a ceiling, [`CEILING_DBM`], +4 dBm, the
 //! highest level of the nRF52832 and the nRF51. On the nRF52833, which goes

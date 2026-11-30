@@ -2433,7 +2433,13 @@ impl Connection {
         let allowed = LEVELS_DBM.get(..=top).unwrap_or(&LEVELS_DBM);
         let highest = tx_power(top);
         let requested_level = allowed.iter().copied().find(|&level| i32::from(level) >= requested).unwrap_or(highest);
-        for_phy_mut(&mut self.power, request_phy).move_to(i32::from(requested_level));
+        // Delta 0 asks for no change (Core, Vol 6, Part B, 5.1.17): the
+        // answer reports the level in use and leaves the own control, and any
+        // earlier floor, as they are, so that a central reading the power now
+        // and then does not hold off its steps down.
+        if delta != 0 {
+            for_phy_mut(&mut self.power, request_phy).move_to(i32::from(requested_level));
+        }
         // The value of LE 1M and LE 2M is their bit as well.
         #[cfg(not(feature = "coded-phy"))]
         let reporting = phy;

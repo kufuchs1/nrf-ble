@@ -431,7 +431,8 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   on the other chips the ceiling is fixed and costs nothing at run time.
   A power a central asked for is kept as a floor for 1024 received packets (about 8 s of traffic at 7.5 ms); then the
   link layer decides again and reports each change to a central that asked for reports. Some centrals ask for the
-  maximum once and never again. Advertising always uses 0 dBm.
+  maximum once and never again. A request with Delta 0 asks for no change (Core, Vol 6, Part B, 5.1.17): it is
+  answered with the power in use and sets no floor. Advertising always uses 0 dBm.
 - **Connection events with several packets:** the event goes on while the central or the link layer has more data
   (MD) and another exchange fits before the next event. Received payloads wait in plain text and are handled after
   the event, so the answer within the 150 µs interframe space stays short. A control PDU, a CRC error, a payload
