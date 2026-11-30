@@ -404,11 +404,12 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   (`Link::set_suggested_length`), and then asks the central itself; a longer length only takes effect once the central
   was told and answered, or acknowledged our answer. The host learns the effective lengths from `Event::DataLength`. The
   host's fragments hold up to 251 octets and are sent in fragments as long as the central
-  receives, within its time on the air. From an `LL_PHY_RSP` or `LL_PHY_REQ` of ours that offers LE 1M while this side
-  sends on LE 2M, or an `LL_PHY_UPDATE_IND` that names LE 1M for our side, until the instant, the PDUs this side
-  prepares also fit the effective time on LE 1M, as one unacknowledged at the instant goes out again there (Core, Vol
-  6, Part B, 4.5.10; Zephyr's `pu_select_phy_timing_restrict`). A control PDU longer than 27 octets, longer than any this side knows, is
-  answered as one of the wrong length. The CCM runs in extended length mode and generates its key stream when it is
+  receives, within its time on the air. From an `LL_PHY_RSP` or `LL_PHY_REQ` of ours that offers other PHYs than the
+  one this side sends on, or an `LL_PHY_UPDATE_IND` that names another for our side, until the instant, the PDUs this
+  side prepares also fit the effective time on each of those that may take fewer octets (LE 1M from LE 2M, LE 1M and
+  LE 2M from LE Coded, LE Coded from either), as one unacknowledged at the instant goes out again on the PHY the update
+  names (Core, Vol 6, Part B, 4.5.10; Zephyr's `pu_select_phy_timing_restrict` likewise, with a single PHY). A control
+  PDU longer than 27 octets, longer than any this side knows, is answered as one of the wrong length. The CCM runs in extended length mode and generates its key stream when it is
   armed, as in Zephyr, instead of at radio READY.
 - **LE 2M PHY** (nRF52 chips only) when the central supports it, which halves the airtime of every packet: the link
   layer asks for it once the link is encrypted and answers the central's own request. A central whose features name
@@ -792,9 +793,10 @@ the specification's, not measured with this crate.
   only the least of 328 µs, as in 4.5.10 and in Zephyr: with a central that announces 17040 µs it is 17040 µs, more
   than the 2120 µs that 251 octets take there, and the octets bound the packets. From an `LL_PHY_RSP` or `LL_PHY_REQ`
   of ours that offers LE Coded to a central that receives it, or an `LL_PHY_UPDATE_IND` that names it for our side,
-  until the instant, the PDUs this side prepares also fit its effective time on LE Coded, 27 octets with a MIC at the
-  least time, as one unacknowledged at the instant goes out again with S=8 or S=2 (Zephyr restricts the time likewise
-  in `pu_select_phy_timing_restrict`). A PDU already on the air when the procedure starts keeps its length; one that
+  until the instant, the PDUs this side prepares also fit its effective time on LE Coded with this side's coding, at
+  the least time 27 octets with a MIC with S=8 and 136 with S=2, as one unacknowledged at the instant goes out again
+  there (Zephyr restricts the time likewise in `pu_select_phy_timing_restrict`). With S=2 LE Coded's least time takes
+  more than LE 1M in an effective time below about 1200 µs, so a procedure that offers both holds the PDUs to each. A PDU already on the air when the procedure starts keeps its length; one that
   is still unacknowledged at the instant can then outlast the effective time there.
 - **Power control:** one control per PHY of the power control procedures, LE Coded with S=8 and with S=2 being PHYs 3
   and 4. Its targets are those of LE 1M; LE Coded's better sensitivity is not taken into account.
