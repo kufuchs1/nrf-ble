@@ -166,11 +166,20 @@
 //! `sc_indicate` sends it on such a reconnection. Its confirmation, or with
 //! the feature `eatt` Robust Caching's way, makes the client change-aware;
 //! the bond then records the table's layout, and
-//! [`ConnEvent::BondUpdated`] hands it to the application to store. Without
-//! a confirmation, which `BlueZ` sends for every indication, the client stays
-//! change-unaware, and no other indication follows on the link: there is no
-//! 30 s transaction timer. A new bond keeps the table's layout and sends
-//! nothing.
+//! [`ConnEvent::BondUpdated`] hands it to the application to store.
+//!
+//! The indication is an ATT transaction, which its confirmation completes
+//! within [`ATT_TIMEOUT`] (30 s) of when the link layer took it (Core
+//! specification, volume 3, part F, section 3.3.3). Without one, the
+//! transaction has failed: as Zephyr's `att_timeout` does, the fixed channel
+//! sends and takes no more ATT PDUs, its response waiting is dropped, the
+//! application's notifications are refused, and the link ends with
+//! [`REMOTE_USER`]. With the feature `eatt` the enhanced bearers serve on
+//! until the link ends, as Zephyr detaches only the bearer that timed out.
+//! The client stays change-unaware and the bond keeps its layout, so the
+//! next link sends the indication again; a confirmation that comes later
+//! counts for nothing. No other indication follows on a link. A new bond
+//! keeps the table's layout and sends nothing.
 //!
 //! Not served: other indications; the LE credit based channels of LE Credit
 //! Based Flow Control mode, and without the feature `eatt` the enhanced ones;
@@ -238,6 +247,14 @@ pub const PARAMS_IDLE: Duration = Duration::from_millis(1500);
 pub const NOTIFY_DEPTH: u8 = 2;
 /// The longest wait for the response to our connection parameter request.
 pub const SIGNALLING_TIMEOUT: Duration = Duration::from_secs(30);
+/// The longest wait for the confirmation of an indication.
+///
+/// It is the ATT transaction timeout (Core specification, volume 3, part F,
+/// section 3.3.3), counted from when the link layer took the indication.
+/// Then the transaction has failed, the fixed channel sends and takes no
+/// more ATT PDUs, and the link ends with [`REMOTE_USER`], as Zephyr's
+/// `att_timeout` ends it.
+pub const ATT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest wait for our Pairing Failed to be acknowledged before the
 /// link ends.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -509,6 +526,21 @@ struct LinkState {
     security:        Option<Instant>,
     /// Where the link is with the Service Changed indication.
     service_changed: Indication,
+    /// The fixed channel's transaction of an indication.
+    transaction:     Transaction,
+}
+
+/// The fixed channel's transaction of an indication, which waits for its
+/// confirmation for [`ATT_TIMEOUT`] at most.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Transaction {
+    /// It timed out: the fixed channel sends and takes no more ATT PDUs, and
+    /// the link ends.
+    Failed,
+    /// No indication waits for its confirmation.
+    Idle,
+    /// An indication waits for its confirmation until the instant.
+    Waiting(Instant),
 }
 
 /// Where a link is with the Service Changed indication, which goes once to a
@@ -665,6 +697,11 @@ impl Engine {
     /// response slot `slot`.
     fn att_pdu(&mut self, app: &dyn Handler, slot: AttSlot, pdu: &[u8], encrypted: bool, now: Instant) {
         let Some(link) = self.link.as_mut() else { return };
+        if slot == AttSlot::Fixed && link.transaction == Transaction::Failed {
+            // A transaction of the fixed channel timed out: it takes no more
+            // ATT PDUs, not even a late confirmation.
+            return;
+        }
         link.activity = now;
         let received = if encrypted && link.key.is_some() { Sec::Encrypted } else { Sec::Open };
         if received == Sec::Encrypted {
@@ -678,8 +715,11 @@ impl Engine {
         if pdu.first() == Some(&att::CONFIRMATION)
             && slot == AttSlot::Fixed
             && let Some(confirmed) = self.link.as_mut()
+            && mem::replace(&mut confirmed.transaction, Transaction::Idle) != Transaction::Idle
             && confirmed.service_changed == Indication::Sent
         {
+            // The confirmation completes the transaction of the indication
+            // waiting for it, Service Changed's.
             confirmed.service_changed = Indication::Idle;
             #[cfg(feature = "eatt")]
             self.att.set_enhanced_open(BearerId::all().any(|bearer| self.ecfc.is_open(bearer)));
@@ -746,6 +786,29 @@ impl Engine {
         self.learn_layout();
     }
 
+    /// Fails the fixed channel's transaction, which timed out, as Zephyr's
+    /// `att_timeout` does: the channel sends and takes no more ATT PDUs, its
+    /// response waiting is dropped, unless it is part sent and goes on to its
+    /// end, and the link ends with [`REMOTE_USER`], unless it ends already.
+    /// An unconfirmed Service Changed indication leaves the client
+    /// change-unaware and the bond with the layout it kept, so the next link
+    /// sends the indication again.
+    fn att_timeout(&mut self) {
+        let Some(link) = self.link.as_mut() else { return };
+        warn!("att: no confirmation of the indication in 30 s: the link ends");
+        link.transaction = Transaction::Failed;
+        let sending = self
+            .sending
+            .is_some_and(|(source, segmenter)| source == Source::Att(AttSlot::Fixed) && segmenter.is_mid_pdu());
+        if !sending && self.response.take().is_some() && link.inputs == Inputs::Answering(AttSlot::Fixed) {
+            link.inputs = Inputs::Open;
+        }
+        if !link.fate.closing && link.ending.is_none() {
+            link.fate.closing = true;
+            self.commands.disconnect = Some((link.info.epoch, REMOTE_USER));
+        }
+    }
+
     /// Whether the link is encrypted with a key of authenticated pairing:
     /// that of a Passkey Entry pairing, as it was when the key went to the
     /// link layer, or the bond's, if its pairing was.
@@ -807,6 +870,7 @@ impl Engine {
             params:          info.params,
             security:        Some(security),
             service_changed: Indication::Idle,
+            transaction:     Transaction::Idle,
         });
         self.events.epoch = Some(info.epoch);
         self.events.flags = 0;
@@ -1072,6 +1136,7 @@ impl Engine {
             Source::Indication => {
                 if let Some(link) = self.link.as_mut() {
                     link.service_changed = Indication::Sent;
+                    link.transaction = Transaction::Waiting(now.checked_add(ATT_TIMEOUT).unwrap_or(Instant::MAX));
                 }
             },
             Source::Reply => self.sig_replies.pop(),
@@ -1313,12 +1378,17 @@ impl Engine {
         let ready = (link.encrypted && !link.discovery.ready).then(|| link.activity.checked_add(link.ready_idle()));
         let params = (link.discovery.ready && !link.asked && self.config.params.is_some())
             .then(|| link.activity.checked_add(PARAMS_IDLE));
+        let confirmation = match link.transaction {
+            Transaction::Waiting(deadline) => Some(deadline),
+            Transaction::Failed | Transaction::Idle => None,
+        };
         [
             self.smp.deadline(),
             link.security,
             ready.flatten(),
             params.flatten(),
             link.asking,
+            confirmation,
             link.ending.map(|end| end.1),
             #[cfg(feature = "eatt")]
             self.ecfc.deadline(),
@@ -1531,6 +1601,7 @@ impl Engine {
             link.asking = None;
             self.signal.cancel();
         }
+        let timed_out = matches!(link.transaction, Transaction::Waiting(deadline) if now >= deadline);
         let idle = now.checked_duration_since(link.activity).unwrap_or(Duration::MIN);
         if link.encrypted && !link.discovery.ready && idle >= link.ready_idle() {
             link.discovery.ready = true;
@@ -1545,6 +1616,9 @@ impl Engine {
             {
                 self.sig_req = self.signal.request_params(range);
             }
+        }
+        if timed_out {
+            self.att_timeout();
         }
     }
 

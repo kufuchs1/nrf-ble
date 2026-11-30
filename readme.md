@@ -135,8 +135,10 @@ Changed is taken as change-unaware, its subscriptions moved to the places the ne
 tell it: only a client that reads the Database Hash on reconnection, as BlueZ does, finds the change and discovers
 again. A client that caches the table of a bonded device without reading the hash, as Windows and macOS may, keeps
 its old handles, and when adding Service Changed moved them, it has to pair again once. The indication tells any
-client that enabled it. There is no 30 s confirmation timer: without a confirmation the client stays change-unaware,
-and the next link sends the indication again.
+client that enabled it. The indication is an ATT transaction, which the client's confirmation is to complete within
+30 s (`ATT_TIMEOUT`); without one the transaction fails as in Zephyr: the fixed channel sends and takes no more ATT
+PDUs, the enhanced bearers serve on until the link ends with Remote User Terminated (0x13), and the client stays
+change-unaware, so the next link sends the indication again.
 
 ## Optional features
 

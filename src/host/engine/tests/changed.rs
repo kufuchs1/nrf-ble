@@ -353,3 +353,95 @@ fn a_bond_from_a_table_without_service_changed_gets_no_indication_it_never_enabl
     assert_eq!(report.bytes().get(4..), Some(&[0x1B, BATTERY.handle().to_le_bytes()[0], 0, 80][..]));
     assert!(!assert_some!(engine.bond()).layout_known(&DB));
 }
+
+/// The calls of the link layer the engine asks for at `now`, with nothing
+/// in flight.
+fn commands(engine: &mut Engine, now: Instant) -> Vec<Command> {
+    let mut taken = Vec::new();
+    while let Some(command) = engine.take_command(0, now) {
+        taken.push(command);
+    }
+    taken
+}
+
+/// An indication the client never confirms fails its ATT transaction 30 s
+/// after it went, as Zephyr's `att_timeout` fails it: the link ends with
+/// Remote User Terminated, the fixed channel takes and sends no ATT PDU
+/// more, so a late confirmation counts for nothing, and the bond keeps its
+/// layout, so the next link indicates again.
+#[test]
+fn an_unconfirmed_indication_times_out_and_ends_the_link() {
+    let mut device = Device(9);
+    let (mut engine, epoch) = reconnect(bond(true, 0, true));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(10))), [INDICATION]);
+    engine.on_time(at(30_009));
+    assert_eq!(engine.next_deadline(), Some(at(10).checked_add(ATT_TIMEOUT).unwrap_or(Instant::MAX)));
+    assert!(
+        !commands(&mut engine, at(30_009))
+            .iter()
+            .any(|command| matches!(command, Command::Disconnect { epoch: _, reason: _ }))
+    );
+    // A request whose response waits when the transaction times out.
+    receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(30_009));
+    engine.on_time(at(30_010));
+    assert_eq!(commands(&mut engine, at(30_010)), [Command::Disconnect { epoch, reason: REMOTE_USER }]);
+    assert!(att_pdus(&drain(&mut engine, 4, at(30_010))).is_empty(), "the response is dropped");
+    receive_as(&mut engine, &mut device, 4, &[0x1E], true, at(30_020));
+    receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(30_020));
+    assert!(att_pdus(&drain(&mut engine, 4, at(30_020))).is_empty(), "nothing on the fixed channel");
+    assert!(!engine.has_output());
+    assert_eq!(engine.notification(epoch, BATTERY, &[80]).err(), Some(NotifyError::Disconnected));
+    assert_eq!(engine.take_event(epoch), Some(ConnEvent::Ready));
+    assert_eq!(engine.take_event(epoch), None, "no layout to store");
+    let kept = assert_some!(engine.bond()).clone();
+    assert!(!kept.layout_known(&DB));
+    engine.on_event(&Event::Disconnected(0x16), at(30_030));
+    assert_eq!(engine.take_event(epoch), Some(ConnEvent::Disconnected(0x16)));
+    let (mut next, _) = reconnect(kept);
+    assert_eq!(att_pdus(&drain(&mut next, 4, at(10))), [INDICATION]);
+}
+
+/// A confirmation within the 30 s completes the transaction: its timer
+/// stops, and the link goes on.
+#[test]
+fn a_confirmation_in_time_stops_the_transaction_timer() {
+    let mut device = Device(9);
+    let (mut engine, epoch) = reconnect(bond(true, 0, true));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(10))), [INDICATION]);
+    receive_as(&mut engine, &mut device, 4, &[0x1E], true, at(29_000));
+    assert!(updated(&mut engine, epoch).layout_known(&DB));
+    engine.on_time(at(60_000));
+    assert!(
+        !commands(&mut engine, at(60_000))
+            .iter()
+            .any(|command| matches!(command, Command::Disconnect { epoch: _, reason: _ }))
+    );
+    assert!(engine.next_deadline().is_none_or(|deadline| deadline > at(60_000)));
+    receive_as(&mut engine, &mut device, 4, &read_battery(), true, at(60_000));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(60_000))), [[0x0B, 90]]);
+}
+
+/// The timeout fails the fixed channel only, as Zephyr detaches only the
+/// bearer that timed out: an enhanced bearer still serves its requests until
+/// the link ends.
+#[cfg(feature = "eatt")]
+#[test]
+fn the_timeout_leaves_the_enhanced_bearers_serving_until_the_link_ends() {
+    use super::sim::{Kernel, On, Sim};
+    let mut sim = Sim::reconnect(Engine::new(&DB, example::CONFIG), bond(true, 0, true), Kernel::linux());
+    sim.encrypt();
+    assert!(sim.kernel.notifications.iter().any(|entry| entry.0 == On::Fixed && entry.1.as_slice() == INDICATION));
+    sim.kernel.connect_eatt(2);
+    sim.pump();
+    let bearers = sim.kernel.bearers();
+    let bearer = *assert_some!(bearers.first());
+    sim.advance(ATT_TIMEOUT.as_millis());
+    let answered = sim.kernel.responses.len();
+    sim.kernel.request_on(On::Fixed, &read_battery());
+    sim.pump();
+    assert_eq!(sim.kernel.responses.len(), answered, "the fixed channel answers no more");
+    sim.kernel.request_on(On::Chan(bearer), &read_battery());
+    sim.pump();
+    let served = assert_some!(sim.kernel.responses.last());
+    assert_eq!((served.0, served.2.clone()), (On::Chan(bearer), vec![0x0B, 90]));
+}
