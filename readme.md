@@ -355,13 +355,13 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   with LMP PDU Not Allowed (0x24). As in Zephyr, a PDU of the reserved LLID 0b00 is acknowledged and dropped, and so
   is any PDU without payload, whatever its LLID: it carries no MIC on an encrypted link (Core, Vol 6, Part B, 2.4),
   uses no packet counter, and reaches neither the host nor the control procedures, in every encryption phase.
-- **Link end:** a link whose central sends nothing in its first six connection intervals ends with Connection Failed
-  to be Established (0x3E); the supervision timeout runs from the central's first packet on, also where it is shorter
-  than those six intervals (Core, Vol 6, Part B, 4.5.2), and starts again at the instant of a connection update, with
-  the new timeout, as in Zephyr. The host reads every packet the link acknowledged before it
-  gets `Event::Disconnected`; requests of
-  the host for a link that ended cannot reach the next one, and every link starts with the default authenticated
-  payload timeout.
+- **Link end:** a link whose central sends nothing in its first six connection intervals ends with Connection Failed to
+  be Established (0x3E) once the sixth transmit window (event 5) passed unheard, as Zephyr counts them down; no window
+  opens at the deadline itself. The supervision timeout runs from the central's first packet on, also where it is
+  shorter than those six intervals (Core, Vol 6, Part B, 4.5.2), and starts again at the instant of a connection update,
+  with the new timeout, as in Zephyr. The host reads every packet the link acknowledged before it gets
+  `Event::Disconnected`; requests of the host for a link that ended cannot reach the next one, and every link starts
+  with the default authenticated payload timeout.
 - **RSSI:** `Link::rssi` gives the averaged signal strength of the central's packets. The sample of a packet whose
   answer was in place only after the radio started sending it is left out, as our own packet may have measured it.
 - **Keys:** keys the host gave, and the keys of a link, are overwritten once they are no longer needed, where the

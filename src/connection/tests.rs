@@ -252,6 +252,29 @@ fn before_the_first_packet_only_the_establishment_deadline_ends_the_link() {
     assert!(matches!(link.ended(first.after(link.timeout)), Some(Ended::Lost)));
 }
 
+/// A central that sends nothing is listened for at six transmit windows,
+/// events 0 to 5, as Zephyr counts them down: the miss of the sixth ends the
+/// link rather than opening a seventh window at the establishment deadline.
+#[test]
+fn a_link_that_hears_nothing_in_six_transmit_windows_fails_to_establish() {
+    let mut link = connection();
+    let deadline = assert_some!(link.establishment_deadline);
+    for event in 0_u16..6_u16 {
+        assert_eq!(link.abort, None, "event {event}");
+        let window = link.window();
+        let channel = link.hopping.channel(&link.map, link.counter);
+        link.note_miss(channel, window);
+        link.counter = link.counter.wrapping_add(1);
+    }
+    assert_eq!(link.abort, Some(ERROR_FAILED_TO_ESTABLISH));
+    // The window that would come next starts at the deadline.
+    assert!(matches!(link.expect, Expect::Window { start, size: _ } if start == deadline));
+    assert!(
+        link.ended(deadline.before(link.interval))
+            .is_some_and(|ended| matches!(ended, Ended::Error(ERROR_FAILED_TO_ESTABLISH)))
+    );
+}
+
 #[test]
 fn encryption_deadline_is_not_refreshed_by_received_traffic() {
     let mut link = connection();

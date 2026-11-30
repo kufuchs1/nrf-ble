@@ -2738,7 +2738,16 @@ impl Connection {
             rssi
         );
         if let Expect::Window { start, size } = self.expect {
-            self.expect = Expect::Window { start: start.after(self.interval), size };
+            let next = start.after(self.interval);
+            // Six transmit windows, events 0 to 5, are listened at before the
+            // link fails to establish, as Zephyr counts them down
+            // (`connect_expire` in `ull_conn.c`): a window from the deadline
+            // on is not (Core, Vol 6, Part B, 4.5.2). The deadline itself is
+            // only checked between events, after the next window opened.
+            if self.establishment_deadline.is_some_and(|deadline| deadline.reached_by(next)) {
+                self.abort = Some(ERROR_FAILED_TO_ESTABLISH);
+            }
+            self.expect = Expect::Window { start: next, size };
         }
     }
 
