@@ -381,10 +381,12 @@ pub struct Stats {
     /// Receptions the radio wrote into a TX slot, past the longest PDU it
     /// holds: the radio pointed at the slot when a reception started.
     pub slot_overruns:     u32,
-    /// Answers with different PHYs per direction that were not sent: their
-    /// start from TIMER0, within the interframe space after the central's
-    /// packet, had passed once they were in place. The central sends its
-    /// packet again.
+    /// Answers that were not sent as their start had passed once armed:
+    /// with different PHYs per direction the start from TIMER0, within the
+    /// interframe space after the central's packet, once the answer was in
+    /// place, and after a packet of ours the turnaround to answer the
+    /// central's next packet, armed only once that packet had ended. The
+    /// central sends its packet again.
     pub unsent:            u32,
 }
 
@@ -1899,8 +1901,15 @@ impl Connection {
                 return Some(anchor);
             }
             self.start_decryption(radio);
-            radio.wait_switched();
-            radio.set_turnaround(Turnaround::Transmit);
+            if !radio.turn_to_answer() {
+                // The central's packet ended before its answer was armed:
+                // heard but not taken, it ends the event as a packet not
+                // heard does, and the central sends it again.
+                self.reception.after_ours(self.phy, true);
+                self.stats.unsent = self.stats.unsent.wrapping_add(1);
+                self.stop_listening(radio);
+                return Some(anchor);
+            }
             let listen_until =
                 clock.end_time().after(T_IFS_US).after(Micros(self.phy.address_offset_us())).after(RX_TAIL_US);
             let heard = Self::wait_address(radio, clock, listen_until);
@@ -3619,10 +3628,11 @@ impl Connection {
         }
     }
 
-    /// Stops listening once no access address came by the deadline: first
-    /// the PPI channel from the access address to the CCM, so that an access
-    /// address from then on starts no decryption, then the radio, then the
-    /// decryption one started before the channel went off.
+    /// Stops listening once no access address came by the deadline, or once
+    /// a packet came that the event does not answer: first the PPI channel
+    /// from the access address to the CCM, so that an access address from
+    /// then on starts no decryption, then the radio, then the decryption one
+    /// started before the channel went off.
     fn stop_listening(&self, radio: &mut Radio<'_>) {
         crypto::disarm();
         radio.disable();

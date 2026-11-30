@@ -1,8 +1,168 @@
-//! The PHYs' values in the link layer's fields and their times on air.
+//! The PHYs' values in the link layer's fields and their times on air, and
+//! the turnarounds of a connection event.
 
-use super::Phy;
 #[cfg(feature = "coded-phy")]
 use super::{CODED_ADDRESS_US, Coding};
+use super::{Phy, Switching, Turnaround, turn_after_answer, turn_to_answer};
+use core::slice::Iter;
+
+/// When the stand-in's turnaround timer enables the radio after the END of
+/// our packet: the receiver's start on LE 1M, about 100 us
+/// (`Phy::listen_offset_us`).
+const RXEN_US: u32 = 100;
+/// When it enables the radio after the END of the central's packet: our
+/// answer's start, about 110 us (`Phy::response_offset_us`).
+const TXEN_US: u32 = 110;
+/// From the receiver's start to the END of the central's empty PDU on LE 1M,
+/// one interframe space after ours: 150 us and its 80 us on the air.
+const RX_END_US: u32 = 150 + 80 - RXEN_US;
+/// From our answer's start to its END: an empty PDU on LE 1M.
+const TX_END_US: u32 = 150 + 80 - TXEN_US;
+
+/// A stand-in for the radio and the nRF52 chips' turnaround timer through a
+/// connection event of empty PDUs on LE 1M, in microseconds.
+///
+/// An armed turnaround starts the timer at the END of the packet under way,
+/// and its compare enables the radio once: the next END starts the timer
+/// again, whose compare enables nothing. Arming stops the timer and clears
+/// its compare. Each arming takes the CPU time of `delays`, before and after
+/// it: a CPU held up by an interrupt.
+struct Air<'delays> {
+    /// The timer's offset while a turnaround is armed, which an END then
+    /// starts: channel 4.
+    armed:    Option<u32>,
+    /// Time of the timer's compare, once an END started it.
+    compare:  Option<u32>,
+    /// The compare event, until a wait took it.
+    compared: bool,
+    /// The CPU time before and after each arming.
+    delays:   Iter<'delays, (u32, u32)>,
+    /// What the timer's next compare enables, once: channel 5 in its group.
+    enable:   Option<Turnaround>,
+    /// The END event, until a wait or the reception's preparation took it.
+    end:      bool,
+    /// Time of the END of the packet on the air.
+    end_at:   Option<u32>,
+    /// Whether a wait found nothing that would end it.
+    hung:     bool,
+    /// The time.
+    now:      u32,
+    /// The packets of the central received and our packets sent.
+    packets:  (u32, u32),
+    /// When the radio was stopped.
+    stopped:  Option<u32>,
+}
+
+impl<'delays> Air<'delays> {
+    /// The radio receiving the central's first packet, which ends at 230 us,
+    /// with the turnaround to answer it armed.
+    fn new(delays: &'delays [(u32, u32)]) -> Self {
+        Self {
+            armed:    Some(TXEN_US),
+            compare:  None,
+            compared: false,
+            delays:   delays.iter(),
+            enable:   Some(Turnaround::Transmit),
+            end:      false,
+            end_at:   Some(RX_END_US.strict_add(RXEN_US)),
+            hung:     false,
+            now:      0,
+            packets:  (1, 0),
+            stopped:  None,
+        }
+    }
+
+    /// The time of the next END or compare.
+    fn next_event(&self) -> Option<u32> {
+        match (self.end_at, self.compare) {
+            (Some(end), Some(compare)) => Some(end.min(compare)),
+            (end, compare) => end.or(compare),
+        }
+    }
+
+    /// Lets the time run to `until`, with the ENDs and the compares on the
+    /// way.
+    fn run_to(&mut self, until: u32) {
+        while let Some(at) = self.next_event().filter(|&at| at <= until) {
+            self.step(at);
+        }
+        self.now = self.now.max(until);
+    }
+
+    /// Takes the END or the compare at `at`.
+    fn step(&mut self, at: u32) {
+        self.now = at;
+        if self.end_at == Some(at) {
+            self.end_at = None;
+            self.end = true;
+            self.compare = self.armed.map(|offset| at.strict_add(offset));
+            return;
+        }
+        self.compare = None;
+        self.compared = true;
+        match self.enable.take() {
+            Some(Turnaround::Receive) => {
+                self.end_at = Some(at.strict_add(RX_END_US));
+                self.packets.0 = self.packets.0.strict_add(1);
+            },
+            Some(Turnaround::Transmit) => {
+                self.end_at = Some(at.strict_add(TX_END_US));
+                self.packets.1 = self.packets.1.strict_add(1);
+            },
+            Some(Turnaround::None) | None => {},
+        }
+    }
+
+    /// Sleeps until the radio ends a packet, and clears the END event, as
+    /// `Radio::wait_end` does.
+    fn wait_end(&mut self) {
+        while !self.end {
+            let Some(at) = self.next_event() else {
+                self.hung = true;
+                return;
+            };
+            self.step(at);
+        }
+        self.end = false;
+    }
+}
+
+impl Switching for Air<'_> {
+    fn arm_turnaround(&mut self, turnaround: Turnaround) {
+        let (before, after) = self.delays.next().copied().unwrap_or_default();
+        self.run_to(self.now.strict_add(before));
+        self.compare = None;
+        self.compared = false;
+        self.armed = match turnaround {
+            Turnaround::None => None,
+            Turnaround::Receive => Some(RXEN_US),
+            Turnaround::Transmit => Some(TXEN_US),
+        };
+        self.enable = self.armed.and(Some(turnaround));
+        self.run_to(self.now.strict_add(after));
+    }
+
+    fn await_switch(&mut self) {
+        while !self.compared {
+            let Some(at) = self.next_event() else {
+                self.hung = true;
+                return;
+            };
+            self.step(at);
+        }
+        self.compared = false;
+    }
+
+    fn packet_ended(&self) -> bool { self.end }
+
+    fn stop(&mut self) {
+        self.stopped = Some(self.now);
+        self.armed = None;
+        self.enable = None;
+        self.compare = None;
+        self.end_at = None;
+    }
+}
 
 /// The vectors of the time on air: an empty PDU, and 27 octets of payload
 /// with a MIC, the default data length's 328 us on LE 1M.
@@ -81,4 +241,78 @@ fn the_link_layer_values_of_le_coded() {
     assert!(Phy::CodedS8.with_coding(Coding::S2) == Phy::CodedS2);
     assert!(Phy::CodedS2.with_coding(Coding::S8) == Phy::CodedS8);
     assert!(Phy::M2.with_coding(Coding::S2) == Phy::M2);
+}
+
+/// Runs the turnarounds of a connection event over `air` as
+/// `Connection::exchange` does, with more data on both sides, for at most
+/// `exchanges` answers. Returns whether every exchange went on.
+fn exchange(air: &mut Air<'_>, exchanges: u32) -> bool {
+    air.wait_end();
+    for _ in 0..exchanges {
+        if !turn_after_answer(air, true) {
+            return false;
+        }
+        air.wait_end();
+        // The reception's preparation clears the END of our answer.
+        air.end = false;
+        if air.hung || !turn_to_answer(air) {
+            return false;
+        }
+        air.wait_end();
+        if air.hung {
+            return false;
+        }
+    }
+    true
+}
+
+/// Turnarounds armed in time carry the event on, also with the CPU held up
+/// short of the packets' ends.
+#[test]
+fn turnarounds_armed_in_time_carry_the_exchange_on() {
+    let mut air = Air::new(&[(100, 0); 8]);
+    assert!(exchange(&mut air, 4));
+    assert!(!air.hung && air.stopped.is_none());
+    assert_eq!(air.packets, (5, 4));
+}
+
+/// A turnaround to answer that the CPU arms only once the central's packet
+/// ended ends the event with the radio stopped and that packet unanswered,
+/// instead of waiting for a compare that never comes.
+#[test]
+fn a_turnaround_to_answer_armed_after_the_central_s_packet_ended_ends_the_event() {
+    // The answer to the first packet is armed in time, and the CPU then
+    // held up past the second packet's end, 130 us after the receiver's
+    // start.
+    let delays = [(0, 0), (RX_END_US.strict_add(20), 0)];
+    let mut air = Air::new(&delays);
+    assert!(!exchange(&mut air, 4));
+    assert!(!air.hung, "the exchange waited for a turnaround that never came");
+    assert!(air.stopped.is_some());
+    assert_eq!(air.packets, (2, 1), "the late packet is not answered");
+    air.run_to(air.now.strict_add(1000));
+    assert_eq!(air.packets, (2, 1));
+}
+
+/// An END that comes just after the arming started the timer, but the check
+/// sees it: the radio is stopped before the timer's compare sends anything.
+#[test]
+fn an_end_just_after_the_arming_sends_nothing() {
+    let delays = [(0, 0), (RX_END_US.strict_sub(1), 2)];
+    let mut air = Air::new(&delays);
+    assert!(!exchange(&mut air, 4));
+    assert!(!air.hung && air.stopped.is_some());
+    air.run_to(air.now.strict_add(1000));
+    assert_eq!(air.packets, (2, 1));
+}
+
+/// A turnaround to receive armed only once our answer ended stops the
+/// radio: the event ends as without more data.
+#[test]
+fn a_turnaround_to_receive_armed_after_our_answer_ended_ends_the_event() {
+    let delays = [(TX_END_US.strict_add(20), 0)];
+    let mut air = Air::new(&delays);
+    assert!(!exchange(&mut air, 4));
+    assert!(!air.hung && air.stopped.is_some());
+    assert_eq!(air.packets, (1, 1));
 }

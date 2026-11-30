@@ -406,7 +406,11 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   as a retransmission, and never sends the received packet back; within the interframe space nothing writes to the
   buffer the radio points at but that header byte. The nRF52 chips prepare the next PDU while their answer goes out,
   so an event carries several PDUs of ours; the nRF51 prepares between events only and sends one new PDU per event
-  until its timing is measured.
+  until its timing is measured. Within an event the turnaround after a packet is armed once the one before it
+  enabled the radio; one armed only after its packet had ended, by a CPU held up for about 130 µs, would never
+  enable the radio. So the link layer checks the packet's END once it armed the turnaround: the turnaround to receive
+  after our answer then ends the event as without more data, and the one to answer the central's packet ends it as
+  after a packet not heard, unanswered, which the central sends again.
 - **Host data before an event:** the next PDU is prepared before the link layer sleeps towards an event, and the sleep
   wakes on the host's signal, so data the host queues meanwhile is prepared again and goes out at that event while at
   least 500 µs remain. The sleep listens for the host only until the crystal starts, 300 µs plus the crystal's lead
@@ -823,16 +827,17 @@ nrf-pac's build script with "Multiple nrfxx Cargo features enabled", as both chi
   from the start of `Connection::respond` to the packet pointer, and about 100 more from the wake-up at the END
   (emulated on an nRF51 firmware's release build). The 10 s report and the end of each link log its counters: `R retx (A
   with ack), K acked (D data), L late (La on ack), U unsent, answer max X us (ack Y us), F fallback, prepare max P us,
-  setup max S us`, where `late` counts answers in place only after the radio started sending, `unsent` on the nRF52
-  chips the answers with different PHYs per direction whose start from TIMER0 had passed once they were in place,
-  which are not sent, so that the central sends its packet again, `answer max` the time from the END
-  until the answer was in place, `retx with ack` the central's retransmissions that acknowledged ours, which also follow
-  late answers without an acknowledgement (`late` less `on ack`), as those sent our PDU with its previous flags, so that
-  only a count beyond those points to an answer the central did not take, such as an echo of its packet, `prepare max`
-  the time preparing and sealing the next PDU takes between events, and `setup max` the time from TIMER0's restart,
-  300 µs before the radio's start, until that start is programmed: a late crystal and the radio's setup. The first eight
-  events of a link log both headers of their first exchange, every control PDU of ours logs when it is sent and
-  acknowledged, and the radio's packet layout is logged once per link.
+  setup max S us`, where `late` counts answers in place only after the radio started sending, `unsent` the answers
+  not sent as their start had passed once armed, so that the central sends its packet again: on the nRF52 chips those
+  with different PHYs per direction whose start from TIMER0 had passed once they were in place, and on every chip
+  those to a packet within an event whose turnaround was armed only once that packet had ended, `answer max` the time
+  from the END until the answer was in place, `retx with ack` the central's retransmissions that acknowledged ours,
+  which also follow late answers without an acknowledgement (`late` less `on ack`), as those sent our PDU with its
+  previous flags, so that only a count beyond those points to an answer the central did not take, such as an echo of
+  its packet, `prepare max` the time preparing and sealing the next PDU takes between events, and `setup max` the
+  time from TIMER0's restart, 300 µs before the radio's start, until that start is programmed: a late crystal and the
+  radio's setup. The first eight events of a link log both headers of their first exchange, every control PDU of ours
+  logs when it is sent and acknowledged, and the radio's packet layout is logged once per link.
   On the nRF51 the answer sets the turnaround after it at once, as the radio's own turnaround follows the END of our
   answer, about 230 µs after the central's for an empty PDU, also when the answer is late.
   The advertiser points the radio at the scan response once a request's access address came and stops at once for

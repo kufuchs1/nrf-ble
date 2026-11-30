@@ -201,6 +201,10 @@ fn on_channel(
         return None;
     }
     radio.wait_switched();
+    // The answer is armed before the access address of our packet is
+    // cleared: a request that ended before the arming, which would start no
+    // answer, loses its address with ours, and the listen ends at its
+    // deadline with the radio stopped, as for a request not heard.
     radio.set_turnaround(Turnaround::Transmit);
     radio.clear_address();
     let deadline = clock.end_time().after(Micros(LISTEN_US));
