@@ -16,7 +16,11 @@ use crate::{
     pdu::BUFFER_LEN,
 };
 use alloc::{vec, vec::Vec};
-use core::{iter::from_fn, ops::RangeInclusive};
+use core::{
+    iter::from_fn,
+    ops::RangeInclusive,
+    pin::{Pin, pin},
+};
 
 /// The connection request of the tests' connections: `CONNECT_IND`
 /// parameters, window offset 0 and size 1.
@@ -311,6 +315,52 @@ fn security_notification_survives_host_queue_pressure() {
     assert!(link.encryption_change.is_none());
     assert_eq!(available.take_event(), Some(Event::Encryption { on: true, refresh: false, status: 0 }));
     assert_eq!(queued(&available), 0);
+}
+
+/// Polls `future` once: its output, `None` if it blocks.
+fn poll_once<F>(future: Pin<&mut F>) -> Option<F::Output>
+where
+    F: Future,
+{
+    use core::task::{Context, Poll, Waker};
+    match future.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+#[test]
+fn a_held_encryption_change_reaches_the_host_before_the_end_of_the_link() {
+    let lengths = Event::DataLength([27, 328, 27, 328]);
+    let encrypted = Event::Encryption { on: true, refresh: false, status: 0 };
+    let empty = Shared::new();
+    let mut link = connection();
+    link.encryption_change = Some((0, true, Procedure::First));
+    link.notifications[0] = Some(lengths);
+    assert_eq!(poll_once(pin!(link.flush_after_disconnect(&empty))), Some(true));
+    assert!(link.encryption_change.is_none());
+    assert_eq!(empty.take_event(), Some(lengths));
+    assert_eq!(empty.take_event(), Some(encrypted));
+    assert_eq!(empty.take_event(), None);
+
+    // With the queue full the flush waits for room, and the change still
+    // comes before the flush ends, after the retained notification.
+    let full = Shared::new();
+    fill(&full);
+    let mut refreshed = connection();
+    refreshed.encryption_change = Some((0, true, Procedure::Refresh));
+    refreshed.notifications[0] = Some(lengths);
+    let mut flush = pin!(refreshed.flush_after_disconnect(&full));
+    assert_eq!(poll_once(flush.as_mut()), None);
+    assert_eq!(full.take_event(), Some(Event::PayloadTimeout));
+    assert_eq!(poll_once(flush.as_mut()), None);
+    assert_eq!(full.take_event(), Some(Event::PayloadTimeout));
+    assert_eq!(poll_once(flush.as_mut()), Some(true));
+    let rest: Vec<Event> = from_fn(|| full.take_event()).collect();
+    assert_eq!(
+        rest.get(rest.len().saturating_sub(2)..),
+        Some(&[lengths, Event::Encryption { on: true, refresh: true, status: 0 }][..])
+    );
 }
 
 /// The host learns of a first start as such also when its event waited for
