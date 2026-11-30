@@ -2666,6 +2666,68 @@ fn a_keyboard_pairs_with_the_passkey_the_user_types_and_its_link_is_authenticate
 
 #[cfg(feature = "passkey")]
 #[test]
+fn a_key_refresh_without_a_bond_keeps_the_passkey_pairing_s_key_and_level() {
+    use super::{gatt::Sec, smp::tests::LINUX_AUTH};
+    let host = keyboard_host();
+    let link = host.port();
+    tasks!(host, tasks, multiplications);
+    let identity = identity(1);
+    let advertising = assert_ok!(example::advertising(Mode::Pairing, None));
+    let mut advertise = pin!(host.advertise(&advertising, &identity));
+    assert!(poll(advertise.as_mut()).is_pending());
+    tasks.step();
+    assert!(poll(advertise.as_mut()).is_pending());
+    // A central on a resolvable private address that sends no identity keys.
+    let local = local_rpa();
+    let rpa = Peer::new([1, 2, 3, 4, 5, 0x45], true);
+    link.connect(rpa, None, local);
+    tasks.step();
+    let conn = assert_ok!(ready!(advertise.as_mut()));
+    link.calls();
+    let passkey = 271_828;
+    let mut central = Central::new([0x04, 0x00, LINUX_AUTH, 0x10, 0x05, 0x07], local).with_passkey(passkey);
+    central.address = rpa;
+    assert_eq!(smp(link, &mut tasks, &central.request, false), [vec![0x02, 0x02, 0x00, 0x0D, 0x10, 0x00, 0x02]]);
+    let answer = smp(link, &mut tasks, &central.public_key(), false);
+    central.take_public_key(assert_some!(answer.first()));
+    assert_eq!(next!(conn), ConnEvent::PasskeyRequested);
+    assert_eq!(conn.enter_passkey(Some(passkey)), Ok(()));
+    let mut confirm = link.send_and_deliver(&central.round_confirm(0, passkey), &mut tasks);
+    for round in 0..20 {
+        assert_eq!(confirm.len(), 1, "round {round}");
+        central.take_confirm(&confirm.remove(0).1);
+        let random = smp(link, &mut tasks, &central.random(), false);
+        central.take_round_random(assert_some!(random.first()), round, passkey);
+        if round < 19 {
+            confirm = link.send_and_deliver(&central.round_confirm(round.strict_add(1), passkey), &mut tasks);
+        }
+    }
+    assert_eq!(smp(link, &mut tasks, &central.check(), false), [central.expected_check().to_vec()]);
+    let mut ltk = central.ltk;
+    ltk.reverse();
+    link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
+    link.event(Event::Encryption { on: true, refresh: false, status: 0 });
+    tasks.step();
+    assert_eq!(link.calls(), [Seen::Ltk(Some(ltk))]);
+    // Our identity keys, and no bond: the central has no identity address.
+    assert_eq!(link.deliver().len(), 2);
+    assert_eq!(next!(conn), ConnEvent::Encrypted { bonded: false });
+    assert!(poll(pin!(conn.next())).is_pending(), "no bond is reported");
+    assert_eq!(conn.security(), Some(Sec::Authenticated));
+    // The central pauses the encryption and starts it again: the link keeps
+    // the pairing's key, and its authentication.
+    link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
+    link.event(Event::Encryption { on: true, refresh: true, status: 0 });
+    tasks.step();
+    assert_eq!(link.calls(), [Seen::Ltk(Some(ltk))]);
+    assert_eq!(conn.security(), Some(Sec::Authenticated));
+    // The report that needs authentication is served on this link.
+    assert_eq!(request(link, &mut tasks, &[0x0A, 0x03, 0x00]), [0x0B, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(multiplications.get(), 2);
+}
+
+#[cfg(feature = "passkey")]
+#[test]
 fn a_passkey_refused_by_the_user_fails_the_pairing_and_ends_the_link() {
     use super::{PasskeyError, smp::tests::request_with_io};
     let host = keyboard_host();
