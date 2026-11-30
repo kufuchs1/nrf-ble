@@ -32,12 +32,13 @@ use embassy_nrf::{
 use embassy_nrf::{pac::PPI, peripherals::PPI_CH18};
 #[cfg(feature = "_nrf52")]
 use embassy_nrf::{
-    peripherals::{PPI_CH4, PPI_CH5, PPI_CH25, TIMER1},
-    ppi::Channel as _,
+    peripherals::{PPI_CH4, PPI_CH5, PPI_CH25, PPI_GROUP4, TIMER1},
+    ppi::{Channel as _, Group as _},
 };
-/// The PPI channels of the turnaround, for [`crate::PPI_CHANNELS`].
+/// The PPI channels and the channel group of the turnaround, for
+/// [`crate::PPI_CHANNELS`] and [`crate::PPI_GROUPS`].
 #[cfg(feature = "_nrf52")]
-pub(crate) use switch::{PPI_SWITCH_ENABLE, PPI_SWITCH_START};
+pub(crate) use switch::{PPI_GROUP_SWITCH, PPI_SWITCH_ENABLE, PPI_SWITCH_START};
 
 /// Time on air of the part of an LE Coded packet always sent with S=8.
 ///
@@ -110,7 +111,8 @@ impl<const N: usize> Buffer<N> {
 pub type PacketBuffer = Buffer<BUFFER_LEN>;
 
 /// Physical layer of a connection.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq)]
+#[derive_const(PartialEq)]
 #[non_exhaustive]
 pub enum Phy {
     /// LE Coded with S=2: 500 kbit/s after the same S=8 part as
@@ -365,14 +367,15 @@ pub enum Turnaround {
     Transmit,
 }
 
-/// The PPI channels of a [`Radio`] on the nRF52832 and the nRF52833, which
-/// it owns for its lifetime.
+/// The PPI channels and the channel group of a [`Radio`] on the nRF52832
+/// and the nRF52833, which it owns for its lifetime.
 ///
-/// They are the programmable channels 4 and 5 of the turnaround, and the
-/// fixed channel 25, from the access address to the CCM's decryption; with
-/// the feature `coded-phy` also the programmable channel 18, from the
-/// radio's RATEBOOST to the CCM's RATEOVERRIDE.
-/// [`crate::PPI_CHANNELS`] holds every channel of the link layer.
+/// They are the programmable channels 4 and 5 of the turnaround with group
+/// 4, which disables channel 5 after its first event, and the fixed channel
+/// 25, from the access address to the CCM's decryption; with the feature
+/// `coded-phy` also the programmable channel 18, from the radio's RATEBOOST
+/// to the CCM's RATEOVERRIDE. [`crate::PPI_CHANNELS`] holds every channel
+/// of the link layer, and [`crate::PPI_GROUPS`] every group.
 #[cfg(feature = "_nrf52")]
 pub struct Ppi<'peripherals> {
     /// Fixed channel 25: RADIO ADDRESS to CCM CRYPT.
@@ -382,19 +385,22 @@ pub struct Ppi<'peripherals> {
     _rate:          Peri<'peripherals, PPI_CH18>,
     /// Channel 5: TIMER1 COMPARE0 to RADIO TXEN or RXEN.
     _switch_enable: Peri<'peripherals, PPI_CH5>,
+    /// Group 4, which holds channel 5 alone.
+    _switch_group:  Peri<'peripherals, PPI_GROUP4>,
     /// Channel 4: RADIO END to TIMER1 START.
     _switch_start:  Peri<'peripherals, PPI_CH4>,
 }
 
 #[cfg(feature = "_nrf52")]
 impl<'peripherals> Ppi<'peripherals> {
-    /// Takes the channels 4, 5 and 25, and with the feature `coded-phy`
-    /// channel 18.
+    /// Takes the channels 4, 5 and 25, group 4, and with the feature
+    /// `coded-phy` channel 18.
     #[inline]
     #[must_use = "the channels are only claimed while the radio holds them"]
     pub fn new(
         switch_start: Peri<'peripherals, PPI_CH4>,
         switch_enable: Peri<'peripherals, PPI_CH5>,
+        switch_group: Peri<'peripherals, PPI_GROUP4>,
         crypt: Peri<'peripherals, PPI_CH25>,
         #[cfg(feature = "coded-phy")] rate: Peri<'peripherals, PPI_CH18>,
     ) -> Self {
@@ -403,6 +409,7 @@ impl<'peripherals> Ppi<'peripherals> {
             [PPI_SWITCH_START, PPI_SWITCH_ENABLE, crypto::PPI_CRYPT],
             "a PPI channel of the radio is not its token"
         );
+        debug_assert_eq!(switch_group.number(), PPI_GROUP_SWITCH, "the radio's PPI group is not its token");
         #[cfg(feature = "coded-phy")]
         debug_assert_eq!(rate.number(), crypto::PPI_RATE, "the rate channel of the radio is not its token");
         Self {
@@ -410,6 +417,7 @@ impl<'peripherals> Ppi<'peripherals> {
             #[cfg(feature = "coded-phy")]
             _rate: rate,
             _switch_enable: switch_enable,
+            _switch_group: switch_group,
             _switch_start: switch_start,
         }
     }
@@ -835,6 +843,24 @@ impl<'peripherals> Radio<'peripherals> {
     /// Starts sending now.
     #[inline]
     pub fn transmit(&mut self) { REGS.tasks_txen().write_value(1); }
+
+    /// Sets the turnaround after our answer once the switch started that
+    /// answer: to receive if `listen`, else none. Returns whether the radio
+    /// listens after the answer. A turnaround to receive armed only once our
+    /// answer had ended comes too late: that END started TIMER1 before, which
+    /// the arming stopped, and nothing enables the radio; it is then stopped,
+    /// and the event ends as without more data. For the nRF52 chips, whose
+    /// answer arms no turnaround ([`TURNAROUND_IN_ANSWER`]).
+    #[inline]
+    pub(crate) fn turn_after_answer(&mut self, listen: bool) -> bool {
+        self.wait_switched();
+        self.set_turnaround(if listen { Turnaround::Receive } else { Turnaround::None });
+        if listen && self.is_end() {
+            self.disable();
+            return false;
+        }
+        listen
+    }
 
     /// Whether a transmission ramped up since [`Self::clear_ready`]: its
     /// READY event, which starts it through the shortcut and so latches the

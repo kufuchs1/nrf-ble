@@ -112,6 +112,9 @@ pub mod radio;
 pub mod rng;
 /// Sleeping on peripheral events.
 mod sleep;
+/// The random generator of the tests that feed random input from the air.
+#[cfg(test)]
+mod test_rng;
 
 /// The PPI channels of the link layer on the nRF52 chips: those of the clock,
 /// the turnaround and the CCM.
@@ -161,8 +164,13 @@ const LINK_PPI_CHANNELS: [usize; 10] = [
     clock::PPI_ADDRESS,
     clock::PPI_END,
 ];
-/// The PPI channel groups of the link layer: those of its self-disabling
-/// channels.
+/// The PPI channel groups of the link layer on the nRF52 chips: those of
+/// its self-disabling channels, the clock's and the turnaround's.
+#[cfg(feature = "_nrf52")]
+const LINK_PPI_GROUPS: [usize; 3] = [clock::PPI_GROUP_CALIBRATE, clock::PPI_GROUP_SYNC, radio::PPI_GROUP_SWITCH];
+/// The PPI channel groups of the link layer on the nRF51: those of the
+/// clock's self-disabling channels. The radio times its turnarounds itself.
+#[cfg(feature = "nrf51")]
 const LINK_PPI_GROUPS: [usize; 2] = [clock::PPI_GROUP_CALIBRATE, clock::PPI_GROUP_SYNC];
 /// Every PPI channel the link layer uses on the selected chip, as a mask
 /// with bit `n` set for channel `n`.
@@ -232,6 +240,17 @@ mod tests {
         };
     }
 
+    /// The groups of the self-disabling channels: the clock's 0 and 1, and
+    /// on the nRF52 chips the turnaround's 4, which arms TIMER1's compare to
+    /// the radio for one turnaround at a time.
+    #[test]
+    fn the_link_layer_s_groups_include_the_turnaround_s_on_the_nrf52_chips() {
+        #[cfg(feature = "_nrf52")]
+        assert_eq!(super::PPI_GROUPS, 0b1_0011);
+        #[cfg(feature = "nrf51")]
+        assert_eq!(super::PPI_GROUPS, 0b11);
+    }
+
     /// The token sets check in debug builds that each token is the channel
     /// or group its constant numbers.
     #[test]
@@ -258,6 +277,7 @@ mod tests {
         let _radio = crate::radio::Ppi::new(
             token!(PPI_CH4),
             token!(PPI_CH5),
+            token!(PPI_GROUP4),
             token!(PPI_CH25),
             #[cfg(feature = "coded-phy")]
             token!(PPI_CH18),

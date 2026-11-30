@@ -588,6 +588,26 @@ fn a_kframe_too_long_closes_the_bearer() {
     assert_eq!(sim.bound(), [(0x0040, 0x0040)]);
 }
 
+/// With the data length extension, a K-frame too long for the reassembly
+/// that arrives in one fragment closes its bearer too.
+#[cfg(feature = "data-length")]
+#[test]
+fn a_kframe_too_long_in_one_fragment_closes_the_bearer() {
+    let mut sim = Sim::paired(Kernel::linux());
+    sim.kernel.connect_eatt(2);
+    sim.pump();
+    assert!(sim.engine.ecfc.is_open(BearerId::FIRST));
+    let mut pdu = vec![80, 0, 0x40, 0];
+    pdu.resize(84, 0);
+    let now = sim.at();
+    sim.engine.on_acl(&mut sim.device, &App, &AclIn::for_test(true, true, &pdu), now);
+    assert!(!sim.engine.ecfc.is_open(BearerId::FIRST));
+    sim.pump();
+    let close = assert_some!(sim.kernel.signals.last());
+    assert_eq!(close.first(), Some(&0x06));
+    assert_eq!(close.get(4..), Some(&[0x40, 0, 0x40, 0][..]));
+}
+
 /// Our Disconnection Request that is never answered keeps its bearer, and
 /// the central's CID, until 30 s after it went.
 #[test]
@@ -710,11 +730,12 @@ fn a_failed_encryption_refuses_the_held_requests() {
 }
 
 /// The static RAM of the bearers (design-v2, section 6): the credit based
-/// channels' state at most 144 bytes and 16 for each bearer, and each
-/// further bearer, with its response slot, at most 85. The gate measures the
-/// engine against a build without the feature (`-Zprint-type-sizes`).
+/// channels' state at most 76 bytes and 84 for each bearer, its channel and
+/// its buffer of a split SDU, and each further bearer, with its response
+/// slot, at most 153. The gate measures the engine against a build without
+/// the feature (`-Zprint-type-sizes`).
 #[test]
 fn the_bearers_keep_to_their_ram() {
-    assert!(size_of::<Ecfc>() <= 144 + 16 * BEARERS, "{} bytes", size_of::<Ecfc>());
-    assert!(16 + size_of::<Option<Slot>>() <= 85, "{} bytes", size_of::<Option<Slot>>());
+    assert!(size_of::<Ecfc>() <= 76 + 84 * BEARERS, "{} bytes", size_of::<Ecfc>());
+    assert!(84 + size_of::<Option<Slot>>() <= 153, "{} bytes", size_of::<Option<Slot>>());
 }

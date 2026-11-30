@@ -3,7 +3,7 @@
 //! The table is a constant array in flash, built at compile time by the
 //! [`gatt!`](crate::gatt) macro, and the handle of each attribute is one more
 //! than its index. A [`Db`] wraps it with what the server needs to know about
-//! the whole table: its layout hash ([`hash`]), the number of client
+//! the whole table: its Database Hash ([`hash`]), the number of client
 //! characteristic configuration descriptors and the Service Changed
 //! characteristic, if the table has one. The ATT server in
 //! [`crate::host::att`] answers requests from it.
@@ -19,11 +19,17 @@
 //! Supported Features (`Value::ServerFeatures`).
 //!
 //! The Service Changed characteristic (0x2A05) is optional, and a table that
-//! never changes its layout needs none. The host sends no indications, this
-//! one included: a table that has the characteristic would need its
-//! indication sent only once the link wrote its client characteristic
-//! configuration and the Write Response to that write went out, as `BlueZ`
-//! registers its handler only then, and its confirmation timed.
+//! never changes its layout needs none. A table whose layout may change, as a
+//! firmware update can change it, declares it in the GATT service (0x1801),
+//! with the indicate property only, no value (`Value::Empty`), no security
+//! and its client characteristic configuration descriptor (`ccc;`), at a
+//! handle that no later table moves: first in the GATT service, which only
+//! services whose layout never changes come before. [`Db::new`] refuses it
+//! anywhere else in the table or in another form. The
+//! host then keeps the change-aware state of the bonded client
+//! (`crate::host::bond::Bond::layout`), sends it the Service Changed
+//! indication once it is change-unaware, and serves Robust Caching (see
+//! [`crate::host::att`]).
 //!
 //! Read By Group Type reports the real end handle of the last service, never
 //! 0xFFFF: `BlueZ` keeps a cached service whose start handle, UUID and number
@@ -270,7 +276,7 @@ const CCCDS: u8 = DB.cccds();
 //! }
 //! ```
 
-/// The constant hash of the table's layout.
+/// The Database Hash of the table, computed while it is compiled.
 pub mod hash;
 
 use crate::link::ParamRange;
@@ -519,7 +525,7 @@ pub struct Db {
     attrs:           &'static [Attr],
     /// Number of client characteristic configuration descriptors.
     cccds:           u8,
-    /// The layout hash, the value of the Database Hash characteristic.
+    /// The Database Hash, the value of the Database Hash characteristic.
     hash:            [u8; 16],
     /// The client characteristic configuration descriptors of the input
     /// reports that notify, one bit for each index ([`input_reports`]).
@@ -584,6 +590,17 @@ struct Features {
     server:  bool,
 }
 
+/// The Service Changed characteristic a table declares, as [`check`] finds
+/// it, and where it is.
+struct ServiceChanged {
+    /// Whether it is declared.
+    declared: bool,
+    /// Whether the attribute before is the GATT service's declaration.
+    first:    bool,
+    /// Whether the attributes are in the GATT service.
+    in_gatt:  bool,
+}
+
 /// The UUID of a service, a characteristic or a descriptor type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -612,7 +629,8 @@ pub enum Value {
     Dynamic(ValueId),
     /// No value: an indicate-only characteristic such as Service Changed.
     Empty,
-    /// The table's layout hash: the Database Hash characteristic.
+    /// The table's Database Hash ([`Db::hash`]): the Database Hash
+    /// characteristic.
     Hash,
     /// The Server Supported Features, one octet with bit 0 (EATT Supported)
     /// set: the value of the GATT service's characteristic 0x2B3A, with the
@@ -763,6 +781,10 @@ impl Attr {
 impl AttError {
     /// The attribute cannot be found.
     pub const ATTRIBUTE_NOT_FOUND: Self = Self(0x0A);
+    /// The client is change-unaware and uses Robust Caching: its cached
+    /// handles may be wrong (Core specification, volume 3, part G, section
+    /// 2.5.2.1).
+    pub const DATABASE_OUT_OF_SYNC: Self = Self(0x12);
     /// The link is encrypted without authentication, or not at all, and the
     /// attribute needs authentication.
     pub const INSUFFICIENT_AUTHENTICATION: Self = Self(0x05);
@@ -898,7 +920,7 @@ impl Db {
         found.client && found.server
     }
 
-    /// The layout hash, the value of the Database Hash characteristic.
+    /// The Database Hash, the value of the Database Hash characteristic.
     #[inline]
     #[must_use = "the hash is only read"]
     pub const fn hash(&self) -> [u8; 16] { self.hash }
@@ -937,9 +959,10 @@ impl Db {
     /// lacks its client characteristic configuration descriptor, if
     /// another has one, if the descriptor indices do not count up from 0,
     /// if an attribute needs authentication ([`Sec::Authenticated`])
-    /// without the feature `passkey`, if the Client or Server Supported
-    /// Features are declared against the rules of the [module
-    /// documentation](crate::host::gatt), or if the table is too large.
+    /// without the feature `passkey`, if the Service Changed characteristic
+    /// or the Client or Server Supported Features are declared against the
+    /// rules of the [module documentation](crate::host::gatt), or if the
+    /// table is too large.
     ///
     /// Without the feature `passkey` the host pairs with Just Works only,
     /// so no link is ever authenticated: an attribute that needs it would
@@ -960,7 +983,7 @@ impl Db {
         Self {
             attrs,
             cccds,
-            hash: hash::layout(attrs),
+            hash: hash::database(attrs),
             input_reports: input_reports(attrs),
             service_changed: find_service_changed(attrs),
         }
@@ -1000,6 +1023,25 @@ impl Subscriptions {
     #[inline]
     #[must_use = "the bit is only read"]
     pub const fn is_written(self, index: u8) -> bool { self.written.unbounded_shr(u32::from(index)) & 1 != 0 }
+
+    /// The configuration `restored` from a bond, but for the descriptors
+    /// the client wrote on this link, which keep the values it wrote: a
+    /// client may write a descriptor that is open, such as Service Changed's,
+    /// before the link is encrypted with the bond's key, and the bond's older
+    /// value would undo that write, which the client was told succeeded.
+    #[inline]
+    #[must_use = "the configuration is only built"]
+    pub const fn keep_written(self, restored: Self) -> Self {
+        let mut mask: u32 = 0;
+        let mut index: u8 = 0;
+        while index < CCCD_MAX {
+            if self.is_written(index) {
+                mask |= 3_u32.unbounded_shl(u32::from(index).saturating_mul(2));
+            }
+            index = index.saturating_add(1);
+        }
+        Self { values: (restored.values & !mask) | (self.values & mask), written: self.written }
+    }
 
     /// No subscriptions.
     #[inline]
@@ -1131,8 +1173,10 @@ const fn check(attrs: &[Attr]) -> u8 {
     let mut has_cccd = false;
     #[cfg(feature = "eatt")]
     let mut features = Features { client: false, in_gatt: false, server: false };
+    let mut changed = ServiceChanged { declared: false, first: false, in_gatt: false };
     let mut rest = attrs;
     while let Some((attr, tail)) = rest.split_first() {
+        check_service_changed(attr, &mut changed);
         #[cfg(not(feature = "passkey"))]
         assert!(
             !needs_authentication(attr.kind),
@@ -1213,6 +1257,36 @@ const fn check_features(attr: &Attr, found: &mut Features) {
             !matches!(attr.value, Value::ClientFeatures | Value::ServerFeatures),
             "the feature values belong to their own characteristics"
         ),
+    }
+}
+
+/// Checks an attribute of the table, `attr`, against the rules of the
+/// Service Changed characteristic, and notes in `found` its declaration and
+/// where the attributes are: declared once, first in the GATT service, with
+/// the indicate property only, no value and no security. Its
+/// client characteristic configuration descriptor is checked as any other
+/// ([`check_cccd`]).
+const fn check_service_changed(attr: &Attr, found: &mut ServiceChanged) {
+    let changed = matches!(attr.uuid, Uuid::U16(SERVICE_CHANGED));
+    let first = found.first;
+    found.first = false;
+    match attr.kind {
+        Kind::Service => {
+            found.in_gatt = matches!(attr.uuid, Uuid::U16(GATT_SERVICE));
+            found.first = found.in_gatt;
+        },
+        Kind::Characteristic(props) if changed => {
+            assert!(
+                first && props == PROP_INDICATE && !found.declared,
+                "the Service Changed characteristic is declared once, first in the GATT service, with indicate only"
+            );
+            found.declared = true;
+        },
+        Kind::Value(access, sec) if changed => assert!(
+            matches!((access, sec, attr.value), (Access { read: None, write: None }, Sec::Open, Value::Empty)),
+            "the Service Changed characteristic is open and holds no value"
+        ),
+        Kind::Characteristic(_) | Kind::Descriptor(_) | Kind::Value(..) => {},
     }
 }
 

@@ -44,7 +44,7 @@ use crate::{
         Shared,
     },
     maintenance,
-    pdu::{ConnectInd, LLID_MASK, Llid, NESN, ParamCheck, SN, concat_into, field, valid_channel_map},
+    pdu::{ConnectInd, LLID_MASK, Llid, NESN, ParamCheck, SN, concat_into, field, used_channel_map, valid_channel_map},
     power_control::{DEFAULT_LEVEL, LEVELS_DBM, PowerControl},
     radio::{PacketBuffer, Phy, Radio, TURNAROUND_IN_ANSWER, Turnaround},
 };
@@ -75,6 +75,17 @@ const ERROR_HARDWARE_FAILURE: u8 = 0x03;
 const ERROR_RESPONSE_TIMEOUT: u8 = 0x22;
 /// Status of a request that succeeded.
 const STATUS_SUCCESS: u8 = 0x00;
+/// Places for host notifications retained while the host's event queue is
+/// full: one for each event a blocked host can be owed at once. A blocked
+/// host starts no procedure, so each kind is owed at most once from the
+/// central's side and once as the outcome of a request the host made
+/// before it blocked, and [`Event::supersedes`] keeps a newer event of a
+/// kind and status in the older one's place. That is the link's start,
+/// the data length, the payload timeout, the central's parameter request
+/// and the remote features and version once each, and the parameter and
+/// PHY updates twice each: ten. The link ends with Hardware Failure only
+/// if more come all the same.
+const RETAINED_EVENTS: usize = 10;
 /// Error code: PDU not allowed in the current procedure.
 const ERROR_PDU_NOT_ALLOWED: u8 = 0x24;
 /// Error code: instant passed.
@@ -152,6 +163,11 @@ const OP_START_ENC_REQ: u8 = 0x05;
 const OP_START_ENC_RSP: u8 = 0x06;
 /// Answer to an unsupported control PDU.
 const OP_UNKNOWN_RSP: u8 = 0x07;
+/// The opcode an `LL_UNKNOWN_RSP` names for a control PDU without payload,
+/// which has none: 0xFF, no opcode the specification assigns, as Zephyr's
+/// `PDU_DATA_LLCTRL_TYPE_UNUSED` that `pdu_is_valid` (`ull_llcp.c`) gives
+/// such a PDU before answering it as unknown.
+const OP_NONE: u8 = 0xFF;
 /// Feature exchange request from the central.
 const OP_FEATURE_REQ: u8 = 0x08;
 /// Feature exchange response.
@@ -192,10 +208,6 @@ const OP_PHY_REQ: u8 = 0x16;
 const OP_PHY_RSP: u8 = 0x17;
 /// PHY change at an instant.
 const OP_PHY_UPDATE_IND: u8 = 0x18;
-/// Bits of a PHY bit field that name a PHY this side has, from bit 0: LE
-/// 1M and LE 2M, and with the feature `coded-phy` LE Coded. A central's PHY
-/// preferences without any of them are refused.
-const PHY_BITS: u32 = if cfg!(feature = "coded-phy") { 3 } else { 2 };
 /// PHYs this side prefers for both directions: LE 2M where the radio has
 /// it.
 const PREFERRED_PHYS: u8 = if chip::PHY_2M { 0x02 } else { 0x01 };
@@ -211,6 +223,15 @@ const NO_DRIFT: (i32, Micros) = (0, Micros::ZERO);
 const MD: u8 = 0x10;
 /// Queued PDUs.
 const QUEUE_LEN: usize = 4;
+/// Places of the queue that answers to the central's control PDUs leave
+/// free, for a PDU this side queues on its own: our `LL_START_ENC_REQ`
+/// behind the `LL_ENC_RSP` that answered the central's request, the
+/// termination the host asks for, or the deferred answer to a parameter
+/// request. A central that withholds its acknowledgements but keeps
+/// sending control PDUs has them refused before the queue fills up
+/// ([`Connection::prepare_room`]); the queue ending the link when it is
+/// full anyway ([`Connection::enqueue`]) is the last resort.
+const QUEUE_RESERVE: usize = 1;
 /// Extra listening before the earliest expected packet.
 const RX_MARGIN_US: Micros = Micros(30);
 /// Extra listening after the latest expected access address.
@@ -360,6 +381,11 @@ pub struct Stats {
     /// Receptions the radio wrote into a TX slot, past the longest PDU it
     /// holds: the radio pointed at the slot when a reception started.
     pub slot_overruns:     u32,
+    /// Answers with different PHYs per direction that were not sent: their
+    /// start from TIMER0, within the interframe space after the central's
+    /// packet, had passed once they were in place. The central sends its
+    /// packet again.
+    pub unsent:            u32,
 }
 
 impl Stats {
@@ -368,7 +394,7 @@ impl Stats {
     #[inline]
     pub fn log_answers(&self, label: defmt::Str) {
         info!(
-            "{=istr}: {} retx ({} with ack), {} acked ({} data), {} late ({} on ack), answer max {} us (ack {} us), {} fallback, prepare max {} us, setup max {} us",
+            "{=istr}: {} retx ({} with ack), {} acked ({} data), {} late ({} on ack), {} unsent, answer max {} us (ack {} us), {} fallback, prepare max {} us, setup max {} us",
             label,
             self.retx,
             self.retx_with_ack,
@@ -376,6 +402,7 @@ impl Stats {
             self.acked_data,
             self.late_ack.wrapping_add(self.late_noack),
             self.late_ack,
+            self.unsent,
             self.answer_us_max,
             self.answer_ack_us_max,
             self.fallback,
@@ -394,19 +421,6 @@ enum Request {
     NotStarted,
     /// Asked; the central answers until the deadline.
     Requested(At),
-}
-
-/// The host event of an earlier update that a procedure with an instant
-/// waits for while it is retained ([`Connection::instant_busy`]).
-#[derive(Clone, Copy)]
-enum Retained {
-    /// None: a channel map update tells the host nothing.
-    Nothing,
-    /// [`Event::ParamsUpdated`], for a connection update or a connection
-    /// parameter request.
-    ParamsUpdate,
-    /// [`Event::PhyUpdated`], for a PHY update.
-    PhyUpdate,
 }
 
 /// How far the termination the host asked for got.
@@ -821,8 +835,10 @@ pub struct Connection {
     drift_max:              (i32, Micros),
     /// Link encryption.
     encryption:             Encryption,
-    /// Security notification retained until the host event queue has room.
-    encryption_change:      Option<(u8, bool)>,
+    /// Security notification retained until the host event queue has room:
+    /// the status, whether the link is encrypted, and the kind of start it
+    /// reports, taken when the start ended ([`Self::change_encryption`]).
+    encryption_change:      Option<(u8, bool, Procedure)>,
     /// Deadline for accepting the first packet of a new connection.
     establishment_deadline: Option<At>,
     /// Air time of another exchange after an answer, at the current
@@ -868,7 +884,7 @@ pub struct Connection {
     /// Transmit PHY to apply with the next PHY instant.
     next_tx_phy:            Phy,
     /// Ordered host notifications retained while its queue is full.
-    notifications:          [Option<Event>; 3],
+    notifications:          [Option<Event>; RETAINED_EVENTS],
     /// Deadline of the host's connection parameter request, while it runs.
     param_request:          Option<At> = None,
     /// Status of the host's connection parameter request to report when it
@@ -1014,15 +1030,19 @@ impl Connection {
     /// The work of an answer once it is in place: the signal strength, the
     /// received packet for the host or for after the event, what an
     /// acknowledgement completes, a loss for the power control, and the
-    /// counters. `answer_us` is how long after the END the answer was in
-    /// place, and `late` whether the radio had started sending before.
+    /// counters. `sample` is the signal strength read before `late`, whether
+    /// the radio had started sending our answer, and `answer_us` how long
+    /// after the END the answer was in place. The signal strength of a late
+    /// answer is dropped: our own packet may have measured it.
     fn after_answer(
         &mut self,
         decision: Decision,
         rx: &PacketBuffer,
-        (signal, late, answer_us): (Option<u8>, bool, Micros),
+        (sample, late, answer_us): (Option<u8>, bool, Micros),
         shared: &Shared,
     ) {
+        let signal = if late { None } else { sample };
+        self.reception.heard(self.phy, signal);
         if decision.central.is_some()
             && let Some(rssi) = signal
         {
@@ -1159,6 +1179,15 @@ impl Connection {
             self.interval = update.interval;
             self.latency = update.latency;
             self.timeout = update.timeout;
+            // The supervision timer starts again at the instant, with the
+            // new timeout, as Zephyr's peripheral clears its countdown when a
+            // connection update applies (`supervision_expire` in
+            // `ull_conn_update_parameters`, `ull_conn.c`): measured from the
+            // last packet before it, a shorter timeout could end the link
+            // before the new transmit window was searched.
+            if old_anchor.ahead_of(self.last_valid).is_some() {
+                self.last_valid = old_anchor;
+            }
             self.param_update = None;
             // The host learns of updates that change something or that it
             // asked for (Core, Vol 6, Part B, 5.1.1), once per LE Connection
@@ -1235,6 +1264,21 @@ impl Connection {
             && !shared.has_acl_out()
     }
 
+    /// Notes for the host that an encryption start ended with `status`,
+    /// the link encrypted if `on`, as the start the encryption state names
+    /// reports it: a first start or a key refresh. The kind is kept with the
+    /// change, as the central may pause and start again before the host has
+    /// room for the event. A first start the host has yet to learn of stays
+    /// one when a later start overwrites it, so that the host learns that
+    /// the link is encrypted at all.
+    const fn change_encryption(&mut self, status: u8, on: bool) {
+        let procedure = match self.encryption_change {
+            Some((_, _, Procedure::First)) => Procedure::First,
+            Some((_, _, Procedure::Refresh)) | None => self.encryption.procedure,
+        };
+        self.encryption_change = Some((status, on, procedure));
+    }
+
     /// Keeps authenticated packets coming (LE Ping): pings the central once
     /// three quarters of the authenticated payload timeout passed without a
     /// packet with a valid MIC, at an event listened at anyway or at the
@@ -1295,31 +1339,44 @@ impl Connection {
     /// the previous CCM counter and must not be delivered or consume another
     /// nonce, as in the Core receive sequence and Zephyr. Returns whether it
     /// is a duplicate, or `None` if it ends the link.
+    ///
+    /// A PDU with the reserved LLID 0b00 is acknowledged and dropped, as
+    /// Zephyr drops it (`ull_conn_rx`). So is any PDU without payload,
+    /// whatever its LLID: a PDU with a zero-length payload carries no MIC on
+    /// an encrypted link (Core, Vol 6, Part B, 2.4), uses no CCM counter and
+    /// takes no room, and Zephyr's `isr_rx_pdu` acknowledges it and enqueues
+    /// only a PDU whose length is not zero, so an empty Start never reaches
+    /// the host and an empty Control is not answered. That holds in every
+    /// encryption phase, also while encryption starts or pauses.
     const fn classify(&mut self, header: u8, len: u8, mic_ok: bool, address: At) -> Option<bool> {
         let llid = header & LLID_MASK;
         let maximum = ACL_MAX.saturating_add(if self.encryption.phase.rx_on() { MIC_LEN } else { 0 });
-        if llid == 0 || usize::from(len) > maximum || (len == 0 && llid != Llid::Continuation.bits()) {
+        if usize::from(len) > maximum {
             self.abort = Some(ERROR_INVALID_PARAMETERS);
             return None;
         }
+        // A PDU with a payload. Without one it has no MIC, whatever its
+        // LLID, and is acknowledged and dropped.
+        let substantial = len != 0;
         let duplicate = (header & SN != 0) != self.seq.nesn;
         if duplicate && self.encryption.phase.rx_on() {
             self.last_valid = address;
             return Some(true);
         }
-        if self.encryption.phase.rx_on() && len != 0 && (usize::from(len) <= MIC_LEN || !mic_ok) {
+        if self.encryption.phase.rx_on() && substantial && (usize::from(len) <= MIC_LEN || !mic_ok) {
             self.abort = Some(ERROR_MIC_FAILURE);
             return None;
         }
         // Once the central asked to start or pause encryption, it sends no
-        // data until encryption runs again (Core, Vol 6, Part B, 5.1.3). Data
-        // now could be plain text injected into a link the host trusts as
-        // encrypted: end the link before acknowledging it.
-        if llid != Llid::Control.bits() && len != 0 && !self.encryption.phase.is_idle() {
+        // data until encryption runs again (Core, Vol 6, Part B, 5.1.3), nor
+        // a PDU of the reserved LLID, which Zephyr ends the link for then
+        // too. Data now could be plain text injected into a link the host
+        // trusts as encrypted: end the link before acknowledging it.
+        if llid != Llid::Control.bits() && substantial && !self.encryption.phase.is_idle() {
             self.abort = Some(ERROR_MIC_FAILURE);
             return None;
         }
-        if self.encryption.phase.rx_on() && len != 0 && self.payload_timer.is_some() {
+        if self.encryption.phase.rx_on() && substantial && self.payload_timer.is_some() {
             self.payload_timer = Some((address, false));
         }
         self.last_valid = address;
@@ -1329,7 +1386,8 @@ impl Connection {
         }
         // A control PDU waits for processing after the event; data goes to
         // the host at once and needs room there, counted before the event.
-        if len != 0 {
+        // A PDU of the reserved LLID is dropped and needs none.
+        if substantial && llid != 0 {
             let room = if llid == Llid::Control.bits() { &mut self.room.control } else { &mut self.room.acl };
             if *room == 0 {
                 // No room for it: the central sends it again.
@@ -1465,8 +1523,9 @@ impl Connection {
             central_more = header & MD != 0;
             if self.seq.received {
                 // A control PDU can change what the next packets mean: it
-                // is handled before the central sends more.
-                open &= header & LLID_MASK != Llid::Control.bits();
+                // is handled before the central sends more. One without
+                // payload is dropped and changes nothing.
+                open &= header & LLID_MASK != Llid::Control.bits() || len == 0;
             } else if !decision.duplicate {
                 // No room for it: the central sends it again next event.
                 open = false;
@@ -1495,6 +1554,13 @@ impl Connection {
         }
         let Phase::AwaitingKey(lookup, requested) = self.encryption.phase else { return };
         if !requested {
+            // The request reaches the host after the events retained before
+            // it, the link's start first: a host without the link would
+            // drop it and leave the central waiting for its key.
+            self.flush_notifications(shared);
+            if self.notifications[0].is_some() {
+                return;
+            }
             if shared.request_ltk(lookup.rand, lookup.ediv) {
                 self.encryption.phase = Phase::AwaitingKey(lookup, true);
             }
@@ -1521,7 +1587,7 @@ impl Connection {
                 self.enqueue(Llid::Control, &[OP_REJECT_IND, ERROR_KEY_MISSING]);
                 self.encryption.phase = Phase::Plain;
                 self.procedure_deadline = None;
-                self.encryption_change = Some((ERROR_KEY_MISSING, false));
+                self.change_encryption(ERROR_KEY_MISSING, false);
             },
             None => {},
         }
@@ -1768,7 +1834,7 @@ impl Connection {
                 self.stop_decryption();
                 return None;
             };
-            if asymmetric {
+            let listen_on = if asymmetric {
                 // The other PHY is set while the radio is disabled, and the
                 // answer started from TIMER0 in its place.
                 #[cfg(feature = "_nrf52")]
@@ -1776,29 +1842,29 @@ impl Connection {
                     radio.wait_disabled();
                     radio.set_phy(self.tx_phy);
                     #[cfg(not(feature = "coded-phy"))]
-                    if !clock.transmit_at(clock.end_time().after(Micros(self.tx_phy.response_offset_us(self.phy)))) {
-                        crypto::disarm();
-                        self.abort = Some(ERROR_HARDWARE_FAILURE);
-                        return None;
-                    }
+                    let received = self.phy;
                     // On LE Coded the receive chain's delay depends on the
                     // coding the central chose for its packet.
                     #[cfg(feature = "coded-phy")]
-                    if !clock.transmit_at(
-                        clock.end_time().after(Micros(self.tx_phy.response_offset_us(radio.received(self.phy)))),
-                    ) {
+                    let received = radio.received(self.phy);
+                    if !clock.transmit_at(clock.end_time().after(Micros(self.tx_phy.response_offset_us(received)))) {
+                        // The start passed while the answer was put in
+                        // place. A start that raced the check may have
+                        // enabled the radio, which stops here; the central's
+                        // packet was heard and sets the anchor.
+                        clock.cancel_start();
+                        radio.disable();
                         crypto::disarm();
-                        self.abort = Some(ERROR_HARDWARE_FAILURE);
-                        return None;
+                        self.stop_decryption();
+                        self.unsent_answer();
+                        return Some(anchor);
                     }
                 }
+                more
             } else {
                 // The switch started the answer; the next turnaround follows
                 // its end. On the nRF51 the answer set it already.
-                if !TURNAROUND_IN_ANSWER {
-                    radio.wait_switched();
-                    radio.set_turnaround(if more { Turnaround::Receive } else { Turnaround::None });
-                }
+                let listen_on = if TURNAROUND_IN_ANSWER { more } else { radio.turn_after_answer(more) };
                 // Our answer took its buffer when it started: the reception
                 // after it gets `rx` now, not once our answer ended. A CPU
                 // held up by the preparation below would otherwise leave the
@@ -1807,19 +1873,20 @@ impl Connection {
                 // reads `rx`, and noise with a long length overruns the slot.
                 // Not once our answer ended: a turnaround still armed to send
                 // would then start a second answer from `rx`.
-                if more && radio.wait_tx_started(chip::DECRYPT_WAIT) && !radio.is_end() {
+                if listen_on && radio.wait_tx_started(chip::DECRYPT_WAIT) && !radio.is_end() {
                     // SAFETY: as for `prepare` above.
                     unsafe { radio.set_buffer(rx) }
                 }
                 // While ours goes out, the next PDU, into the slot the radio
                 // does not send: not after a late answer, which sends it.
-                if chip::PREPARE_IN_EVENT && more && !late && !self.next_ready {
+                if chip::PREPARE_IN_EVENT && listen_on && !late && !self.next_ready {
                     self.prepare_next(shared);
                 }
-            }
+                listen_on
+            };
             radio.wait_end();
             clock.cancel_start();
-            if !more {
+            if !listen_on {
                 break;
             }
             // The switch starts receiving one interframe space after the
@@ -1844,7 +1911,10 @@ impl Connection {
             }
             self.point_at_current(radio);
         }
-        radio.wait_disabled();
+        // By the radio's state: a late answer may have ended, and its
+        // disabled event been cleared by `wait_switched`, before, and no
+        // second packet follows it.
+        radio.wait_stopped();
         crypto::disarm();
         Some(anchor)
     }
@@ -1985,8 +2055,10 @@ impl Connection {
             if !shared.try_push_event(event) {
                 return;
             }
-            let [_, second, third] = self.notifications;
-            self.notifications = [second, third, None];
+            self.notifications.rotate_left(1);
+            if let Some(last) = self.notifications.last_mut() {
+                *last = None;
+            }
         }
         let (owed, status, params) = self.updates_owed;
         for remaining in (0..owed).rev() {
@@ -2011,24 +2083,27 @@ impl Connection {
         self.length.time_floor = [time_floor(self.next_tx_phy), time_floor(receive)];
     }
 
-    /// Answers a control PDU from the central.
+    /// Answers a control PDU from the central. One without payload has no
+    /// opcode and counts as an unknown PDU of the opcode [`OP_NONE`].
     fn handle_control(&mut self, payload: &[u8], encrypted: bool) {
-        let Some((&code, params)) = payload.split_first() else { return };
+        let (code, params) = payload.split_first().map_or((OP_NONE, payload), |(&code, params)| (code, params));
         // While encryption starts or pauses, the central may only take the
-        // procedure on or end the link (`Phase::control_rule`).
+        // procedure on, end the link (`Phase::control_rule`) or reject a
+        // procedure of ours that runs.
         let (allowed, can_answer) = self.encryption.phase.control_rule(code);
-        if !allowed {
-            self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+        if !allowed && !self.rejects_ours(code, params) {
+            self.refuse();
             return;
         }
         if control_len(code).is_some_and(|len| params.len() != len) {
             // A PDU of the wrong length counts as one this side does not
             // know, as in other controllers, unless an answer would get
-            // in the way of a running encryption procedure.
+            // in the way of a running encryption procedure: there it is as
+            // unexpected as any other.
             if can_answer {
                 self.enqueue(Llid::Control, &[OP_UNKNOWN_RSP, code]);
             } else {
-                self.abort = Some(ERROR_INVALID_PARAMETERS);
+                self.refuse();
             }
             return;
         }
@@ -2038,13 +2113,13 @@ impl Connection {
             },
             OP_CHANNEL_MAP_IND => {
                 if let Some([map0, map1, map2, map3, map4, instant0, instant1]) = field::<7>(params, 0) {
-                    let map = [map0, map1, map2, map3, map4];
+                    let map = used_channel_map([map0, map1, map2, map3, map4]);
                     let instant = u16::from_le_bytes([instant0, instant1]);
                     if !valid_channel_map(map) {
                         self.abort = Some(ERROR_INVALID_PARAMETERS);
                     } else if !future_instant(self.counter, instant) {
                         self.abort = Some(ERROR_INSTANT_PASSED);
-                    } else if self.instant_busy(Retained::Nothing) {
+                    } else if self.instant_busy() {
                         self.abort = Some(ERROR_PDU_NOT_ALLOWED);
                     } else {
                         self.channel_update = Some((UsedChannels::new(map), instant));
@@ -2092,7 +2167,7 @@ impl Connection {
             OP_ENC_REQ => {
                 let refresh = self.encryption.phase == Phase::Paused;
                 if !refresh && self.encryption.phase != Phase::Plain {
-                    self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+                    self.refuse();
                     return;
                 }
                 self.encryption.procedure = if refresh { Procedure::Refresh } else { Procedure::First };
@@ -2105,19 +2180,19 @@ impl Connection {
             },
             OP_START_ENC_RSP => {
                 if !encrypted || self.encryption.phase != Phase::AwaitingStartResponse {
-                    self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+                    self.refuse();
                     return;
                 }
                 self.encryption.phase = Phase::Encrypted;
                 self.procedure_deadline = None;
                 self.payload_timer = Some((self.last_valid, false));
                 self.enqueue(Llid::Control, &[OP_START_ENC_RSP]);
-                self.encryption_change = Some((0, true));
+                self.change_encryption(STATUS_SUCCESS, true);
                 info!("link encrypted");
             },
             OP_PAUSE_ENC_REQ => {
                 if !encrypted || self.encryption.phase != Phase::Encrypted {
-                    self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+                    self.refuse();
                     return;
                 }
                 self.procedure_deadline = Some(self.last_valid.after(PROCEDURE_TIMEOUT_US));
@@ -2126,7 +2201,7 @@ impl Connection {
             },
             OP_PAUSE_ENC_RSP => {
                 if encrypted || self.encryption.phase != Phase::AwaitingPauseResponse {
-                    self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+                    self.refuse();
                     return;
                 }
                 // PDUs prepared from now on stay plain. Only an empty PDU can
@@ -2156,7 +2231,7 @@ impl Connection {
 
     /// Takes connection updates, answers the central's parameter requests
     /// and takes its answer to the host's.
-    fn handle_parameters(&mut self, code: u8, params: &[u8]) {
+    const fn handle_parameters(&mut self, code: u8, params: &[u8]) {
         match code {
             OP_CONNECTION_UPDATE_IND => {
                 let Some(mut update) = parse_update(params) else {
@@ -2165,7 +2240,7 @@ impl Connection {
                 };
                 if !future_instant(self.counter, update.instant) {
                     self.abort = Some(ERROR_INSTANT_PASSED);
-                } else if self.instant_busy(Retained::ParamsUpdate) {
+                } else if self.instant_busy() {
                     self.abort = Some(ERROR_PDU_NOT_ALLOWED);
                 } else {
                     // The update answers a request of the host; the host
@@ -2187,7 +2262,7 @@ impl Connection {
                         OP_CONNECTION_PARAM_REQ,
                         ERROR_INVALID_PARAMETERS,
                     ]);
-                } else if self.instant_busy(Retained::ParamsUpdate) {
+                } else if self.instant_busy() {
                     self.enqueue(Llid::Control, &[
                         OP_REJECT_EXT_IND,
                         OP_CONNECTION_PARAM_REQ,
@@ -2206,7 +2281,7 @@ impl Connection {
     }
 
     /// Answers the PDUs of the PHY update procedure.
-    fn handle_phy(&mut self, code: u8, params: &[u8]) {
+    const fn handle_phy(&mut self, code: u8, params: &[u8]) {
         if code == OP_PHY_REQ {
             if !chip::PHY_2M {
                 // With LE 1M alone the PHY update procedure is not
@@ -2215,18 +2290,17 @@ impl Connection {
                 self.enqueue(Llid::Control, &[OP_UNKNOWN_RSP, OP_PHY_REQ]);
                 return;
             }
-            if field::<2>(params, 0)
-                .is_none_or(|[tx, rx]| tx.trailing_zeros() >= PHY_BITS || rx.trailing_zeros() >= PHY_BITS)
-            {
-                self.enqueue(Llid::Control, &[OP_REJECT_EXT_IND, OP_PHY_REQ, ERROR_UNSUPPORTED_VALUE]);
-                return;
-            }
-            // The central's procedure takes the place of ours.
+            // Answered with our preferences whatever PHYs the central names,
+            // also none this side supports: the central picks the PHYs from
+            // both and ends the procedure, if none is common with an update
+            // that changes nothing (Core, Vol 6, Part B, 5.1.10; Zephyr's
+            // `rp_pu_send_phy_rsp`). The central's procedure takes the place
+            // of ours.
             self.phy_request = Request::Requested(self.last_valid.after(PROCEDURE_TIMEOUT_US));
             let [tx, rx] = self.preferred_phys;
             // The central may send to us on LE Coded if both name it.
             #[cfg(feature = "coded-phy")]
-            self.expect_tx_phys(tx & field::<2>(params, 0).map_or(0, |[_, central_rx]| central_rx));
+            self.expect_tx_phys(tx & field::<2>(params, 0).map_or(0, const |[_, central_rx]| central_rx));
             self.enqueue(Llid::Control, &[OP_PHY_RSP, tx, rx]);
             return;
         }
@@ -2249,7 +2323,7 @@ impl Connection {
         let send = Phy::from_bits(if to_central == 0 { self.tx_phy.bit() } else { to_central });
         #[cfg(feature = "coded-phy")]
         let send = Phy::from_bits(if to_central == 0 { self.tx_phy.bit() } else { to_central })
-            .map(|phy| phy.with_coding(self.coding));
+            .map(const |phy| phy.with_coding(self.coding));
         // Each direction keeps its own PHY. Asymmetric exchanges disable
         // the RX-to-TX shortcut and use a compensated TIMER/PPI start.
         let (Some(phy), Some(other)) = (receive, send) else {
@@ -2259,7 +2333,7 @@ impl Connection {
         let instant = u16::from_le_bytes([instant0, instant1]);
         if !future_instant(self.counter, instant) {
             self.abort = Some(ERROR_INSTANT_PASSED);
-        } else if self.instant_busy(Retained::PhyUpdate) {
+        } else if self.instant_busy() {
             self.abort = Some(ERROR_PDU_NOT_ALLOWED);
         } else if phy != self.phy || other != self.tx_phy {
             self.next_tx_phy = other;
@@ -2384,22 +2458,14 @@ impl Connection {
 
     /// Whether a procedure with an instant the central starts collides with
     /// one that is pending (Core, Vol 6, Part B, 5.3): a channel map,
-    /// connection or PHY update waits for its instant, or, as `retained`
-    /// says, the host has yet to receive the event of an earlier update of
-    /// the new one's kind, which a connection or PHY update waits for so that
-    /// the host learns of each update before the next one. A channel map
-    /// update tells the host nothing and waits for no event. The callers
-    /// differ only in that and in their answer: a connection, PHY or channel
-    /// map update ends the link, a connection parameter request is rejected.
-    fn instant_busy(&self, retained: Retained) -> bool {
-        self.channel_update.is_some()
-            || self.param_update.is_some()
-            || self.phy_update.is_some()
-            || self.notifications.iter().flatten().any(|event| match retained {
-                Retained::Nothing => false,
-                Retained::ParamsUpdate => event.is_params_update(),
-                Retained::PhyUpdate => event.is_phy_update(),
-            })
+    /// connection or PHY update waits for its instant. A connection, PHY or
+    /// channel map update then ends the link, a connection parameter request
+    /// is rejected. The event of an earlier update that waits for room at the
+    /// host is no such procedure: the newer update's event takes its place
+    /// ([`Self::notify`]), as Zephyr goes on with its procedures while their
+    /// notification waits (`RP_CU_STATE_WAIT_NTF_AVAIL`).
+    const fn instant_busy(&self) -> bool {
+        self.channel_update.is_some() || self.param_update.is_some() || self.phy_update.is_some()
     }
 
     /// Event to listen at after skipping from the current one: as many as
@@ -2475,7 +2541,7 @@ impl Connection {
             length: DataLength::new(LENGTH_DEFAULT),
             #[cfg(feature = "coded-phy")]
             length: DataLength { time_floor: [time_floor(setup.phy); 2], ..DataLength::new(LENGTH_DEFAULT) },
-            notifications: [None; 3],
+            notifications: [None; RETAINED_EVENTS],
             anchor: ended,
             announced_power: [DEFAULT_LEVEL; POWER_PHYS],
             central_features: None,
@@ -2619,8 +2685,27 @@ impl Connection {
         }
     }
 
-    /// Retains a host notification without blocking radio progress.
+    /// Retains a host notification without blocking radio progress. A
+    /// report of the link's state, its connection parameters, PHYs or data
+    /// lengths, takes the place of a retained one of its kind and status
+    /// ([`Event::supersedes`]), so that updates the central makes one after
+    /// the other while the host is blocked take one place: the host learns
+    /// the state they left, and still gets one parameter event per update
+    /// ([`Self::updates_owed`]).
     pub(crate) fn notify(&mut self, event: Event, shared: &Shared) {
+        if let Some(index) =
+            self.notifications.iter().position(|slot| slot.is_some_and(|retained| event.supersedes(&retained)))
+        {
+            if let Some(rest) = self.notifications.get_mut(index..) {
+                rest.rotate_left(1);
+                if let Some(last) = rest.last_mut() {
+                    *last = None;
+                }
+            }
+            if event.is_params_update() {
+                self.updates_owed.0 = self.updates_owed.0.saturating_add(1);
+            }
+        }
         if self.notifications.iter().all(Option::is_none) && shared.try_push_event(event) {
             return;
         }
@@ -2780,14 +2865,20 @@ impl Connection {
     }
 
     /// The air time of another exchange at the current lengths, and the room
-    /// for the central's packets in the coming event.
+    /// for the central's packets in the coming event. A control PDU may
+    /// queue an answer, so it needs a place of the queue as well as one to
+    /// wait in, beside those the PDUs already waiting may take and
+    /// [`QUEUE_RESERVE`]: without, it is not acknowledged and the central
+    /// sends it again once ours have gone out.
     fn prepare_room(&mut self, shared: &Shared) {
         self.exchange_budget_us = self.exchange_us();
         let free = RX_SLOTS.saturating_sub(self.pending.len());
+        let answers =
+            QUEUE_LEN.saturating_sub(self.queue.len()).saturating_sub(self.pending.len()).saturating_sub(QUEUE_RESERVE);
         // Data waits while the host has not got the link's start, so it
         // never learns of data before the link.
         let acl = if self.notifications.iter().flatten().any(Event::is_connected) { 0 } else { shared.acl_room() };
-        self.room = Room { acl: acl.saturating_cast(), control: free.saturating_cast() };
+        self.room = Room { acl: acl.saturating_cast(), control: free.min(answers).saturating_cast() };
     }
 
     /// Prepares the coming event again at `now` for a radio start at
@@ -2829,12 +2920,10 @@ impl Connection {
             }
             crypto::wipe(&mut packet.bytes);
         }
-        if let Some((status, enabled)) = self.encryption_change {
-            let refresh = self.encryption.procedure == Procedure::Refresh;
-            let event = Event::Encryption { on: enabled, refresh, status };
+        if let Some((status, enabled, procedure)) = self.encryption_change {
+            let event = Event::Encryption { on: enabled, refresh: procedure == Procedure::Refresh, status };
             if shared.try_push_event(event) {
                 self.encryption_change = None;
-                self.encryption.procedure = Procedure::First;
             }
         }
         self.report_parameters(shared);
@@ -2880,6 +2969,40 @@ impl Connection {
         shared.set_next_event(embassy_time::Instant::now(), ahead, queue_lead(clock.crystal().lead), self.interval);
     }
 
+    /// Ends the link for a control PDU of the central that is not allowed
+    /// now. While an encryption procedure runs, from the central's
+    /// `LL_ENC_REQ` or `LL_PAUSE_ENC_REQ` on, any unexpected PDU ends it as a
+    /// MIC failure (0x3D, Core, Vol 6, Part B, 5.1.3.1 and 5.1.3.2), as data
+    /// does there ([`Self::classify`]) and as Zephyr's `llcp_rp_enc_rx` does;
+    /// otherwise as not allowed (0x24).
+    const fn refuse(&mut self) {
+        self.abort = Some(if self.encryption.phase.is_idle() { ERROR_PDU_NOT_ALLOWED } else { ERROR_MIC_FAILURE });
+    }
+
+    /// Whether the control PDU `code` with `params` rejects a procedure of
+    /// ours that runs: an `LL_REJECT_EXT_IND` naming its request, or an
+    /// `LL_REJECT_IND`, which can only answer a connection parameter
+    /// request ([`Self::handle_rejection`]). The central may send either
+    /// while it starts or pauses encryption (Core, Vol 6, Part B, 5.1.3.1),
+    /// for a request of ours that crossed its own, and Zephyr hands a
+    /// rejection to the local procedure then (`ull_cp_rx`). Nothing answers
+    /// it, so no PDU goes in front of the encryption procedure's.
+    const fn rejects_ours(&self, code: u8, params: &[u8]) -> bool {
+        let opcode = match (code, params) {
+            (OP_REJECT_EXT_IND, &[opcode, _]) => opcode,
+            (OP_REJECT_IND, &[_]) => OP_CONNECTION_PARAM_REQ,
+            _ => return false,
+        };
+        match opcode {
+            OP_CONNECTION_PARAM_REQ => self.param_request.is_some(),
+            OP_LENGTH_REQ => matches!(self.length_request, Request::Requested(_)),
+            OP_PERIPHERAL_FEATURE_REQ => matches!(self.features_request, Request::Requested(_)),
+            OP_PHY_REQ => matches!(self.phy_request, Request::Requested(_)),
+            OP_PING_REQ => self.ping_request.is_some(),
+            _ => false,
+        }
+    }
+
     /// Logs the counters since the last call and tells the host the link's
     /// counters, with the crystal's restarts as the clock counts them, at
     /// `now`.
@@ -2899,7 +3022,7 @@ impl Connection {
             self.drift.1.0
         );
         info!(
-            "10 s: {} retx ({} with ack), {} acked ({} data), {} late ({} on ack), answer max {} us (ack {} us), {} fallback, prepare max {} us",
+            "10 s: {} retx ({} with ack), {} acked ({} data), {} late ({} on ack), {} unsent, answer max {} us (ack {} us), {} fallback, prepare max {} us",
             self.stats.retx.wrapping_sub(last.retx),
             self.stats.retx_with_ack.wrapping_sub(last.retx_with_ack),
             self.stats.acked.wrapping_sub(last.acked),
@@ -2909,6 +3032,7 @@ impl Connection {
                 .wrapping_add(self.stats.late_noack)
                 .wrapping_sub(last.late_ack.wrapping_add(last.late_noack)),
             self.stats.late_ack.wrapping_sub(last.late_ack),
+            self.stats.unsent.wrapping_sub(last.unsent),
             self.peaks.answer.0,
             self.peaks.answer_ack.0,
             self.stats.fallback.wrapping_sub(last.fallback),
@@ -2999,6 +3123,12 @@ impl Connection {
             radio.wait_switched();
             radio.set_turnaround(if decision.follow.more { Turnaround::Receive } else { Turnaround::None });
         }
+        // The signal strength before the check for a late answer: read
+        // before our answer started sending, it is the central's packet's.
+        // The access address of our own packet starts a measurement again
+        // (the shortcut on the nRF52 chips is set for the whole exchange),
+        // so `after_answer` drops the sample of a late answer.
+        let rssi = radio.rssi();
         let late = radio.tx_started();
         let answer_us = clock.now().since(clock.end_time());
         if self.encryption.phase.rx_on() && len == 0 {
@@ -3007,8 +3137,6 @@ impl Connection {
             // it cannot run on into the next seal.
             crypto::stop();
         }
-        let rssi = radio.rssi();
-        self.reception.heard(self.phy, rssi);
         self.after_answer(decision, rx, (rssi, late, answer_us), shared);
         Some((decision.follow.more, late))
     }
@@ -3456,7 +3584,9 @@ impl Connection {
         if (len != 0 && !ping) || header & MD != 0 {
             self.skipped = self.latency;
         }
-        if len == 0 {
+        // Nothing to take from a PDU without payload or one of the reserved
+        // LLID, which are dropped (`classify`).
+        if len == 0 || header & LLID_MASK == 0 {
             return;
         }
         let payload = source.get(DATA_HEADER_LEN..DATA_HEADER_LEN.saturating_add(usize::from(len))).unwrap_or_default();
@@ -3528,6 +3658,18 @@ impl Connection {
             Some(phy) => now.min(payload_within(phy, self.length.tx_time(time_floor(phy)), octets, mic)),
             None => now,
         }
+    }
+
+    /// Counts an answer that was not sent, as its start from TIMER0 with
+    /// different PHYs per direction had passed once it was in place. The
+    /// link goes on as after an answer lost on the air: the central sends
+    /// its packet again and gets our PDU again. Its next packet does not
+    /// acknowledge ours, which, as after a late answer, is a loss of ours
+    /// and not of the path, for the power control.
+    #[cfg(feature = "_nrf52")]
+    const fn unsent_answer(&mut self) {
+        self.late_answer = true;
+        self.stats.unsent = self.stats.unsent.wrapping_add(1);
     }
 
     /// Sleeps until an access address arrives or `deadline` passes, woken by

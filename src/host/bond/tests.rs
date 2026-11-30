@@ -16,6 +16,24 @@ crate::gatt! {
     }
 }
 
+crate::gatt! {
+    /// [`CHANGED_DB`] with a characteristic before Service Changed's
+    /// configuration descriptor, so its index is not 0.
+    const LATER_DB;
+    service 0x1800 {
+        char 0x2A19 [read, notify] = Value::Const(&[50]);
+        ccc;
+    }
+    service 0x1801 {
+        char 0x2A05 [indicate] = Value::Empty;
+        ccc;
+    }
+    service 0x180F {
+        char 0x2A19 [read, notify] = Value::Const(&[50]);
+        ccc;
+    }
+}
+
 /// The long term key of the tests.
 const LTK: [u8; 16] = [0x11; 16];
 /// A central's identity resolving key.
@@ -244,4 +262,30 @@ fn subscriptions_past_the_tables_descriptors_are_left_out() {
     assert_eq!(bond.subscriptions(&example::DB).bits(), 0b01_00_01);
     assert!(bond.subscriptions(&example::DB).notifying(2));
     assert_eq!(bond.subscriptions(&CHANGED_DB).bits(), 0b00_01);
+}
+
+#[test]
+fn a_bond_without_a_layout_moves_its_subscriptions_for_a_table_with_service_changed() {
+    let mut old = example_bond();
+    old.cccd = 0b10_01;
+    assert_eq!(old.layout, None);
+    // Service Changed's descriptor is index 0: every descriptor moves up.
+    let moved = old.clone().for_table(&CHANGED_DB);
+    assert_eq!(moved.cccd, 0b10_01_00);
+    assert!(!moved.layout_known(&CHANGED_DB));
+    assert!(moved.layout.is_some());
+    // Index 1: the descriptor before it stays.
+    let later = old.clone().for_table(&LATER_DB);
+    assert_eq!(later.cccd, 0b10_00_01);
+    assert!(!later.layout_known(&LATER_DB));
+    // Once moved, the bond keeps a layout and moves no more; a table without
+    // Service Changed takes any bond as it is.
+    assert!(moved.clone().for_table(&CHANGED_DB) == moved);
+    assert!(old.clone().for_table(&example::DB) == old);
+    // The stored form keeps the moved bond as it is.
+    assert!(Bond::from_bytes(&moved.to_bytes()) == Some(moved.clone()));
+    let mut learned = moved;
+    assert!(learned.learn_layout(&CHANGED_DB));
+    assert!(learned.layout_known(&CHANGED_DB));
+    assert!(!learned.learn_layout(&CHANGED_DB));
 }

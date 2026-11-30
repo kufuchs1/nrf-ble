@@ -5,6 +5,8 @@
 extern crate alloc;
 
 #[cfg(feature = "eatt")] mod bearers;
+mod changed;
+mod fuzz;
 #[cfg(feature = "eatt")] mod sim;
 
 use super::*;
@@ -175,6 +177,25 @@ fn a_notification_never_interleaves_with_the_fragments_of_a_long_response() {
     );
     let fragment = assert_ok!(engine.notification(epoch, example::BATTERY_LEVEL, &[50]));
     assert_eq!(fragment.bytes(), battery_50());
+}
+
+#[test]
+fn a_request_before_the_previous_response_went_out_is_dropped_unrun() {
+    let mut engine = Engine::new(&example::DB, example::CONFIG);
+    let mut device = Device(5);
+    engine.connected(&info(Peer::new(CENTRAL_ADDRESS, false), None), at(0));
+    let epoch = assert_some!(engine.epoch());
+    let [handle0, handle1] = example::BATTERY_LEVEL.handle().to_le_bytes();
+    receive(&mut engine, &mut device, 4, &[0x0A, handle0, handle1], at(0));
+    // The Read Response still waits: the client breaks the sequential
+    // protocol with a Write Request, which is neither run nor answered.
+    receive(&mut engine, &mut device, 4, &enable_battery(), at(1));
+    assert!(!engine.is_subscribed(epoch, example::BATTERY_LEVEL));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(1))), [vec![0x0B, 90]]);
+    // Once the response went out, the same request is served.
+    receive(&mut engine, &mut device, 4, &enable_battery(), at(2));
+    assert!(engine.is_subscribed(epoch, example::BATTERY_LEVEL));
+    assert_eq!(att_pdus(&drain(&mut engine, 4, at(2))), [vec![0x13]]);
 }
 
 #[test]
@@ -435,6 +456,31 @@ fn an_all_zero_key_from_the_central_is_no_key() {
 }
 
 #[test]
+fn a_key_refresh_on_the_link_that_bonded_gets_the_bond_s_key_from_a_private_address() {
+    // In pairing mode the resolving list has no entry of the central, so a
+    // central on a resolvable private address has no resolved identity, and
+    // the identity it distributes is not its address on the air.
+    let mut engine = Engine::new(&example::DB, example::CONFIG);
+    let mut device = Device(9);
+    let identity = identity();
+    let rpa = Peer::new([1, 2, 3, 4, 5, 0x45], true);
+    let (epoch, ltk) = pair(&mut engine, &mut device, &identity, rpa, true);
+    assert_eq!(drain(&mut engine, 4, at(0)).len(), 2);
+    receive_as(&mut engine, &mut device, 6, &pdu::<17>(IDENTITY_INFORMATION, &[0x5A; 16]), true, at(0));
+    let mut address = [IDENTITY_ADDRESS_INFORMATION, 0x00, 0, 0, 0, 0, 0, 0];
+    address[2..].copy_from_slice(&CENTRAL_IDENTITY);
+    receive_as(&mut engine, &mut device, 6, &address, true, at(0));
+    assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
+    assert_eq!(engine.take_command(0, at(0)), None);
+    assert!(matches!(engine.take_event(epoch), Some(ConnEvent::Bonded(_))), "no bond");
+    // The central pauses the encryption and starts it again: the bond's key.
+    engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(5));
+    assert_eq!(engine.take_command(0, at(5)), Some(Command::LtkReply { epoch, key: Some(ltk) }));
+    engine.on_event(&Event::Encryption { on: true, refresh: true, status: 0 }, at(6));
+    assert_eq!(engine.security(epoch), Some(Sec::Encrypted));
+}
+
+#[test]
 fn the_input_reports_are_the_notifying_hid_reports() {
     // The keyboard's, the consumer control's and the mouse's
     // configuration, not the battery's.
@@ -449,7 +495,6 @@ fn write_features(features: &[u8]) -> Vec<u8> {
 }
 
 /// The ATT PDUs among `fragments`, each a fragment of its own.
-#[cfg(feature = "eatt")]
 fn att_pdus(fragments: &[Fragment]) -> Vec<Vec<u8>> {
     fragments
         .iter()
@@ -594,4 +639,21 @@ fn bluez_writing_the_bond_s_client_features_again_stores_nothing() {
         assert_eq!(engine.take_event(epoch), None);
         assert_eq!(engine.bond().map(|bond| bond.client_features), Some(bond_features));
     }
+}
+
+#[test]
+fn every_signalling_request_of_a_burst_is_answered() {
+    let mut engine = Engine::new(&example::DB, example::CONFIG);
+    let mut device = Device(5);
+    engine.connected(&info(Peer::new(CENTRAL_ADDRESS, false), None), at(0));
+    // Three Echo Requests in one connection event, before any answer could
+    // go out: each gets its Command Reject, in their order.
+    for identifier in 1..=3 {
+        receive(&mut engine, &mut device, 5, &[0x08, identifier, 0, 0], at(0));
+    }
+    let replies = drain(&mut engine, 4, at(0));
+    assert_eq!(
+        replies.iter().map(Fragment::bytes).collect::<Vec<_>>(),
+        [1_u8, 2, 3].map(|identifier| { [6, 0, 5, 0, 0x01, identifier, 2, 0, 0, 0] })
+    );
 }

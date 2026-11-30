@@ -1,4 +1,4 @@
-//! Tests of the table builder, the example table and the layout hash.
+//! Tests of the table builder, the example table and its Database Hash.
 
 extern crate alloc;
 #[cfg(feature = "eatt")] extern crate std;
@@ -197,9 +197,10 @@ fn the_report_map_declares_the_three_input_reports_with_their_lengths() {
 }
 
 #[test]
-fn the_hash_follows_the_table_and_one_report_map_octet() {
+fn the_hash_follows_the_table_but_not_the_report_map() {
     assert_eq!(SAME.hash(), DB.hash());
-    assert_ne!(ALTERED.hash(), DB.hash());
+    // Characteristic values are not in the Database Hash.
+    assert_eq!(ALTERED.hash(), DB.hash());
     assert_ne!(DB.hash(), [0; 16]);
 }
 
@@ -236,12 +237,14 @@ fn the_hash_follows_the_layout() {
             desc 0x2901 [read] = Value::Const(b"level");
         }
     }
-    let hashes = [ONE.hash(), OTHER_UUID.hash(), OTHER_PROPS.hash(), OTHER_SECURITY.hash(), EXTRA_DESCRIPTOR.hash()];
+    let hashes = [ONE.hash(), OTHER_UUID.hash(), OTHER_PROPS.hash(), EXTRA_DESCRIPTOR.hash()];
     for (index, hash) in hashes.iter().enumerate() {
         for other in hashes.get(index.strict_add(1)..).unwrap_or_default() {
             assert_ne!(hash, other);
         }
     }
+    // The security an attribute needs is not in the Database Hash.
+    assert_eq!(OTHER_SECURITY.hash(), ONE.hash());
 }
 
 #[test]
@@ -275,11 +278,9 @@ fn notify_and_indicate_only_characteristics_keep_their_security() {
     assert_eq!(value.kind(), Kind::Value(Access { read: None, write: None }, Sec::Encrypted));
     let descriptor = assert_some!(SILENT.attr(SECRET_NOTIFY.handle().strict_add(1)));
     assert_eq!(descriptor.access(), Access { read: Some(Sec::Encrypted), write: Some(Sec::Encrypted) });
-    // The tables differ only in the level of the first characteristic, and
-    // their first three attributes only in that of its value, which can
-    // be neither read nor written: the hash follows it all the same.
-    assert_ne!(SILENT.hash(), OPEN.hash());
-    assert_ne!(hash::layout(assert_some!(SILENT.attrs().get(..3))), hash::layout(assert_some!(OPEN.attrs().get(..3))),);
+    // The tables differ only in the level of the first characteristic,
+    // which the Database Hash leaves out.
+    assert_eq!(SILENT.hash(), OPEN.hash());
 }
 
 #[test]
@@ -386,8 +387,8 @@ fn the_hash_follows_the_feature_characteristics() {
         Attr::characteristic(Uuid::U16(SERVER_SUPPORTED_FEATURES), PROP_READ),
         Attr::value(Uuid::U16(SERVER_SUPPORTED_FEATURES), PROP_READ, Sec::Open, Value::Const(&[1])),
     ];
-    assert_ne!(hash::layout(&hash), hash::layout(&[&hash[..], &with[..]].concat()));
-    assert_ne!(hash::layout(&[&hash[..], &with[..]].concat()), [0; 16]);
+    assert_ne!(hash::database(&hash), hash::database(&[&hash[..], &with[..]].concat()));
+    assert_ne!(hash::database(&[&hash[..], &with[..]].concat()), [0; 16]);
 }
 
 /// The table of a GATT service (`service` 0x1801) or another, with the
@@ -451,4 +452,62 @@ fn with_eatt_the_features_are_checked() {
         Attr::descriptor(Uuid::U16(0x2901), PROP_READ, Sec::Open, Value::ClientFeatures),
     ]);
     assert!(catch_unwind(|| Db::new(attrs.leak())).err().is_some());
+}
+
+/// A table of the GATT service with Service Changed declared with `props`,
+/// `sec` and `value` and its configuration, after the Database Hash if
+/// `late`, in the service `service`.
+fn changed_table(service: u16, late: bool, props: u8, sec: Sec, value: Value) -> Db {
+    let mut attrs: Vec<Attr> = Vec::from([Attr::service(Uuid::U16(service))]);
+    let hash = [
+        Attr::characteristic(Uuid::U16(DATABASE_HASH), PROP_READ),
+        Attr::value(Uuid::U16(DATABASE_HASH), PROP_READ, Sec::Open, Value::Hash),
+    ];
+    if late {
+        attrs.extend_from_slice(&hash);
+    }
+    attrs.push(Attr::characteristic(Uuid::U16(SERVICE_CHANGED), props));
+    attrs.push(Attr::value(Uuid::U16(SERVICE_CHANGED), props, sec, value));
+    attrs.push(Attr::cccd(sec, 0));
+    if !late {
+        attrs.extend_from_slice(&hash);
+    }
+    Db::new(attrs.leak())
+}
+
+#[test]
+fn service_changed_first_in_the_gatt_service_is_taken() {
+    let db = changed_table(GATT_SERVICE, false, PROP_INDICATE, Sec::Open, Value::Empty);
+    let changed = assert_some!(db.service_changed());
+    assert_eq!((changed.handle(), changed.cccd()), (3, Some(0)));
+}
+
+#[test]
+#[should_panic(expected = "the Service Changed characteristic is declared once, first in the GATT service")]
+fn service_changed_in_another_service_is_refused() {
+    changed_table(0x180F, false, PROP_INDICATE, Sec::Open, Value::Empty);
+}
+
+#[test]
+#[should_panic(expected = "the Service Changed characteristic is declared once, first in the GATT service")]
+fn service_changed_after_another_characteristic_is_refused() {
+    changed_table(GATT_SERVICE, true, PROP_INDICATE, Sec::Open, Value::Empty);
+}
+
+#[test]
+#[should_panic(expected = "with indicate only")]
+fn service_changed_that_can_be_read_is_refused() {
+    changed_table(GATT_SERVICE, false, PROP_INDICATE | PROP_READ, Sec::Open, Value::Empty);
+}
+
+#[test]
+#[should_panic(expected = "the Service Changed characteristic is open and holds no value")]
+fn service_changed_that_needs_encryption_is_refused() {
+    changed_table(GATT_SERVICE, false, PROP_INDICATE, Sec::Encrypted, Value::Empty);
+}
+
+#[test]
+#[should_panic(expected = "the Service Changed characteristic is open and holds no value")]
+fn service_changed_with_a_value_is_refused() {
+    changed_table(GATT_SERVICE, false, PROP_INDICATE, Sec::Open, Value::Const(&[1, 0, 0xFF, 0xFF]));
 }

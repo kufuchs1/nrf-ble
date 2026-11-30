@@ -5,6 +5,9 @@
 
 extern crate std;
 
+/// Random PDUs and events from a central.
+mod fuzz;
+
 use super::*;
 use crate::{
     crypto::resolvable_address_with,
@@ -583,7 +586,7 @@ fn requests_out_of_policy_or_range_are_refused() {
     for (request, reason) in cases {
         let mut responder = responder(local_rpa());
         let (outcome, answer) = refused(&mut responder, request);
-        assert_eq!(outcome, Some(Outcome::Failed { by_central: false, reason: Reason(reason) }), "{request:02X?}");
+        assert_eq!(outcome, Some(Outcome::Refused(Reason(reason))), "{request:02X?}");
         assert_eq!(answer.bytes(), &[PAIRING_FAILED, reason], "{request:02X?}");
     }
 }
@@ -593,7 +596,7 @@ fn a_request_is_refused_while_pairing_is_not_allowed() {
     let mut responder = responder(local_rpa());
     responder.set_pairable(false);
     let (outcome, answer) = refused(&mut responder, &pdu::<7>(PAIRING_REQUEST, &linux_request(true, true)));
-    assert_eq!(outcome, Some(Outcome::Failed { by_central: false, reason: Reason::PAIRING_NOT_SUPPORTED }));
+    assert_eq!(outcome, Some(Outcome::Refused(Reason::PAIRING_NOT_SUPPORTED)));
     assert_eq!(answer.bytes(), &[0x05, 0x05]);
     // No key pair is made for it.
     assert!(!responder.has_job());
@@ -810,14 +813,28 @@ fn a_pairing_failed_from_the_central_ends_the_pairing_unanswered() {
     assert_eq!(outcome, Some(Outcome::Failed { by_central: true, reason: Reason::UNSPECIFIED }));
 }
 
+/// Exchanges the public keys of the pairing under way at `now`: the
+/// central's, then ours and our confirm value, its key pair made first where
+/// the slot is empty.
+fn show_public_key(responder: &mut Responder, device: &mut Device, central: &Central, now: u64) {
+    assert_eq!(responder.receive(device, &central.public_key(), false, at(now)), None);
+    run_jobs(responder, device);
+    while responder.has_output() {
+        out(responder, at(now));
+    }
+    assert_eq!(responder.key_use, KeyUse::Shown, "our public key went out");
+}
+
 /// A Pairing Request from `central` on a new link at `now`, its outcome,
-/// and the central's Pairing Failed at once if it started.
+/// and if it started, the public keys and the central's Pairing Failed at
+/// once.
 fn attempt(responder: &mut Responder, device: &mut Device, central: &Central, now: u64) -> Option<Outcome> {
     responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
     let outcome = responder.receive(device, &central.request, false, at(now));
     let answer = out(responder, at(now)).0;
     if outcome == Some(Outcome::Started) {
         assert_eq!(answer.bytes().first(), Some(&PAIRING_RESPONSE));
+        show_public_key(responder, device, central, now);
         let failed = responder.receive(device, &[PAIRING_FAILED, 0x04], false, at(now));
         assert_eq!(failed, Some(Outcome::Failed { by_central: true, reason: Reason::CONFIRM_VALUE_FAILED }));
     } else {
@@ -828,8 +845,8 @@ fn attempt(responder: &mut Responder, device: &mut Device, central: &Central, no
 
 #[test]
 fn a_request_within_the_waiting_interval_gets_repeated_attempts() {
-    let (mut responder, mut device, central) = pairing_at(0);
-    let refused = Some(Outcome::Failed { by_central: false, reason: Reason::REPEATED_ATTEMPTS });
+    let (mut responder, mut device, central) = pairing_at(1);
+    let refused = Some(Outcome::Refused(Reason::REPEATED_ATTEMPTS));
     assert!(responder.receive(&mut device, &[PAIRING_FAILED, 0x04], false, at(0)).is_some());
     // 2 s after the first failure, doubling with each further one up to
     // 60 s; a refused request neither counts nor extends the interval.
@@ -852,20 +869,68 @@ fn a_request_within_the_waiting_interval_gets_repeated_attempts() {
     responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
     assert_eq!(responder.receive(&mut device, &central.request, false, at(100_000_000)), Some(Outcome::Started));
     out(&mut responder, at(100_000_000));
+    show_public_key(&mut responder, &mut device, &central, 100_000_000);
     assert_eq!(responder.on_time(at(100_030_000)), Some(Outcome::TimedOut));
     responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
     assert_eq!(responder.receive(&mut device, &central.request, false, at(100_031_999)), refused);
 }
 
+/// A pairing that ends before our public key went out costs no key pair and
+/// reveals nothing: however it ends, it starts no waiting interval, so a
+/// central's cheap Pairing Failed right after our Pairing Response cannot
+/// lock every central out of pairing.
+#[test]
+fn a_pairing_that_ends_before_our_public_key_is_no_failed_attempt() {
+    for end in 0_i32..5_i32 {
+        let (mut responder, mut device, central) = pairing_at(0);
+        match end {
+            0_i32 => assert!(responder.receive(&mut device, &[PAIRING_FAILED, 0x08], false, at(0)).is_some()),
+            // An unexpected Pairing Confirm, in Just Works.
+            1_i32 => assert!(responder.receive(&mut device, &pdu::<17>(0x03, &[0; 16]), false, at(0)).is_some()),
+            // A public key that is not on the curve.
+            2_i32 => assert!(
+                responder.receive(&mut device, &pdu::<65>(PAIRING_PUBLIC_KEY, &[1; 64]), false, at(0)).is_some()
+            ),
+            3_i32 => assert_eq!(responder.on_time(at(40_000)), Some(Outcome::TimedOut)),
+            _ => responder.disconnected(at(0)),
+        }
+        assert!(!responder.is_pairing(), "end {end}");
+        assert_eq!(responder.retry, None, "end {end}");
+        responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
+        assert_eq!(
+            responder.receive(&mut device, &central.request, false, at(40_001)),
+            Some(Outcome::Started),
+            "end {end}"
+        );
+    }
+}
+
+/// A pairing whose link ends after our public key went out counts as a
+/// failed attempt: a central that connects, sends its public key and drops
+/// the link backs off as one that fails does, instead of costing two P-256
+/// multiplications a link without end.
+#[test]
+fn a_link_that_ends_after_our_public_key_counts_as_a_failed_attempt() {
+    let (mut responder, mut device, central) = pairing_at(1);
+    responder.disconnected(at(10));
+    assert_eq!(responder.retry, Some(at(2_010)));
+    responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
+    let refused = Some(Outcome::Refused(Reason::REPEATED_ATTEMPTS));
+    assert_eq!(responder.receive(&mut device, &central.request, false, at(11)), refused);
+    // Each such link doubles the wait, as a failure does.
+    assert_eq!(attempt(&mut responder, &mut device, &central, 2_010), Some(Outcome::Started));
+    assert_eq!(responder.retry, Some(at(6_010)));
+}
+
 #[test]
 fn a_refused_request_and_a_cut_pairing_are_no_failed_attempts() {
-    // A pairing the end of its link cut.
+    // A pairing the end of its link cut before our public key.
     let (mut responder, mut device, _) = pairing_at(0);
-    responder.disconnected();
+    responder.disconnected(at(0));
     // A request refused for its parameters.
     let mut request = [PAIRING_REQUEST, 0x04, 0x00, 0x04, 0x10, 0x07, 0x07];
     let outcome = responder.receive(&mut device, &request, false, at(0));
-    assert_eq!(outcome, Some(Outcome::Failed { by_central: false, reason: Reason::AUTHENTICATION_REQUIREMENTS }));
+    assert_eq!(outcome, Some(Outcome::Refused(Reason::AUTHENTICATION_REQUIREMENTS)));
     request[3] = LINUX_AUTH;
     assert_eq!(responder.receive(&mut device, &request, false, at(0)), Some(Outcome::Started));
 }
@@ -1134,7 +1199,7 @@ fn a_new_link_forgets_the_pairing_but_not_the_key_pair() {
     let outcome = responder.receive(&mut device, &central.public_key(), false, at(0));
     assert_eq!(outcome, None);
     assert_eq!(out(&mut responder, at(0)).0.bytes(), &[PAIRING_FAILED, 0x08]);
-    responder.disconnected();
+    responder.disconnected(at(0));
     assert!(!responder.has_output());
 }
 
@@ -1169,7 +1234,7 @@ fn nothing_is_computed_until_a_pairing_needs_it() {
     responder.set_pairable(false);
     assert!(!responder.has_job());
     responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
-    responder.disconnected();
+    responder.disconnected(at(0));
     assert!(!responder.has_job());
     assert!(responder.take_job().is_none());
     // Pairing mode alone computes nothing either, until the advertising
@@ -1188,11 +1253,13 @@ fn a_bond_leaves_the_slot_empty_and_the_next_pairing_gets_a_new_key_pair() {
     assert!(!responder.is_pairing());
     assert!(matches!(responder.slot, Slot::Empty));
     assert!(!responder.has_job());
-    // The next pairing asks for its own key pair, and shows that one.
+    // The next pairing, on a new link, asks for its own key pair, and shows
+    // that one.
+    responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
     let mut central = Central::new(linux_request(true, true), local_rpa());
-    assert_eq!(responder.receive(&mut device, &central.request, true, at(0)), Some(Outcome::Started));
+    assert_eq!(responder.receive(&mut device, &central.request, false, at(0)), Some(Outcome::Started));
     out(&mut responder, at(0));
-    assert_eq!(responder.receive(&mut device, &central.public_key(), true, at(0)), None);
+    assert_eq!(responder.receive(&mut device, &central.public_key(), false, at(0)), None);
     assert!(responder.take_job().is_some_and(|job| job.is_key_pair()));
     let result = Job { kind: JobKind::KeyPair }.run(&mut Device(29), || ());
     assert_eq!(responder.job_done(&mut device, result, at(START)), None);
@@ -1215,7 +1282,7 @@ fn a_pairing_that_ends_before_our_public_key_keeps_the_key_pair() {
             0_i32 => assert!(responder.receive(&mut device, &[PAIRING_FAILED, 0x08], false, at(0)).is_some()),
             1_i32 => assert!(responder.receive(&mut device, &[0xFF], false, at(0)).is_some()),
             2_i32 => assert_eq!(responder.on_time(at(40_000)), Some(Outcome::TimedOut)),
-            _ => responder.disconnected(),
+            _ => responder.disconnected(at(0)),
         }
         assert!(!responder.is_pairing(), "end {end}");
         assert_eq!(ready_key(&mut responder), kept, "end {end}");
@@ -1255,7 +1322,7 @@ fn a_key_pair_whose_public_key_went_out_serves_no_other_pairing() {
                 0_i32 => assert!(responder.receive(&mut device, &[PAIRING_FAILED, 0x08], false, at(0)).is_some()),
                 1_i32 => assert!(responder.receive(&mut device, &[0xFF], false, at(0)).is_some()),
                 2_i32 => assert_eq!(responder.on_time(at(40_000)), Some(Outcome::TimedOut)),
-                _ => responder.disconnected(),
+                _ => responder.disconnected(at(0)),
             }
             assert!(!responder.is_pairing(), "step {step}, end {end}");
             assert!(matches!(responder.slot, Slot::Empty), "step {step}, end {end}");
@@ -1335,15 +1402,22 @@ fn the_diffie_hellman_job_calls_the_hook_once_and_drops_the_key_pair() {
 }
 
 #[test]
-fn a_pairing_can_follow_a_bond_on_the_same_link_only_while_pairable() {
+fn just_works_never_replaces_the_keys_of_a_bond_on_its_link() {
     let (mut responder, mut device, central, _) = assert_some!(pair(BOTH_WAYS));
     responder.set_pairable(false);
-    let outcome = responder.receive(&mut device, &central.request, true, at(0));
-    assert_eq!(outcome, Some(Outcome::Failed { by_central: false, reason: Reason::PAIRING_NOT_SUPPORTED }));
+    let mut outcome = responder.receive(&mut device, &central.request, true, at(0));
+    assert_eq!(outcome, Some(Outcome::Refused(Reason::PAIRING_NOT_SUPPORTED)));
     out(&mut responder, at(0));
+    // Pairable, the link's keys refuse a Just Works pairing.
     responder.set_pairable(true);
-    assert_eq!(responder.receive(&mut device, &central.request, true, at(0)), Some(Outcome::Started));
-    // A new key pair is made for it.
+    outcome = responder.receive(&mut device, &central.request, true, at(0));
+    assert_eq!(outcome, Some(Outcome::Refused(Reason::AUTHENTICATION_REQUIREMENTS)));
+    assert_eq!(out(&mut responder, at(0)).0.bytes(), &[PAIRING_FAILED, 0x03]);
+    assert!(!responder.is_pairing());
+    assert!(!responder.has_job());
+    // A new link has no keys: its pairing goes on, with a new key pair.
+    responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
+    assert_eq!(responder.receive(&mut device, &central.request, false, at(0)), Some(Outcome::Started));
     assert!(assert_some!(responder.take_job()).is_key_pair());
 }
 
@@ -1550,7 +1624,7 @@ fn a_central_without_input_or_output_is_refused_or_pairs_just_works() {
     responder.set_pairable(true);
     responder.connected(&info(Peer::new(CENTRAL_ADDRESS, false), local_rpa()));
     let (outcome, answer) = refused(&mut responder, &pdu::<7>(PAIRING_REQUEST, &request_with_io(0x03)));
-    assert_eq!(outcome, Some(Outcome::Failed { by_central: false, reason: Reason::AUTHENTICATION_REQUIREMENTS }));
+    assert_eq!(outcome, Some(Outcome::Refused(Reason::AUTHENTICATION_REQUIREMENTS)));
     assert_eq!(answer.bytes(), &[PAIRING_FAILED, 0x03]);
     assert!(!responder.has_job());
 
@@ -1591,28 +1665,36 @@ fn a_central_without_input_or_output_is_refused_or_pairs_just_works() {
         return;
     };
     assert!(!bond.authenticated);
+    // Its keys refuse another Just Works pairing on the link, and give way
+    // to Passkey Entry.
+    let again = responder.receive(&mut device, &central.request, true, at(1));
+    assert_eq!(again, Some(Outcome::Refused(Reason::AUTHENTICATION_REQUIREMENTS)));
+    assert_eq!(out(&mut responder, at(1)).0.bytes(), &[PAIRING_FAILED, 0x03]);
+    let display = Central::new(request_with_io(0x04), local);
+    assert_eq!(responder.receive(&mut device, &display.request, true, at(2)), Some(Outcome::Started));
 }
 
 #[cfg(feature = "passkey")]
 #[test]
-fn the_timer_pauses_for_the_user_until_the_central_s_first_confirm() {
-    // Our public key went out at START + 20: the timer pauses while both
-    // sides may wait for their users.
+fn the_timer_runs_while_the_user_types() {
+    // Our public key went out at START + 20: the user has 30 s from it, on
+    // a link already encrypted too, where no security deadline runs.
     let (mut responder, mut device, mut central) = passkey_pairing(0x02);
-    assert_eq!(responder.deadline(), None);
-    assert_eq!(responder.on_time(at(START + 100_000)), None);
-    // The central's first confirm value starts it: the user has 30 s.
-    responder.receive(&mut device, &central.round_confirm(0, 42), false, at(START + 100_000));
-    assert_eq!(responder.deadline(), Some(at(START + 130_000)));
-    assert_eq!(responder.on_time(at(START + 129_999)), None);
-    assert_eq!(responder.on_time(at(START + 130_000)), Some(Outcome::TimedOut));
+    assert_eq!(responder.deadline(), Some(at(START + 30_020)));
+    // The central's first confirm value is received, not queued: the timer
+    // goes on.
+    responder.receive(&mut device, &central.round_confirm(0, 42), false, at(START + 10_000));
+    assert_eq!(responder.deadline(), Some(at(START + 30_020)));
+    assert_eq!(responder.on_time(at(START + 30_019)), None);
+    assert_eq!(responder.on_time(at(START + 30_020)), Some(Outcome::TimedOut));
     assert!(!responder.is_pairing());
-    assert_eq!(responder.passkey(&mut device, Some(42), at(START + 130_001)), Err(PasskeyError::NotWaiting));
+    assert_eq!(responder.passkey(&mut device, Some(42), at(START + 30_021)), Err(PasskeyError::NotWaiting));
 
-    // The passkey restarts it, then each PDU queued does.
+    // Nor does the passkey restart it; our confirm value queued does, as
+    // each PDU queued does.
     (responder, device, central) = passkey_pairing(0x04);
     assert_eq!(responder.passkey(&mut device, Some(42), at(START + 5_000)), Ok(None));
-    assert_eq!(responder.deadline(), Some(at(START + 35_000)));
+    assert_eq!(responder.deadline(), Some(at(START + 30_020)));
     responder.receive(&mut device, &central.round_confirm(0, 42), false, at(START + 6_000));
     out(&mut responder, at(START + 7_000));
     assert_eq!(responder.deadline(), Some(at(START + 37_000)));

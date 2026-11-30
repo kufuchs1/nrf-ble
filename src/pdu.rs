@@ -153,6 +153,11 @@ const HOP_MIN: u8 = 5;
 /// Advertising PDU header bit: channel selection algorithm 2 supported, or
 /// chosen in a connection request.
 const CH_SEL: u8 = 0x20;
+/// The bits of a data channel map's last octet that name channels, 32 to
+/// 36. Its top three bits, 37 to 39, are reserved for future use (the
+/// `ChM` field, Core, Vol 6, Part B, 2.3.3.1), and a receiver ignores
+/// reserved bits rather than refusing the PDU.
+const CHANNEL_MAP_LAST: u8 = 0x1F;
 /// Mask of the PDU type in the first header byte.
 const PDU_TYPE_MASK: u8 = 0x0F;
 /// PDU type of a scan request.
@@ -542,7 +547,7 @@ impl ConnectInd {
         }
         let request = Self {
             access_address: u32::from_le_bytes(access_address),
-            channel_map,
+            channel_map: used_channel_map(channel_map),
             crc_init: u32::from_le_bytes([crc0, crc1, crc2, 0]),
             csa2: aux || kind & CH_SEL != 0,
             hop: hop_sca & 0x1F,
@@ -593,9 +598,16 @@ impl ParamCheck {
     }
 }
 
-/// Whether a data channel map has at least two channels and no reserved bits.
+/// A received data channel map with its reserved bits, 37 to 39, cleared.
+pub(crate) const fn used_channel_map(mut map: [u8; 5]) -> [u8; 5] {
+    map[4] &= CHANNEL_MAP_LAST;
+    map
+}
+
+/// Whether a received data channel map has at least two of the 37 data
+/// channels. Its reserved bits count for nothing.
 pub(crate) fn valid_channel_map(map: [u8; 5]) -> bool {
-    map[4] & 0xE0 == 0 && map.iter().map(|byte| byte.count_ones()).sum::<u32>() >= 2
+    used_channel_map(map).iter().map(|byte| byte.count_ones()).sum::<u32>() >= 2
 }
 
 /// LE 1M data access address constraints (Core, Vol 6, Part B, 2.1.2).
@@ -804,9 +816,26 @@ mod tests {
     fn invalid_channel_maps_are_rejected() {
         assert!(!valid_channel_map([0; 5]));
         assert!(!valid_channel_map([1, 0, 0, 0, 0]));
-        assert!(!valid_channel_map([3, 0, 0, 0, 0x80]));
         assert!(valid_channel_map([3, 0, 0, 0, 0]));
         assert!(valid_channel_map([0xFF, 0xFF, 0xFF, 0xFF, 0x1F]));
+    }
+
+    /// The reserved bits 37 to 39 of a channel map are ignored on receipt:
+    /// they neither invalidate a map nor count as channels.
+    #[test]
+    fn the_reserved_bits_of_a_channel_map_are_ignored() {
+        assert!(valid_channel_map([3, 0, 0, 0, 0x80]));
+        assert!(valid_channel_map([0xFF, 0xFF, 0xFF, 0xFF, 0xFF]));
+        assert!(!valid_channel_map([1, 0, 0, 0, 0xE0]));
+        assert!(!valid_channel_map([0, 0, 0, 0, 0xE0]));
+        assert_eq!(used_channel_map([0xFF, 0xFF, 0xFF, 0xFF, 0xFF]), [0xFF, 0xFF, 0xFF, 0xFF, 0x1F]);
+        // A connection request with them set connects, on the channels its
+        // map names.
+        let peer = Peer::new([1; 6], true);
+        let mut bytes = connection_request(CONNECT_IND | TX_ADD_RANDOM | RX_ADD_RANDOM, peer);
+        bytes[34] = 0xFF;
+        let request = assert_some!(ConnectInd::request(&bytes, peer, false));
+        assert_eq!(request.channel_map, [0xFF, 0xFF, 0xFF, 0xFF, 0x1F]);
     }
 
     #[test]

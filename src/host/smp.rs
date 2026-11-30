@@ -45,7 +45,12 @@
 //! 7. [`Outcome::Bonded`] with the long term key and the central's identity.
 //!
 //! A request without Secure Connections or without bonding is refused with
-//! Authentication Requirements (0x03), a key size under 16 octets with
+//! Authentication Requirements (0x03), and so is a Just Works pairing on a
+//! link whose pairing bonded: Zephyr's `update_keys_check` refuses to
+//! overwrite keys with an unauthenticated pairing, and a second key would
+//! differ from the bond the firmware stored, or refused to store, while the
+//! central kept it (with the feature `passkey`, Passkey Entry may replace
+//! the link's keys). A key size under 16 octets is refused with
 //! Encryption Key Size (0x06), out of band data from the central with OOB Not
 //! Available (0x02), a value out of its range with Invalid Parameters (0x0A),
 //! and any request while pairing is not allowed with Pairing Not Supported
@@ -56,11 +61,15 @@
 //! check that fails, `DHKey` Check Failed (0x0B). A Pairing Failed from the
 //! central ends the pairing and is never answered. A failed pairing reports
 //! [`Outcome::Failed`]; the engine disconnects once the Pairing Failed went
-//! out.
+//! out. A request refused while no pairing was under way reports
+//! [`Outcome::Refused`]; the engine then ends only a link that is not
+//! encrypted, as Zephyr's `smp_error` keeps the link: an encrypted one keeps
+//! its key.
 //!
 //! # Repeated attempts
 //!
-//! A pairing that failed, by either side or by its timer, starts a waiting
+//! A pairing that sent the central our public key and then failed, by
+//! either side or by its timer, or whose link ended, starts a waiting
 //! interval (Core specification, volume 3, part H, section 2.3.6), in which
 //! a Pairing Request gets Repeated Attempts (0x09): [`RETRY_WAIT`] (2 s)
 //! after the first failure, doubled with each further one up to
@@ -70,9 +79,14 @@
 //! slot does: the engine ends a link whose pairing failed, and the next
 //! attempt comes on a new one. It is global rather than by central, as a
 //! central that pairs from a resolvable private address has a new one at
-//! each attempt. A refused request is no attempt: it neither starts nor
-//! extends an interval; nor does a pairing that the end of its link cut,
-//! which shows the central nothing a failure would. So a user who mistyped a
+//! each attempt. Only such a pairing used up a key pair, two P-256
+//! multiplications with its refill, or could tell a central guessing a
+//! passkey anything. A refused request is no attempt, nor is a pairing that
+//! ends before our public key went out: it neither starts nor extends an
+//! interval, so a central cannot cheaply lock every central out of pairing
+//! with a Pairing Failed right after our Pairing Response. A pairing cut by
+//! the end of its link after our public key counts, so a central that drops
+//! each link there backs off as one that fails does. So a user who mistyped a
 //! passkey pairs again after 2 s, about the time the central takes to start the
 //! next attempt, while a central guessing passkeys gets about one try a minute
 //! after six failures, and as few by waiting for the quiet time.
@@ -183,11 +197,12 @@
 //!
 //! The pairing's bond is then authenticated (`Bonded::authenticated`). No
 //! passkey (`Responder::passkey` with `None`) fails it with Passkey Entry
-//! Failed (0x01). The timer pauses while the device waits for the user
-//! before the central's first confirm value: the central may wait for its own
-//! user too. It runs again from that confirm value and from the passkey, so
-//! the user has [`TIMEOUT`] from the central's first confirm value; the
-//! advertising schedule's security deadline still bounds the whole pairing.
+//! Failed (0x01). The timer runs while the user types, as the Core
+//! specification (volume 3, part H, section 3.4) restarts it only when a PDU
+//! is queued and Zephyr keeps it running while it waits for the user: the
+//! user has [`TIMEOUT`] from our public key, the PDU queued last. The
+//! central's own timer, which runs from its last PDU, bounds it alike, and on
+//! a link that is already encrypted no security deadline would.
 //! Keypress Notifications are never asked for; one the central sends during
 //! Passkey Entry is ignored.
 //!
@@ -344,6 +359,21 @@ enum Dh {
     Unasked,
 }
 
+/// What the pairings made of our key pair ([`Responder::key_use`]).
+#[derive(Clone, Copy, Debug, Eq)]
+#[derive_const(PartialEq)]
+enum KeyUse {
+    /// The pairing under way showed the central our public key: the key pair
+    /// is its own, and its end without a bond counts as an attempt of
+    /// Repeated Attempts.
+    Shown,
+    /// A pairing that showed our public key ended without a bond: the slot
+    /// is refilled in idle time.
+    Spent,
+    /// Neither: nothing to refill.
+    Unused,
+}
+
 /// The central's identity: its identity address and identity resolving key.
 ///
 /// Its [`core::fmt::Debug`] leaves the key out.
@@ -419,8 +449,8 @@ enum JobOutput {
 pub enum Outcome {
     /// Pairing completed and made a bond, which the firmware stores.
     Bonded(Bonded),
-    /// Pairing failed, or a Pairing Request was refused. Unless the central
-    /// sent the Pairing Failed, ours waits in [`Responder::next_pdu`].
+    /// Pairing failed. Unless the central sent the Pairing Failed, ours
+    /// waits in [`Responder::next_pdu`].
     Failed {
         /// Whether the central sent the Pairing Failed.
         by_central: bool,
@@ -431,6 +461,10 @@ pub enum Outcome {
     /// [`Responder::passkey`].
     #[cfg(feature = "passkey")]
     PasskeyRequested,
+    /// A Pairing Request was refused, for this reason, while no pairing was
+    /// under way: our Pairing Failed waits in [`Responder::next_pdu`], and
+    /// the link keeps the encryption it has.
+    Refused(Reason),
     /// A Pairing Request was taken: pairing has started.
     Started,
     /// The 30 s timer expired: the security manager sends nothing more on
@@ -486,6 +520,15 @@ pub struct Responder {
     irk:            [u8; 16] = [0; 16],
     /// The job waiting to be taken.
     job:            Option<Task> = None,
+    /// What the pairings made of our key pair: whether the pairing under way
+    /// showed the central its public key, which counts the pairing as an
+    /// attempt of Repeated Attempts when it fails or its link ends, and
+    /// whether the slot is refilled in idle time ([`Self::refill_due`]),
+    /// after such a pairing ended without a bond.
+    key_use:        KeyUse = KeyUse::Unused,
+    /// The keys of this link: those of a pairing on it that bonded, which
+    /// a Just Works pairing never replaces ([`Self::pairing_request`]).
+    keys:           LinkKeys = LinkKeys::None,
     /// The output whose PDU is being sent, 0 or one bit: it stays the next
     /// PDU until [`Self::pdu_sent`], so its fragments never change.
     latched:        u8 = 0,
@@ -527,11 +570,6 @@ pub struct Responder {
     /// The central's identity keys received: [`ID_INFO`] and
     /// [`ID_ADDRESS`].
     received:       u8 = 0,
-    /// Whether the slot is refilled in idle time ([`Self::refill_due`]): set
-    /// when a pairing takes the key pair, cleared when it bonds or the slot
-    /// is filled. So only a pairing that used its key pair and ended without
-    /// a bond leads to a refill.
-    refill:         bool = false,
     /// Our identity keys the pairing distributes: 0 or [`KEY_DIST_ID`].
     resp_dist:      u8 = 0,
     /// Repeated Attempts: the failed pairings in a row, less one, up to
@@ -565,6 +603,16 @@ pub struct Security {
     /// refused: a central without input or output then gets Authentication
     /// Requirements (0x03) at its Pairing Request.
     pub require_mitm:  bool,
+}
+
+/// The keys of a link, as the security manager knows them.
+#[derive(Clone, Copy, Debug, Eq)]
+#[derive_const(PartialEq)]
+enum LinkKeys {
+    /// A pairing on the link bonded: the link has its keys.
+    Bonded,
+    /// No pairing on the link bonded yet.
+    None,
 }
 
 /// The key pair slot: our key pair, from its job to the Diffie-Hellman job.
@@ -763,9 +811,10 @@ impl Responder {
         // From here on the key pair is this pairing's: its public key goes to
         // the central, and it serves no other pairing.
         self.own_key = *pair.public_key();
+        // Should it end without a bond, the slot is refilled, and the
+        // pairing counts as an attempt.
         self.slot = Slot::Used(pair);
-        // Should it end without a bond, the slot is refilled.
-        self.refill = true;
+        self.key_use = KeyUse::Shown;
         #[cfg(feature = "passkey")]
         if self.authenticating {
             // Passkey Entry: our public key alone; the confirm values follow
@@ -797,7 +846,7 @@ impl Responder {
     /// [`Self::disconnected`] does.
     #[inline]
     pub fn connected(&mut self, info: &Info) {
-        self.disconnected();
+        self.forget();
         self.central = info.peer;
         self.local = info.local;
     }
@@ -821,15 +870,20 @@ impl Responder {
         if self.dh == Dh::Ready { self.verify(aes) } else { Ok(None) }
     }
 
-    /// Forgets the link: its pairing and its secrets. A key pair whose public
-    /// key went to the central is dropped, a ready one stays, and so do the
-    /// jobs being run; a result for this link is dropped.
+    /// Forgets the link, which ended at `now`: its pairing and its secrets.
+    /// A key pair whose public key went to the central is dropped, a ready
+    /// one stays, and so do the jobs being run; a result for this link is
+    /// dropped. A pairing that sent our public key counts as a failed
+    /// attempt, which starts or extends the waiting interval of Repeated
+    /// Attempts: its key pair has to be made again, so a central that
+    /// drops each link there would otherwise cost two P-256 multiplications
+    /// a link without end.
     #[inline]
-    pub fn disconnected(&mut self) {
-        self.end();
-        self.state = State::Idle;
-        self.pending = 0;
-        self.latched = 0;
+    pub fn disconnected(&mut self, now: Instant) {
+        if self.key_use == KeyUse::Shown {
+            self.retry_later(now);
+        }
+        self.forget();
     }
 
     /// Takes the encryption of the link at `now`, after the long term key
@@ -885,6 +939,9 @@ impl Responder {
             self.running = None;
         }
         self.deadline = None;
+        if self.key_use == KeyUse::Shown {
+            self.key_use = KeyUse::Spent;
+        }
         self.state = State::Idle;
         #[cfg(feature = "passkey")]
         {
@@ -896,17 +953,19 @@ impl Responder {
 
     /// Fails the pairing for `reason` at `now`: our Pairing Failed follows
     /// the PDU being sent, and replaces the others. `report` it as the
-    /// outcome if a pairing ends, or a request is refused. A pairing that
-    /// was under way starts the waiting interval of Repeated Attempts; a
-    /// refused request does not.
+    /// outcome: [`Outcome::Failed`] if a pairing ends, [`Outcome::Refused`]
+    /// if a request is refused while none was under way. A pairing that sent
+    /// our public key starts the waiting interval of Repeated Attempts; one
+    /// that failed before, or a refused request, does not.
     fn fail(&mut self, reason: Reason, report: bool, now: Instant) -> Option<Outcome> {
-        if self.is_pairing() {
+        let pairing = self.is_pairing();
+        if self.key_use == KeyUse::Shown {
             self.retry_later(now);
         }
         self.end();
         self.pending = (self.pending & self.latched) | OUT_FAILED;
         self.reason = reason;
-        report.then_some(Outcome::Failed { by_central: false, reason })
+        report.then_some(if pairing { Outcome::Failed { by_central: false, reason } } else { Outcome::Refused(reason) })
     }
 
     /// Bonds once the link is encrypted, our identity keys are queued and
@@ -927,12 +986,23 @@ impl Responder {
         };
         // No refill after a bond: the link is in use, and the next pairing
         // needs pairable advertising again, which makes its key pair first.
-        self.refill = false;
+        self.key_use = KeyUse::Unused;
         // Nor any waiting for the next.
         self.retry = None;
         self.retries = 0;
+        self.keys = LinkKeys::Bonded;
         self.end();
         Some(Outcome::Bonded(bonded))
+    }
+
+    /// Forgets the link: its pairing and its secrets, as
+    /// [`Self::disconnected`] does, without counting an attempt.
+    fn forget(&mut self) {
+        self.end();
+        self.keys = LinkKeys::None;
+        self.state = State::Idle;
+        self.pending = 0;
+        self.latched = 0;
     }
 
     /// Whether a job waits to be taken with [`Self::take_job`]: one a pairing
@@ -1022,7 +1092,9 @@ impl Responder {
                 }
                 if matches!(self.slot, Slot::Empty) {
                     self.slot = Slot::Ready(pair);
-                    self.refill = false;
+                    if self.key_use == KeyUse::Spent {
+                        self.key_use = KeyUse::Unused;
+                    }
                 }
                 if self.state == State::KeyPair { self.answer_public_key(crypto) } else { Ok(None) }
             },
@@ -1131,17 +1203,19 @@ impl Responder {
         if self.deadline.is_none_or(|deadline| now < deadline) {
             return None;
         }
-        self.retry_later(now);
+        if self.key_use == KeyUse::Shown {
+            self.retry_later(now);
+        }
         self.end();
         self.state = State::TimedOut;
         self.pending &= self.latched;
         Some(Outcome::TimedOut)
     }
 
-    /// Takes the central's confirm value of a round of Passkey Entry, at
-    /// `now`, and answers it with ours once the passkey is there.
+    /// Takes the central's confirm value of a round of Passkey Entry, and
+    /// answers it with ours once the passkey is there.
     #[cfg(feature = "passkey")]
-    fn pairing_confirm<C>(&mut self, crypto: &mut C, params: &[u8], now: Instant) -> Result<Option<Outcome>, Reason>
+    fn pairing_confirm<C>(&mut self, crypto: &mut C, params: &[u8]) -> Result<Option<Outcome>, Reason>
     where
         C: Aes + Random,
     {
@@ -1154,9 +1228,7 @@ impl Responder {
         self.peer_confirm =
             reversed(params.try_into().map_err(|_error: TryFromSliceError| Reason::INVALID_PARAMETERS)?);
         if self.passkey == NO_PASSKEY {
-            // The user has the time of the timer from now.
             self.state = State::Input;
-            self.deadline = Some(now.checked_add(TIMEOUT).unwrap_or(Instant::MAX));
         } else {
             self.send_confirm(crypto, round);
         }
@@ -1169,7 +1241,9 @@ impl Responder {
         if !self.is_pairing() {
             return None;
         }
-        self.retry_later(now);
+        if self.key_use == KeyUse::Shown {
+            self.retry_later(now);
+        }
         self.end();
         self.pending &= self.latched;
         let reason = params.first().map_or(Reason::UNSPECIFIED, |&code| Reason(code));
@@ -1211,6 +1285,20 @@ impl Responder {
         let authenticating = self.security.protects() && io != NO_INPUT_NO_OUTPUT;
         #[cfg(feature = "passkey")]
         if self.security.require_mitm && !authenticating {
+            return Err(Reason::AUTHENTICATION_REQUIREMENTS);
+        }
+        // Just Works never replaces the keys of a pairing on this link, as
+        // Zephyr's update_keys_check refuses to overwrite keys with an
+        // unauthenticated pairing (CONFIG_BT_SMP_ALLOW_UNAUTH_OVERWRITE
+        // off): its key would differ from the bond the firmware stored, or
+        // refused to store, while the central keeps the new one.
+        #[cfg(not(feature = "passkey"))]
+        if self.keys == LinkKeys::Bonded {
+            return Err(Reason::AUTHENTICATION_REQUIREMENTS);
+        }
+        // Passkey Entry may replace them, a Just Works key included.
+        #[cfg(feature = "passkey")]
+        if self.keys == LinkKeys::Bonded && !authenticating {
             return Err(Reason::AUTHENTICATION_REQUIREMENTS);
         }
         self.end();
@@ -1260,7 +1348,6 @@ impl Responder {
             return Err(PasskeyError::Invalid);
         }
         self.passkey = value;
-        self.deadline = Some(now.checked_add(TIMEOUT).unwrap_or(Instant::MAX));
         if self.state == State::Input {
             self.send_confirm(crypto, 0);
         }
@@ -1312,12 +1399,6 @@ impl Responder {
         self.latched = 0;
         if self.is_pairing() {
             self.deadline = Some(now.checked_add(TIMEOUT).unwrap_or(Instant::MAX));
-        }
-        #[cfg(feature = "passkey")]
-        if self.state == State::Confirm(0) && self.passkey == NO_PASSKEY {
-            // Both sides may wait for their users: the timer runs again
-            // from the central's first confirm value or the passkey.
-            self.deadline = None;
         }
         if self.keys_exchanged() && self.dh == Dh::Unasked && !self.queued(OUT_PUBLIC_KEY | OUT_CONFIRM) {
             self.dh = Dh::Asked;
@@ -1399,7 +1480,7 @@ impl Responder {
             PAIRING_REQUEST => self.pairing_request(params, now),
             PAIRING_PUBLIC_KEY => self.public_key(crypto, params),
             #[cfg(feature = "passkey")]
-            PAIRING_CONFIRM if self.authenticating => self.pairing_confirm(crypto, params, now),
+            PAIRING_CONFIRM if self.authenticating => self.pairing_confirm(crypto, params),
             #[cfg(feature = "passkey")]
             PAIRING_RANDOM if self.authenticating => self.passkey_random(&*crypto, params),
             #[cfg(feature = "passkey")]
@@ -1429,7 +1510,7 @@ impl Responder {
     /// passkey; never after a bond, while the link is in use; and never in
     /// reconnection mode, which takes no Pairing Request.
     const fn refill_due(&self) -> bool {
-        self.refill
+        self.key_use == KeyUse::Spent
             && self.pairable
             && matches!(self.slot, Slot::Empty)
             && self.job.is_none()

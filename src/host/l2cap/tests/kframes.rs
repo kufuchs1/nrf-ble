@@ -134,19 +134,29 @@ fn k_frames_that_break_the_rules_are_violations() {
     assert_eq!(rx.push(ZERO, &first, true), Ok(None));
     assert_eq!(rx.push(ZERO, &sdu[29..], true), Err(Violation));
     assert_eq!(rx.push(ZERO, &sdu[30..], true), Err(Violation), "a first K-frame again");
-    // A second split SDU while another bearer's fills the buffer; the
-    // first one goes on.
-    assert_eq!(rx.push(ZERO, &first, true), Ok(None));
-    if BEARERS >= 2 {
-        assert_eq!(rx.push(one(), &first, true), Err(Violation));
-    }
-    assert_eq!(rx.push(ZERO, &sdu[30..], true), Ok(Some((&sdu[..], true))));
     // A continuation longer than our MPS drops the SDU.
     assert_eq!(rx.push(ZERO, &first, true), Ok(None));
     assert_eq!(rx.push(ZERO, &[0; 68], true), Err(Violation));
-    if BEARERS >= 2 {
-        assert_eq!(rx.push(one(), &first, true), Ok(None), "the buffer is free");
+    assert_eq!(rx.push(ZERO, &first, true), Ok(None), "the buffer is free");
+}
+
+/// Each bearer has its own buffer: the K-frames of split SDUs of two
+/// bearers, each first one shorter than its SDU, may come interleaved, and
+/// both SDUs are handed on.
+#[test]
+fn split_sdus_of_two_bearers_may_interleave() {
+    if BEARERS < 2 {
+        return;
     }
+    let sdu = sdu();
+    let mut other = sdu;
+    other.reverse();
+    let mut rx = SduRx::new();
+    assert_eq!(rx.push(ZERO, &[&[65, 0][..], &sdu[..30]].concat(), true), Ok(None));
+    assert_eq!(rx.push(one(), &[&[65, 0][..], &other[..20]].concat(), false), Ok(None));
+    assert_eq!(rx.push(ZERO, &sdu[30..50], true), Ok(None));
+    assert_eq!(rx.push(one(), &other[20..], false), Ok(Some((&other[..], false))));
+    assert_eq!(rx.push(ZERO, &sdu[50..], true), Ok(Some((&sdu[..], true))));
 }
 
 #[test]
@@ -158,11 +168,14 @@ fn a_closed_bearer_s_split_sdu_is_dropped() {
     let first = [&[65, 0][..], &sdu[..30]].concat();
     let mut rx = SduRx::new();
     assert_eq!(rx.push(ZERO, &first, true), Ok(None));
+    // Another bearer's release leaves it.
     rx.release(one());
-    assert_eq!(rx.push(one(), &first, true), Err(Violation));
+    assert_eq!(rx.push(ZERO, &sdu[30..40], true), Ok(None));
+    // Its own drops it: the next K-frame starts an SDU.
     rx.release(ZERO);
-    assert_eq!(rx.push(one(), &first, true), Ok(None));
-    assert_eq!(rx.push(one(), &sdu[30..], true), Ok(Some((&sdu[..], true))));
+    assert_eq!(rx.push(ZERO, &sdu[40..], true), Err(Violation));
+    assert_eq!(rx.push(ZERO, &first, true), Ok(None));
+    assert_eq!(rx.push(ZERO, &sdu[30..], true), Ok(Some((&sdu[..], true))));
 }
 
 #[test]
@@ -189,4 +202,24 @@ fn a_pdu_too_long_for_the_buffer_on_a_bearer_s_cid_is_reported_once() {
         assert_eq!(reassembly.push(true, false, &frame[..27]), None);
         assert_eq!(reassembly.take_overlong(), None);
     }
+}
+
+/// With the data length extension one fragment may hold a K-frame longer
+/// than the buffer whole: it is reported as well, from the header in the
+/// fragment, and one that announces what the buffer holds but brings more is
+/// only dropped.
+#[test]
+fn a_pdu_too_long_for_the_buffer_in_one_fragment_is_reported() {
+    let mut reassembly = Reassembly::new();
+    let mut frame = [0_u8; 104];
+    frame[..4].copy_from_slice(&[100, 0, 0x40, 0]);
+    assert_eq!(reassembly.push(true, false, &frame), None);
+    assert_eq!(reassembly.take_overlong(), Some(ZERO));
+    assert!(!reassembly.receiving());
+    frame[0] = 68;
+    assert_eq!(reassembly.push(true, false, &frame), None);
+    assert_eq!(reassembly.take_overlong(), None);
+    frame[..4].copy_from_slice(&[100, 0, 0x04, 0]);
+    assert_eq!(reassembly.push(true, false, &frame), None);
+    assert_eq!(reassembly.take_overlong(), None);
 }

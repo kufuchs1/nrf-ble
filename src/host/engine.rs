@@ -23,17 +23,18 @@
 //!   the link layer has, and confirmed once the link layer took each
 //!   ([`Engine::fragment_sent`]). Nothing waits in a transmit buffer: the
 //!   security manager renders its PDU again for each fragment, the ATT response
-//!   and the signalling commands sit in one slot each. Responses and the
-//!   security manager may take the last free place of the link layer's queue;
-//!   the connection parameter request, which nothing waits for, leaves one
-//!   free, as notifications do.
+//!   and our connection parameter request sit in one slot each, and our
+//!   signalling replies in a queue of [`SIGNAL_REPLIES`], in the order of their
+//!   requests. Responses and the security manager may take the last free place
+//!   of the link layer's queue; the connection parameter request, which nothing
+//!   waits for, leaves one free, as notifications do.
 //! - With the feature `eatt`, the enhanced bearers' too (`host::ecfc`): each
 //!   bearer has a response slot of its own, and its response goes in K-frames,
 //!   each a PDU of its own that starts only with one of the peer's credits,
 //!   which its first fragment takes. Between two K-frames other PDUs may go,
 //!   and the bearers take turns. The commands of the credit based channels are
 //!   rendered from their state when they go, after the security manager's PDUs
-//!   and our signalling reply and before the ATT responses.
+//!   and our signalling replies and before the ATT responses.
 //! - Calls of the link layer ([`Engine::take_command`]): the long term key
 //!   reply, the latency hold and disconnections.
 //! - Jobs for the crypto task ([`Engine::take_job`]).
@@ -63,8 +64,10 @@
 //!   is then not made on that link.
 //! - It answers a long term key request with EDIV 0 and Rand 0 only: with the
 //!   key of the pairing under way, or with the bond's if the central is the
-//!   bonded one, by its resolved identity or its identity address on the air.
-//!   Any other request gets the negative reply. Only an encryption with the
+//!   bonded one, by its resolved identity or its identity address on the air,
+//!   or because a pairing on the link made the bond, so a key refresh on that
+//!   link gets its key also from a central on a resolvable private address. Any
+//!   other request gets the negative reply. Only an encryption with the
 //!   pairing's key completes a pairing: one with the bond's, asked for before
 //!   our `DHKey` check of a pairing on the bonded link, leaves the pairing
 //!   waiting until its timer ends it, so no bond and no authenticated level is
@@ -108,8 +111,12 @@
 //!   within the advertising schedule's security deadline (with the feature
 //!   `key-missing`, at once when the central of a reconnection asks for a key
 //!   the host does not have, `ConnEvent::KeyMissing`), or when a pairing failed
-//!   (once our Pairing Failed was acknowledged, or after [`FLUSH_TIMEOUT`]),
-//!   and [`REMOTE_USER`] when the pairing timed out.
+//!   or a Pairing Request was refused on a link not yet encrypted (once our
+//!   Pairing Failed was acknowledged, or after [`FLUSH_TIMEOUT`]), and
+//!   [`REMOTE_USER`] when the pairing timed out. A request refused on a link
+//!   encrypted with a key the host gave, by policy or for its parameters,
+//!   leaves the link as it is, with no event, as Zephyr's `smp_error` keeps the
+//!   link.
 //!
 //! The bonded central's resolving list entry replaces the one of pairing
 //! mode, which carries our key under an all zero central address, when the
@@ -145,11 +152,29 @@
 //! ([`Unclaimed`]): kept for the next advertising call, which returns it at
 //! once, or ended with [`REMOTE_USER`].
 //!
-//! Not served: indications, with the Service Changed indication, its ordering
-//! after the Write Response and its 30 s confirmation timer (for a table
-//! with Service Changed); the LE credit based channels of LE Credit Based Flow
-//! Control mode, and without the feature `eatt` the enhanced ones; and,
-//! without the feature `att-mtu`, an ATT MTU above 23.
+//! # Service Changed
+//!
+//! For a table with the Service Changed characteristic, the bond keeps the
+//! layout its client last learned, the client's change-aware state
+//! ([`Bond::layout`]); a bond made under a table without the characteristic
+//! is taken as the table takes it ([`Bond::for_table`]). Once the link is
+//! encrypted with the bond's key and the bond keeps another layout, the
+//! client is change-unaware ([`crate::host::att`]), and the Service Changed
+//! indication for the handles 0x0001 to 0xFFFF goes out on the fixed channel,
+//! after any ATT response waiting there, as soon as the client enabled it,
+//! restored from the bond or written on the link: once per link, as Zephyr's
+//! `sc_indicate` sends it on such a reconnection. Its confirmation, or with
+//! the feature `eatt` Robust Caching's way, makes the client change-aware;
+//! the bond then records the table's layout, and
+//! [`ConnEvent::BondUpdated`] hands it to the application to store. Without
+//! a confirmation, which `BlueZ` sends for every indication, the client stays
+//! change-unaware, and no other indication follows on the link: there is no
+//! 30 s transaction timer. A new bond keeps the table's layout and sends
+//! nothing.
+//!
+//! Not served: other indications; the LE credit based channels of LE Credit
+//! Based Flow Control mode, and without the feature `eatt` the enhanced ones;
+//! and, without the feature `att-mtu`, an ATT MTU above 23.
 
 #[cfg(feature = "passkey")]
 use crate::crypto::forget;
@@ -168,7 +193,16 @@ use crate::{
         Aes,
         ConnEvent,
         NotifyError,
-        att::{ATT_MAX, MTU, NotifyError as AttNotifyError, Server, WRITE_COMMAND, WRITE_REQUEST, WRITE_RESPONSE},
+        att::{
+            self,
+            ATT_MAX,
+            MTU,
+            NotifyError as AttNotifyError,
+            Server,
+            WRITE_COMMAND,
+            WRITE_REQUEST,
+            WRITE_RESPONSE,
+        },
         bond::Bond,
         gatt::{CCCD_MAX, Char, Db, Handler, Sec},
         identity::{self, Variant},
@@ -207,6 +241,16 @@ pub const SIGNALLING_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest wait for our Pairing Failed to be acknowledged before the
 /// link ends.
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+/// Our signalling replies that may wait to be sent at once.
+///
+/// A central may send several signalling requests in one connection event
+/// (MD), and each is answered as it arrives, while the link layer's queue may
+/// have no room for the answers yet. Every request is to be answered (Core
+/// specification, volume 3, part A, section 4), as Zephyr does with a buffer
+/// for each reply: a Command Reject, or with the feature `eatt` a Credit
+/// Based Reconfigure Response, whose reconfiguration already took effect. A
+/// reply beyond these is dropped, and the central's RTX timer ends its wait.
+pub const SIGNAL_REPLIES: usize = 4;
 /// Disconnection reason: authentication failure.
 pub const SECURITY_FAILURE: u8 = 0x05;
 /// Disconnection reason: remote user terminated the connection.
@@ -346,8 +390,8 @@ pub struct Engine {
     /// turns from the one after it.
     #[cfg(feature = "eatt")]
     served:        BearerId = BearerId::FIRST,
-    /// Our signalling reply waiting to be sent.
-    sig_reply:     Option<signal::Command> = None,
+    /// Our signalling replies waiting to be sent, the oldest first.
+    sig_replies:   Replies = Replies { queue: [None; SIGNAL_REPLIES] },
     /// Our connection parameter request waiting to be sent.
     sig_req:       Option<signal::Command> = None,
     /// The signalling channel.
@@ -432,30 +476,53 @@ enum Key {
 /// The state of the link.
 struct LinkState {
     /// When ATT last received or sent a PDU, or the link became encrypted.
-    activity:  Instant,
+    activity:        Instant,
     /// Whether the connection parameters were asked for.
-    asked:     bool,
+    asked:           bool,
     /// When our connection parameter request times out.
-    asking:    Option<Instant>,
+    asking:          Option<Instant>,
+    /// Whether a pairing on this link made the bond: its central is the
+    /// bond's, whatever its address on the air, as Zephyr binds the keys to
+    /// the connection (`conn->le.keys`). A central that paired from a
+    /// resolvable private address, with no resolving list entry of its own
+    /// in pairing mode, has no resolved identity, and its distributed
+    /// identity is not its address on the air.
+    bonded:          bool,
     /// Where the link is after the encryption.
-    discovery: Discovery,
+    discovery:       Discovery,
     /// Whether the link is encrypted with a key the host gave.
-    encrypted: bool,
+    encrypted:       bool,
     /// Ending once the link layer has no fragment in flight, or at the
     /// instant: the reason.
-    ending:    Option<(u8, Instant)>,
+    ending:          Option<(u8, Instant)>,
     /// Who holds the link, and whether it is to end.
-    fate:      Fate,
+    fate:            Fate,
     /// What the link layer said about the link.
-    info:      Info,
+    info:            Info,
     /// The configuration of the input reports on this link.
-    inputs:    Inputs,
+    inputs:          Inputs,
     /// The key the host gave for the link.
-    key:       Option<Key>,
+    key:             Option<Key>,
     /// The connection parameters.
-    params:    ConnectionParams,
+    params:          ConnectionParams,
     /// When the link has to be encrypted.
-    security:  Option<Instant>,
+    security:        Option<Instant>,
+    /// Where the link is with the Service Changed indication.
+    service_changed: Indication,
+}
+
+/// Where a link is with the Service Changed indication, which goes once to a
+/// change-unaware bonded client.
+#[derive(Clone, Copy, Debug, Eq)]
+#[derive_const(PartialEq)]
+enum Indication {
+    /// Confirmed, or never to be sent.
+    Idle,
+    /// To be sent once the client is subscribed to it, unless it became
+    /// change-aware before.
+    Pending,
+    /// Sent: its confirmation makes the client change-aware.
+    Sent,
 }
 
 /// One PDU's payload, rendered for a fragment.
@@ -464,6 +531,12 @@ struct Payload {
     bytes: [u8; smp::PDU_MAX],
     /// Their number.
     len:   usize,
+}
+
+/// Our signalling replies waiting to be sent, in the order of their requests.
+struct Replies {
+    /// The replies, the oldest first and the free places last.
+    queue: [Option<signal::Command>; SIGNAL_REPLIES],
 }
 
 /// One PDU in a slot: its octets and their number.
@@ -501,7 +574,9 @@ enum Source {
     /// A command of the credit based channels, rendered from their state.
     #[cfg(feature = "eatt")]
     Ecfc(Signal),
-    /// Our signalling reply.
+    /// The Service Changed indication, on the fixed channel.
+    Indication,
+    /// Our oldest signalling reply.
     Reply,
     /// Our connection parameter request.
     Request,
@@ -573,7 +648,12 @@ impl Engine {
         self.smp.set_pairable(pairable);
         self.smp.set_identity(identity.irk(), identity.address());
         self.variant = identity.variant();
-        self.bond = bond;
+        self.bond = bond.map(|kept| kept.for_table(self.db));
+        if let Some(link) = self.link.as_mut() {
+            // A link that waits for this call keeps no claim on the bond it
+            // replaces.
+            link.bonded = false;
+        }
         self.security = security;
         self.waiting = true;
         if pairable {
@@ -595,10 +675,33 @@ impl Engine {
             self.ecfc.resolve_holds();
             self.restore();
         }
+        if pdu.first() == Some(&att::CONFIRMATION)
+            && slot == AttSlot::Fixed
+            && let Some(confirmed) = self.link.as_mut()
+            && confirmed.service_changed == Indication::Sent
+        {
+            confirmed.service_changed = Indication::Idle;
+            #[cfg(feature = "eatt")]
+            self.att.set_enhanced_open(BearerId::all().any(|bearer| self.ecfc.is_open(bearer)));
+            if self.att.confirm_service_changed() {
+                self.learn_layout();
+            }
+        }
+        if pdu.first().is_some_and(|&opcode| att::is_request(opcode)) && self.slot(slot).is_some() {
+            // A client waits for each response before its next request on
+            // the bearer (Core specification, volume 3, part F, section
+            // 3.3.2). A request that does not is dropped before it runs: the
+            // bearer's one response slot is taken, so run, its write would
+            // take effect with no response to say so.
+            warn!("att: a request before the response to the previous one is dropped");
+            return;
+        }
         #[cfg(feature = "passkey")]
         let level = self.raised(received);
         #[cfg(not(feature = "passkey"))]
         let level = received;
+        #[cfg(feature = "eatt")]
+        self.att.set_enhanced_open(BearerId::all().any(|bearer| self.ecfc.is_open(bearer)));
         let mut out: [u8; ATT_MAX] = [0; ATT_MAX];
         let answer = match slot {
             #[cfg(feature = "eatt")]
@@ -608,8 +711,11 @@ impl Engine {
             },
             AttSlot::Fixed => self.att.handle(pdu, level, app, &mut out),
         };
-        if let Some(len) = answer {
-            let Some(entry) = self.slot_mut(slot) else { return };
+        if let Some(len) = answer
+            && let Some(entry) = self.slot_mut(slot)
+        {
+            // Empty, as a request that found the slot taken was dropped
+            // above.
             if entry.is_none() {
                 *entry = Some(Slot { bytes: out, len: len.saturating_cast() });
                 #[cfg(not(feature = "eatt"))]
@@ -628,9 +734,6 @@ impl Engine {
                 {
                     answering.inputs = Inputs::Answering(slot);
                 }
-            } else {
-                // A client waits for each response before its next request.
-                warn!("att: a request before the response to the previous one");
             }
         }
         #[cfg(not(feature = "eatt"))]
@@ -640,6 +743,7 @@ impl Engine {
         if write {
             self.update_bond();
         }
+        self.learn_layout();
     }
 
     /// Whether the link is encrypted with a key of authenticated pairing:
@@ -684,23 +788,25 @@ impl Engine {
         if let Some(link) = self.link.as_ref() {
             // The link layer reports each end before the next start.
             let epoch = link.info.epoch;
-            self.disconnected(epoch, 0);
+            self.disconnected(epoch, 0, now);
         }
         self.smp.connected(info);
         let security = now.checked_add(self.security).unwrap_or(Instant::MAX);
         self.link = Some(LinkState {
-            activity:  now,
-            asked:     false,
-            asking:    None,
-            discovery: Discovery { .. },
-            encrypted: false,
-            ending:    None,
-            fate:      Fate { .. },
-            info:      *info,
-            inputs:    Inputs::Open,
-            key:       None,
-            params:    info.params,
-            security:  Some(security),
+            activity:        now,
+            asked:           false,
+            asking:          None,
+            bonded:          false,
+            discovery:       Discovery { .. },
+            encrypted:       false,
+            ending:          None,
+            fate:            Fate { .. },
+            info:            *info,
+            inputs:          Inputs::Open,
+            key:             None,
+            params:          info.params,
+            security:        Some(security),
+            service_changed: Indication::Idle,
         });
         self.events.epoch = Some(info.epoch);
         self.events.flags = 0;
@@ -730,21 +836,21 @@ impl Engine {
         self.forget_directed();
     }
 
-    /// Forgets the link `epoch`, which ended for `reason`.
-    fn disconnected(&mut self, epoch: Epoch, reason: u8) {
+    /// Forgets the link `epoch`, which ended for `reason` at `now`.
+    fn disconnected(&mut self, epoch: Epoch, reason: u8, now: Instant) {
         if self.link.as_ref().is_none_or(|link| link.info.epoch != epoch) {
             return;
         }
         self.link = None;
         self.events.ended = Some((epoch, reason));
         self.events.changed = true;
-        self.smp.disconnected();
+        self.smp.disconnected(now);
         self.att = Server::new(self.db);
         self.signal = Signalling::new();
         self.rx = Reassembly::new();
         self.forget_responses();
         self.sending = None;
-        self.sig_reply = None;
+        self.sig_replies = Replies { queue: [None; SIGNAL_REPLIES] };
         self.sig_req = None;
         #[cfg(feature = "passkey")]
         forget(&mut self.passkey_input, smp::NO_PASSKEY);
@@ -794,10 +900,8 @@ impl Engine {
             self.ecfc.resolve_holds();
         }
         let data = pdu.get(signal::HEADER_LEN..).unwrap_or_default();
-        if let Some(reply) = self.ecfc.command(&mut self.signal, code, identifier, data, secure, now)
-            && self.sig_reply.is_none()
-        {
-            self.sig_reply = Some(reply);
+        if let Some(reply) = self.ecfc.command(&mut self.signal, code, identifier, data, secure, now) {
+            self.sig_replies.push(reply);
         }
         self.drop_closed();
     }
@@ -965,7 +1069,12 @@ impl Engine {
             },
             #[cfg(feature = "eatt")]
             Source::Ecfc(signal) => self.ecfc.signal_sent(signal, now),
-            Source::Reply => self.sig_reply = None,
+            Source::Indication => {
+                if let Some(link) = self.link.as_mut() {
+                    link.service_changed = Indication::Sent;
+                }
+            },
+            Source::Reply => self.sig_replies.pop(),
             Source::Request => {
                 self.sig_req = None;
                 if let Some(link) = self.link.as_mut() {
@@ -1022,7 +1131,8 @@ impl Engine {
                 || self.sending.is_some()
                 || self.smp.has_output()
                 || self.has_response()
-                || self.sig_reply.is_some()
+                || self.sig_replies.first().is_some()
+                || self.indication(&mut [0; MTU]).is_some()
                 || self.sig_req.is_some()
         })
     }
@@ -1042,6 +1152,16 @@ impl Engine {
             }
         }
         self.response.is_some()
+    }
+
+    /// The Service Changed indication, written into `out`, if it is to go
+    /// now: to a change-unaware bonded client that enabled it, once per link.
+    const fn indication(&self, out: &mut [u8; MTU]) -> Option<usize> {
+        let link = self.link.as_ref()?;
+        if link.service_changed != Indication::Pending || self.att.change_aware() {
+            return None;
+        }
+        self.att.service_changed_indication(out)
     }
 
     /// The link `epoch`'s information, with the parameters it has now.
@@ -1066,12 +1186,12 @@ impl Engine {
     }
 
     /// Whether the central of the link is the bonded one, by its resolved
-    /// identity or its address on the air: the one [`Self::bond_key`] gives
-    /// the key.
+    /// identity or its address on the air, or because a pairing on the link
+    /// made the bond: the one [`Self::bond_key`] gives the key.
     const fn is_bonded_central(&self) -> bool {
         let (Some(bond), Some(link)) = (self.bond.as_ref(), self.link.as_ref()) else { return false };
         let peer = bond.peer.peer();
-        link.info.identity == Some(peer) || link.info.peer == peer
+        link.bonded || link.info.identity == Some(peer) || link.info.peer == peer
     }
 
     /// Whether the client of the link `epoch` enabled notifications of
@@ -1110,6 +1230,23 @@ impl Engine {
             self.att_pdu(app, AttSlot::Eatt(bearer), sdu.get(..len).unwrap_or_default(), all_encrypted, now);
         }
         self.drop_closed();
+    }
+
+    /// Records in the bond that its client knows the table's layout, once it
+    /// is change-aware on a link encrypted with the bond's key whose
+    /// subscriptions were restored, and reports the bond to store.
+    fn learn_layout(&mut self) {
+        let Some(link) = self.link.as_ref() else { return };
+        if link.key != Some(Key::Bond) || !link.discovery.restored || !self.att.change_aware() {
+            return;
+        }
+        if let Some(bond) = self.bond.as_mut()
+            && bond.learn_layout(self.db)
+            && !link.discovery.bonding
+        {
+            self.events.flags |= EV_BOND_UPDATED;
+            self.events.changed = true;
+        }
     }
 
     /// The security of the link: encrypted once it is with a key the host
@@ -1309,11 +1446,7 @@ impl Engine {
                 self.outcome(outcome, now);
             },
             Channel::Signalling => match self.signal.receive(pdu) {
-                Some(Action::Reply(command)) => {
-                    if self.sig_reply.is_none() {
-                        self.sig_reply = Some(command);
-                    }
-                },
+                Some(Action::Reply(command)) => self.sig_replies.push(command),
                 Some(Action::Outcome(outcome)) => {
                     if let Some(link) = self.link.as_mut() {
                         link.asking = None;
@@ -1348,7 +1481,7 @@ impl Engine {
         match *event {
             Event::Disconnected(reason) => {
                 if let Some(epoch) = self.epoch() {
-                    self.disconnected(epoch, reason);
+                    self.disconnected(epoch, reason, now);
                 }
             },
             Event::Encryption { on, refresh, status: _ } => self.encryption(on, refresh, now),
@@ -1454,8 +1587,13 @@ impl Engine {
                     wipe(&mut identity.irk);
                 }
                 self.bond = Some(bond);
+                link.bonded = true;
                 link.key = Some(Key::Bond);
                 link.discovery.restored = true;
+                // The new bond keeps the table's layout, which the client
+                // discovers.
+                self.att.set_change_aware();
+                link.service_changed = Indication::Idle;
                 // Reported once the central has our identity: see
                 // `take_command`.
                 link.discovery.bonding = true;
@@ -1476,6 +1614,18 @@ impl Engine {
             Outcome::PasskeyRequested => {
                 info!("pairing: the passkey is asked for");
                 self.events.flags |= EV_PASSKEY;
+            },
+            Outcome::Refused(reason) => {
+                if link.encrypted {
+                    // The link keeps the key it is encrypted with, and our
+                    // Pairing Failed tells the central: nothing changes, as
+                    // with Zephyr's smp_error, which keeps the link.
+                    warn!("pairing refused on the encrypted link, which goes on");
+                    return;
+                }
+                self.events.flags |= EV_PAIRING_FAILED;
+                self.events.reason = reason;
+                link.fate.failing = true;
             },
             Outcome::Started => info!("pairing"),
             Outcome::TimedOut => {
@@ -1500,11 +1650,18 @@ impl Engine {
                 (len > 0).then_some((bytes, len))
             },
             Source::Reply | Source::Request => {
-                let command = if source == Source::Reply { self.sig_reply } else { self.sig_req }?;
+                let command = if source == Source::Reply { self.sig_replies.first() } else { self.sig_req }?;
                 // The array of the slot's type, though a command is shorter.
                 let mut bytes: [u8; ATT_MAX] = [0; ATT_MAX];
                 let len = command.bytes().len().min(ATT_MAX);
                 bytes.get_mut(..len)?.copy_from_slice(command.bytes().get(..len)?);
+                Some((bytes, len))
+            },
+            Source::Indication => {
+                let mut bytes: [u8; ATT_MAX] = [0; ATT_MAX];
+                let mut indication: [u8; MTU] = [0; MTU];
+                let len = self.indication(&mut indication)?;
+                bytes.get_mut(..len)?.copy_from_slice(indication.get(..len)?);
                 Some((bytes, len))
             },
             Source::Smp => {
@@ -1586,7 +1743,7 @@ impl Engine {
     /// ([`Self::directed_unanswered`]). With the feature `eatt`, adds the
     /// bond's Client Supported Features to those the client wrote before the
     /// encryption, and puts the sum into the bond if it is more.
-    const fn restore(&mut self) {
+    fn restore(&mut self) {
         #[cfg(feature = "directed-advertising")]
         self.forget_directed();
         let Some(link) = self.link.as_mut() else { return };
@@ -1598,8 +1755,14 @@ impl Engine {
             self.att.restore(bond.subscriptions(self.db));
             #[cfg(feature = "eatt")]
             self.att.restore_client_features(bond.client_features);
+            if !bond.layout_known(self.db) {
+                // A table that changed since the client last learned it:
+                // the client is change-unaware, and the indication tells it.
+                self.att.set_change_unaware();
+                link.service_changed = Indication::Pending;
+            }
         }
-        #[cfg(feature = "eatt")]
+        // The bond keeps what the client wrote before the restore.
         self.update_bond();
     }
 
@@ -1638,8 +1801,8 @@ impl Engine {
 
     /// The PDU to start, given the `room` in the link layer's queue, with
     /// its payload and its segmenter: in the order the security manager, our
-    /// signalling reply, with the feature `eatt` the commands of the credit
-    /// based channels, the fixed channel's ATT response, with `eatt` the
+    /// oldest signalling reply, with the feature `eatt` the commands of the
+    /// credit based channels, the fixed channel's ATT response, with `eatt` the
     /// responses of the enhanced bearers (those that have a credit, taking
     /// turns from the bearer after the one served last), and our connection
     /// parameter request, which leaves the last place in the queue free.
@@ -1648,8 +1811,15 @@ impl Engine {
         let signal = self.ecfc.next_signal().map(Source::Ecfc);
         #[cfg(not(feature = "eatt"))]
         let signal = None;
-        for source in
-            [Some(Source::Smp), Some(Source::Reply), signal, Some(Source::Att(AttSlot::Fixed))].into_iter().flatten()
+        for source in [
+            Some(Source::Smp),
+            Some(Source::Reply),
+            signal,
+            Some(Source::Att(AttSlot::Fixed)),
+            Some(Source::Indication),
+        ]
+        .into_iter()
+        .flatten()
         {
             if let Some(payload) = self.payload(source) {
                 let segmenter = Segmenter::new(source.channel(), payload.len)?;
@@ -1823,13 +1993,12 @@ impl Engine {
 
     /// Puts the live subscriptions into the bond, if the link is encrypted
     /// with its key and they changed; with the feature `eatt`, the Client
-    /// Supported Features too, and only once the bond's were restored: the
-    /// live ones are the bond's and the written ones together, so a write
-    /// before that would drop the bond's. A bond not yet reported carries
-    /// them in [`ConnEvent::Bonded`].
+    /// Supported Features too. Only once the bond's were restored: the live
+    /// ones are the bond's and the written ones together, so a write before
+    /// that would drop the bond's. A bond not yet reported carries them in
+    /// [`ConnEvent::Bonded`].
     const fn update_bond(&mut self) {
         let Some(link) = self.link.as_ref().filter(const |link| link.key == Some(Key::Bond)) else { return };
-        #[cfg(feature = "eatt")]
         if !link.discovery.restored {
             return;
         }
@@ -1865,13 +2034,33 @@ impl LinkState {
     }
 }
 
+impl Replies {
+    /// The oldest reply, the next to send.
+    const fn first(&self) -> Option<signal::Command> { self.queue[0] }
+
+    /// Drops the oldest reply, which was sent.
+    const fn pop(&mut self) {
+        self.queue[0] = None;
+        self.queue.rotate_left(1);
+    }
+
+    /// Queues `reply` after the others; dropped if [`SIGNAL_REPLIES`] wait.
+    fn push(&mut self, reply: signal::Command) {
+        if let Some(place) = self.queue.iter_mut().find(|place| place.is_none()) {
+            *place = Some(reply);
+        } else {
+            warn!("signalling: no place for a reply, which is dropped");
+        }
+    }
+}
+
 impl Source {
     /// The channel its PDUs go to.
     const fn channel(self) -> Channel {
         match self {
             #[cfg(feature = "eatt")]
             Self::Att(AttSlot::Eatt(bearer)) => Channel::Eatt(bearer),
-            Self::Att(AttSlot::Fixed) => Channel::Att,
+            Self::Att(AttSlot::Fixed) | Self::Indication => Channel::Att,
             #[cfg(feature = "eatt")]
             Self::Ecfc(_) => Channel::Signalling,
             Self::Reply | Self::Request => Channel::Signalling,

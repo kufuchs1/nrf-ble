@@ -76,9 +76,11 @@
 //! the [`SduRx`] of the link ([`Ecfc::receive`]), which hands on each
 //! complete SDU, an ATT PDU. A K-frame without a credit, or one that breaks
 //! the channel's rules, closes the bearer, as does a K-frame too long for the
-//! reassembly buffer ([`Ecfc::close`]). One buffer serves the split SDUs of
-//! all bearers: a bearer that starts one while another bearer's fills it is
-//! closed. Data on a bearer that is not open is dropped.
+//! reassembly buffer, after it took its credit ([`Ecfc::close`]), whether it
+//! came in several fragments or, with the data length extension, in one. Each
+//! bearer has its own buffer for an SDU split over several K-frames, so split
+//! SDUs of several bearers may come interleaved, as Zephyr keeps one for each
+//! channel. Data on a bearer that is not open is dropped.
 //!
 //! An SDU goes out in K-frames ([`Ecfc::kframe`]), each taking one of the
 //! peer's credits once its first fragment is queued
@@ -320,7 +322,7 @@ struct Pending {
 
 /// The credit based channels of one link: the enhanced bearers, the
 /// connection requests that wait for their answer, the deadlines and the
-/// buffer of a split SDU.
+/// bearers' buffers of split SDUs.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Ecfc {
@@ -333,7 +335,7 @@ pub struct Ecfc {
     hold_until:  Option<Instant>,
     /// The connection requests that wait for their answer.
     pending:     [Pending; PENDING],
-    /// The buffer of a split SDU.
+    /// The bearers' buffers of split SDUs.
     sdu:         SduRx,
 }
 
@@ -450,12 +452,16 @@ impl Ecfc {
     /// Closes `bearer` if it is open, with our Disconnection Request, which
     /// takes the next identifier of `signal`: for a K-frame too long for the
     /// reassembly buffer ([`crate::host::l2cap::Reassembly::take_overlong`]).
+    /// The K-frame takes one of the bearer's credits first, as every K-frame
+    /// received on it does, as Zephyr's `l2cap_chan_le_recv` counts it before
+    /// it disconnects on an MPS overrun.
     #[inline]
     pub fn close(&mut self, signal: &mut Signalling, bearer: BearerId) {
         if let Some(entry) = self.bearers.get_mut(bearer.index())
             && entry.state == State::Open
         {
             warn!("ecfc: a K-frame too long; the bearer closes");
+            entry.rx_credits = entry.rx_credits.saturating_sub(1);
             entry.close(signal);
             self.sdu.release(bearer);
         }

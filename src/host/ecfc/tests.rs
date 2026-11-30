@@ -633,8 +633,8 @@ fn a_split_sdu_is_joined_and_k_frames_that_break_the_rules_close_the_bearer() {
         assert!(!fresh.ecfc.is_open(BearerId::FIRST), "{kframe:?}");
     }
     if BEARERS >= 2 {
-        // A second split SDU while the first fills the buffer closes its
-        // bearer only.
+        // A second split SDU while the first is being received, on another
+        // bearer: both are joined, and both bearers stay open.
         fixture = Fixture::new();
         fixture.open(1, &[0x0050, 0x0051]);
         assert_eq!(fixture.ecfc.receive(&mut fixture.signal, BearerId::FIRST, &first, true), None);
@@ -645,11 +645,16 @@ fn a_split_sdu_is_joined_and_k_frames_that_break_the_rules_close_the_bearer() {
         );
         assert_eq!(fixture.ecfc.receive(&mut fixture.signal, BearerId::valid(1), &first, true), None);
         assert!(fixture.ecfc.is_open(BearerId::FIRST));
-        assert!(!fixture.ecfc.is_open(BearerId::valid(1)));
+        assert!(fixture.ecfc.is_open(BearerId::valid(1)));
         assert_eq!(
             fixture.ecfc.receive(&mut fixture.signal, BearerId::FIRST, sdu.get(30..).unwrap_or_default(), true),
             Some(((&*sdu), true))
         );
+        assert_eq!(
+            fixture.ecfc.receive(&mut fixture.signal, BearerId::valid(1), sdu.get(30..).unwrap_or_default(), true),
+            Some(((&*sdu), true))
+        );
+        assert!(fixture.ecfc.is_open(BearerId::valid(1)));
     }
 }
 
@@ -1007,10 +1012,24 @@ fn fuzzing_commands_and_k_frames_never_panics_and_keeps_the_invariants() {
 }
 
 #[test]
-fn the_channels_take_16_bytes_per_bearer_beside_the_requests_deadlines_and_sdu_buffer() {
+fn the_channels_take_84_bytes_per_bearer_beside_the_requests_and_deadlines() {
     assert_eq!(size_of::<Bearer>(), 16);
     assert_eq!(size_of::<Pending>(), 4);
-    assert_eq!(size_of::<SduRx>(), 70);
-    // Two deadlines of 16 bytes, 5 requests of 4, the SDU buffer, padding.
-    assert!(size_of::<Ecfc>() <= 128 + 16 * BEARERS);
+    // A buffer of 65 octets for each bearer's split SDU, its length, the
+    // SDU's length and whether it came encrypted.
+    assert_eq!(size_of::<SduRx>(), 68 * BEARERS);
+    // Two deadlines of 16 bytes, 5 requests of 4, padding.
+    assert!(size_of::<Ecfc>() <= 58 + 84 * BEARERS);
+}
+
+/// A K-frame too long for the reassembly takes its credit before it closes
+/// its bearer, as every K-frame does.
+#[test]
+fn a_kframe_too_long_takes_its_credit_and_closes_the_bearer() {
+    let mut fixture = Fixture::new();
+    fixture.open(1, &[0x0040]);
+    assert!(fixture.ecfc.is_open(BearerId::FIRST));
+    fixture.ecfc.close(&mut fixture.signal, BearerId::FIRST);
+    assert!(!fixture.ecfc.is_open(BearerId::FIRST));
+    assert_eq!(fixture.ecfc.bearers[0].rx_credits, RX_CREDITS.strict_sub(1));
 }

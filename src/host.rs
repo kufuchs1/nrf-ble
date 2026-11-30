@@ -430,8 +430,9 @@ pub enum ConnEvent {
     /// The bonded central changed its subscriptions, or with the feature
     /// `eatt` its Client Supported Features ([`Bond::client_features`]), or
     /// with the feature `directed-advertising` did not answer directed
-    /// advertising ([`Bond::directed_works`]): the bond to store in place of
-    /// the stored one.
+    /// advertising ([`Bond::directed_works`]), or became change-aware of a
+    /// table with the Service Changed characteristic ([`Bond::layout`]): the
+    /// bond to store in place of the stored one.
     BondUpdated(Bond),
     /// A pairing made this bond, which the firmware stores: reported once
     /// the central acknowledged our identity keys. A pairing whose central
@@ -451,7 +452,9 @@ pub enum ConnEvent {
     /// is.
     #[cfg(feature = "key-missing")]
     KeyMissing,
-    /// A pairing failed, with the reason; the link ends.
+    /// A pairing failed, or a Pairing Request was refused on a link that is
+    /// not encrypted, with the reason; the link ends. A request refused on an
+    /// encrypted link reports nothing: the link goes on with its key.
     PairingFailed(Reason),
     /// The central rejected a connection parameter request.
     ///
@@ -510,6 +513,12 @@ pub enum NotifyError {
     /// lacks two free places, or [`engine::Config::notify_depth`] fragments are
     /// in flight.
     Busy,
+    /// The client uses Robust Caching and is change-unaware, after a firmware
+    /// update that changed the table: no notification goes to it until it
+    /// confirmed the Service Changed indication or read the Database Hash.
+    /// Only with the feature `eatt`. Nothing retries it; a value that matters
+    /// is notified again when it next changes, or read by the client.
+    ChangeUnaware,
     /// The link ended.
     Disconnected,
     /// The link lacks the security the characteristic needs.
@@ -741,6 +750,7 @@ const impl From<AttNotifyError> for NotifyError {
     #[inline]
     fn from(error: AttNotifyError) -> Self {
         match error {
+            AttNotifyError::ChangeUnaware => Self::ChangeUnaware,
             AttNotifyError::Insecure => Self::Insecure,
             AttNotifyError::NotSubscribed => Self::NotSubscribed,
             AttNotifyError::TooLong => Self::TooLong,
@@ -878,7 +888,9 @@ where
     ///
     /// # Errors
     ///
-    /// Why it cannot be sent: never [`NotifyError::Busy`].
+    /// Why it cannot be sent: never [`NotifyError::Busy`];
+    /// [`NotifyError::ChangeUnaware`] to a change-unaware client with Robust
+    /// Caching.
     #[inline]
     pub async fn notify(&self, characteristic: Char, data: &[u8]) -> Result<(), NotifyError> {
         self.notify_with(|| self.host.send_notification(self.epoch, characteristic, data)).await
@@ -894,7 +906,8 @@ where
     ///
     /// Why it cannot be sent: [`NotifyError::Unsupported`] unless the
     /// client set bit 2 of its Client Supported Features, or for fewer than
-    /// two values; never [`NotifyError::Busy`].
+    /// two values; [`NotifyError::ChangeUnaware`] as for [`Self::notify`];
+    /// never [`NotifyError::Busy`].
     #[cfg(feature = "eatt")]
     #[inline]
     pub async fn notify_multiple(&self, values: &[(Char, &[u8])]) -> Result<(), NotifyError> {
