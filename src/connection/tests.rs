@@ -1452,6 +1452,8 @@ fn an_unknown_response_never_ends_the_centrals_phy_procedure() {
         starting.handle_control(&[OP_PHY_REQ, 2, 2], false);
         assert!(matches!(starting.phy_request, Request::Requested(_)));
         starting.queue.clear();
+        // A host that asked for a PHY would learn of an end of the procedure.
+        starting.host_phy = Some([2, 2]);
         starting.encryption.phase = phase;
         starting.handle_control(&[OP_UNKNOWN_RSP, OP_PHY_REQ], phase.rx_on());
         assert_eq!(starting.abort, Some(ERROR_MIC_FAILURE));
@@ -3770,7 +3772,10 @@ fn the_host_gets_the_counters_of_the_link_with_the_largest_drift_and_how_it_ende
 
 /// An event whose receiver's start had passed once it was armed is missed as
 /// one not heard, and counted as a late start, which the host gets with the
-/// link's counters.
+/// link's counters. The test plays the exchange's late branch itself, the
+/// count [`Connection::late_receiver_start`] makes and the miss the run loop
+/// notes: that branch and the helper stop the radio, the clock and the CCM,
+/// which a host build cannot drive, so the call sites rest on review.
 #[test]
 fn an_event_whose_radio_start_came_late_is_missed_like_one_not_heard() {
     let shared = Shared::new();

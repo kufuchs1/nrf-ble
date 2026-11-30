@@ -967,6 +967,10 @@ fn the_target_of_directed_advertising_moves_on_with_our_private_address() {
     // Whether the extended advertising set waits for its renewal, cleared.
     #[cfg(feature = "extended-advertising")]
     let stale = || shared.state.lock(|state| mem::take(&mut state.adv.stale));
+    // The setup above marked the set stale: cleared here, the refresh has
+    // to mark it again.
+    #[cfg(feature = "extended-advertising")]
+    assert!(stale());
     // Our first private address: a new target with it, of the central's key.
     shared.refresh_private_address_with(now, make);
     let (own, target) = addresses();
