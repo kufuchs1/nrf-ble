@@ -400,7 +400,10 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   (`Link::set_suggested_length`), and then asks the central itself; a longer length only takes effect once the central
   was told and answered, or acknowledged our answer. The host learns the effective lengths from `Event::DataLength`. The
   host's fragments hold up to 251 octets and are sent in fragments as long as the central
-  receives, within its time on the air. A control PDU longer than 27 octets, longer than any this side knows, is
+  receives, within its time on the air. From an `LL_PHY_RSP` or `LL_PHY_REQ` of ours that offers LE 1M while this side
+  sends on LE 2M, or an `LL_PHY_UPDATE_IND` that names LE 1M for our side, until the instant, the PDUs this side
+  prepares also fit the effective time on LE 1M, as one unacknowledged at the instant goes out again there (Core, Vol
+  6, Part B, 4.5.10; Zephyr's `pu_select_phy_timing_restrict`). A control PDU longer than 27 octets, longer than any this side knows, is
   answered as one of the wrong length. The CCM runs in extended length mode and generates its key stream when it is
   armed, as in Zephyr, instead of at radio READY.
 - **LE 2M PHY** (nRF52 chips only) when the central supports it, which halves the airtime of every packet: the link

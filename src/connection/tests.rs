@@ -1236,16 +1236,16 @@ fn a_rejection_of_our_crossed_phy_request_ends_only_ours() {
     link.handle_control(&[OP_PHY_REQ, 7, 7], false);
     assert_eq!(link.queue.front().copied().map(|queued| queued.data[0]), Some(OP_PHY_RSP));
     link.queue.clear();
-    #[cfg(feature = "coded-phy")]
     let ahead = link.phy_ahead;
+    let payload = link.tx_payload_max();
     #[cfg(feature = "coded-phy")]
     assert!(ahead.is_some());
     link.handle_control(&[OP_REJECT_EXT_IND, OP_PHY_REQ, 0x23], false);
     assert_eq!(link.abort, None);
     assert!(matches!(link.phy_request, Request::Requested(_)));
     assert_eq!(link.phy_status, Some(0x23));
-    #[cfg(feature = "coded-phy")]
     assert!(link.phy_ahead == ahead);
+    assert_eq!(link.tx_payload_max(), payload);
     link.service_queries(At(1), &shared);
     assert!(matches!(shared.take_event(), Some(Event::PhyUpdated { rx: _, status: 0x23, tx: _ })));
     // A central that never sends its update ends the link 40 s after its
@@ -1271,7 +1271,6 @@ fn an_unknown_response_never_ends_the_centrals_phy_procedure() {
     link.handle_control(&[OP_PHY_REQ, 7, 7], true);
     assert!(matches!(link.phy_request, Request::Requested(_)));
     link.queue.clear();
-    #[cfg(feature = "coded-phy")]
     let ahead = link.phy_ahead;
     link.handle_control(&[OP_UNKNOWN_RSP, OP_PHY_REQ], true);
     assert_eq!(link.abort, None);
@@ -1279,7 +1278,6 @@ fn an_unknown_response_never_ends_the_centrals_phy_procedure() {
     assert!(matches!(link.phy_request, Request::Requested(_)));
     assert_eq!(link.phy_status, None);
     assert_eq!(link.central_lacks & LACKS_PHY_UPDATE, 0);
-    #[cfg(feature = "coded-phy")]
     assert!(link.phy_ahead == ahead);
     link.encryption.phase = Phase::Starting;
     link.handle_control(&[OP_UNKNOWN_RSP, OP_PHY_REQ], true);
@@ -2537,6 +2535,80 @@ fn the_pdus_before_a_move_to_le_coded_fit_its_time() {
     link.handle_control(&[OP_REJECT_EXT_IND, OP_PHY_REQ, ERROR_UNSUPPORTED_VALUE], true);
     assert!(link.phy_ahead.is_none());
     assert_eq!(link.tx_payload_max(), 251);
+}
+
+/// While a PHY procedure may move this side's transmissions from LE 2M to
+/// LE 1M, the PDUs it prepares fit the effective time on LE 1M as well: one
+/// still unacknowledged at the instant goes out again there, and the
+/// effective time stays (Core, Vol 6, Part B, 4.5.10). A central that
+/// receives 1064 us takes 251 octets with a MIC on LE 2M and 119 on LE 1M.
+/// This holds from our `LL_PHY_RSP` or `LL_PHY_REQ` that offers LE 1M until
+/// the instant, and ends with an update that keeps us on LE 2M or a
+/// rejection of our request. Without the data length extension 27 octets
+/// fit either PHY.
+#[cfg(feature = "_nrf52")]
+#[test]
+fn the_pdus_before_a_move_from_le_2m_to_le_1m_fit_its_time() {
+    let shared = Shared::with_all_events();
+    shared.set_connected(true);
+    let mut link = encrypted();
+    link.phy = Phy::M2;
+    link.tx_phy = Phy::M2;
+    link.length.local_tx = LENGTH_MAX;
+    link.length.announced_tx = LENGTH_MAX;
+    link.length.take_peer(&[251, 0, 0x28, 0x04, 251, 0, 0x48, 0x08]);
+    link.preferred_phys = [3, 3];
+    let (on_2m, on_1m) =
+        if cfg!(feature = "data-length") { (251, 1064_usize.strict_div(8) - 10 - 4) } else { (27, 27) };
+    assert_eq!(on_1m, 119.min(ACL_MAX));
+    assert_eq!(link.tx_payload_max(), on_2m);
+    // A central that receives on LE 2M alone cannot move us to LE 1M.
+    link.handle_control(&[OP_PHY_REQ, 3, 2], true);
+    assert!(link.phy_ahead.is_none());
+    link.handle_control(&[OP_PHY_UPDATE_IND, 0, 0, 10, 0], true);
+    send_queue(&mut link, &shared);
+    // One that receives on LE 1M may: from our answer on, the PDUs fit LE
+    // 1M until the instant, and after it.
+    link.handle_control(&[OP_PHY_REQ, 1, 1], true);
+    assert!(link.phy_ahead == Some(Phy::M1));
+    assert_eq!(link.tx_payload_max(), on_1m);
+    link.handle_control(&[OP_PHY_UPDATE_IND, 1, 1, 10, 0], true);
+    assert!(link.phy_ahead == Some(Phy::M1));
+    assert_eq!(link.tx_payload_max(), on_1m);
+    link.counter = 10;
+    link.apply_instants(&shared);
+    assert!(link.tx_phy == Phy::M1 && link.phy_ahead.is_none());
+    assert_eq!(link.tx_payload_max(), on_1m);
+    // A move to LE 2M is a move to a faster PHY: nothing is held.
+    send_queue(&mut link, &shared);
+    link.handle_control(&[OP_PHY_REQ, 2, 2], true);
+    assert!(link.phy_ahead.is_none());
+    link.handle_control(&[OP_PHY_UPDATE_IND, 2, 2, 20, 0], true);
+    link.counter = 20;
+    link.apply_instants(&shared);
+    assert_eq!(link.tx_payload_max(), on_2m);
+    // An update that keeps us on LE 2M ends the hold at once.
+    send_queue(&mut link, &shared);
+    link.handle_control(&[OP_PHY_REQ, 3, 3], true);
+    assert!(link.phy_ahead == Some(Phy::M1));
+    link.handle_control(&[OP_PHY_UPDATE_IND, 1, 2, 30, 0], true);
+    assert!(link.phy_ahead.is_none());
+    assert_eq!(link.tx_payload_max(), on_2m);
+    link.counter = 30;
+    link.apply_instants(&shared);
+    // Our own request that offers LE 1M holds until the central rejects it.
+    send_queue(&mut link, &shared);
+    link.central_features = Some([0x1F, 0x01, 0, 0, 0, 0, 0, 0]);
+    link.phy_request = Request::NotStarted;
+    link.host_phy = Some([1, 1]);
+    link.preferred_phys = [1, 1];
+    link.start_procedures(At(0), &shared);
+    assert_eq!(link.queue.front().copied().map(|queued| queued.data[..3] == [OP_PHY_REQ, 1, 1]), Some(true));
+    assert!(link.phy_ahead == Some(Phy::M1));
+    assert_eq!(link.tx_payload_max(), on_1m);
+    link.handle_control(&[OP_REJECT_EXT_IND, OP_PHY_REQ, ERROR_UNSUPPORTED_VALUE], true);
+    assert!(link.phy_ahead.is_none());
+    assert_eq!(link.tx_payload_max(), on_2m);
 }
 
 #[test]
