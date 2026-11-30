@@ -2184,7 +2184,9 @@ impl<'shared> Link<'shared> {
     }
 
     /// Asks for other PHYs on the link, as [`Self::set_default_phy`] takes
-    /// them. [`Event::PhyUpdated`] reports the outcome.
+    /// them. [`Event::PhyUpdated`] reports the outcome: Unsupported Remote
+    /// Feature (0x1A) at once with a central whose features name neither
+    /// LE 2M nor LE Coded, or that answered the procedure as unknown.
     ///
     /// # Errors
     ///

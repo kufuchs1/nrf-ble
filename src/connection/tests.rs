@@ -1181,8 +1181,9 @@ fn the_peripheral_asks_for_2m_once_encrypted_and_answers_a_central_request() {
     link.central_features = Some([0x1F, 0, 0, 0, 0, 0, 0, 0]);
     link.start_procedures(At(0), &shared);
     assert!(link.queue.is_empty());
+    // Once encrypted, a central with LE 2M gets our request.
     link = encrypted();
-    link.central_features = Some([0x1F, 0, 0, 0, 0, 0, 0, 0]);
+    link.central_features = Some([0x1F, 0x01, 0, 0, 0, 0, 0, 0]);
     link.start_procedures(At(0), &shared);
     assert_eq!(link.queue.front().copied().map(|queued| queued.data[..3] == [OP_PHY_REQ, 2, 2]), Some(true));
     link.handle_control(&[OP_UNKNOWN_RSP, OP_PHY_REQ], true);
@@ -1256,6 +1257,48 @@ fn a_rejection_of_our_crossed_phy_request_ends_only_ours() {
     assert_eq!(link.abort, None);
     link.start_procedures(deadline, &shared);
     assert_eq!(link.abort, Some(ERROR_RESPONSE_TIMEOUT));
+}
+
+/// A central whose features name neither LE 2M nor LE Coded, of those this
+/// side has, does not support the PHY update procedure: it gets no
+/// `LL_PHY_REQ`, and the host's request fails at once with Unsupported
+/// Remote Feature, as in Zephyr's `ll_phy_req_send`. Unknown features count
+/// as supported.
+#[cfg(feature = "_nrf52")]
+#[test]
+fn a_central_without_le_2m_or_le_coded_gets_no_phy_request() {
+    let shared = Shared::with_all_events();
+    shared.set_connected(true);
+    let mut link = encrypted();
+    link.features_request = Request::Done;
+    // LE Coded alone counts only where this side has it too.
+    for (second, supported) in [(0x00, false), (0x01, true), (0x08, cfg!(feature = "coded-phy")), (0x09, true)] {
+        link.central_features = Some([0x1F, second, 0, 0, 0, 0, 0, 0]);
+        link.phy_request = Request::NotStarted;
+        link.queue.clear();
+        link.start_procedures(At(0), &shared);
+        let requested = link.queue.front().is_some_and(|queued| queued.data[0] == OP_PHY_REQ);
+        assert_eq!(requested, supported);
+        assert_eq!(matches!(link.phy_request, Request::Requested(_)), supported);
+    }
+    link.central_features = Some([0x1F, 0, 0, 0, 0, 0, 0, 0]);
+    link.phy_request = Request::NotStarted;
+    link.queue.clear();
+    link.host_phy = Some([2, 2]);
+    link.preferred_phys = [2, 2];
+    link.start_procedures(At(0), &shared);
+    assert!(link.queue.is_empty());
+    assert!(matches!(link.phy_request, Request::Done));
+    assert_eq!(link.phy_status, Some(ERROR_UNSUPPORTED_FEATURE));
+    link.service_queries(At(1), &shared);
+    assert!(matches!(shared.take_event(), Some(Event::PhyUpdated { rx: 1, status: ERROR_UNSUPPORTED_FEATURE, tx: 1 })));
+    assert!(link.host_phy.is_none());
+    // Unknown features count as supported.
+    link.central_features = None;
+    link.features_request = Request::Done;
+    link.phy_request = Request::NotStarted;
+    link.start_procedures(At(2), &shared);
+    assert!(matches!(link.phy_request, Request::Requested(_)));
 }
 
 /// A central that sent its own `LL_PHY_REQ` knows the procedure: an

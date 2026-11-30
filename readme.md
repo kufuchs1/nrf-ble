@@ -407,7 +407,10 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   answered as one of the wrong length. The CCM runs in extended length mode and generates its key stream when it is
   armed, as in Zephyr, instead of at radio READY.
 - **LE 2M PHY** (nRF52 chips only) when the central supports it, which halves the airtime of every packet: the link
-  layer asks for it once the link is encrypted and answers the central's own request. Both directions use the same PHY,
+  layer asks for it once the link is encrypted and answers the central's own request. A central whose features name
+  neither LE 2M nor LE Coded (of those this side has) lacks the PHY update procedure (Core, Vol 6, Part B, 4.6): it is
+  not asked, and `Link::set_phy` completes at once with Unsupported Remote Feature (0x1A), as in Zephyr's
+  `ll_phy_req_send`; unknown features count as supported. Both directions use the same PHY,
   as the radio switches PHYs only while it is disabled. At the update's instant the anchor, the central's access address
   event, moves by the 16 µs that event comes earlier after the packet's start on LE 2M than on LE 1M, so that the next
   window opens where the central's packet starts. With the feature `coded-phy` on the nRF52833, also LE Coded (see

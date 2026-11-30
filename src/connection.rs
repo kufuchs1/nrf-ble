@@ -112,7 +112,7 @@ const PROCEDURE_TIMEOUT_US: Micros = Micros(40_000_000);
 /// selection algorithm 2 (bit 14) and LE power control (bits 33 and 34).
 pub const FEATURES: [u8; 8] = [
     0x1F | if cfg!(feature = "data-length") { FEATURE_DATA_LENGTH } else { 0 },
-    if chip::PHY_2M { 0x41 } else { 0x40 }
+    if chip::PHY_2M { 0x40 | FEATURE_2M } else { 0x40 }
         | if cfg!(feature = "coded-phy") { FEATURE_CODED } else { 0 }
         | if cfg!(feature = "extended-advertising") { FEATURE_EXTENDED_ADVERTISING } else { 0 },
     0,
@@ -134,6 +134,8 @@ const LACKS_PARAM_REQUESTS: u8 = 0x01;
 const LACKS_FEATURE_EXCHANGE: u8 = 0x02;
 /// The same: the PHY update procedure.
 const LACKS_PHY_UPDATE: u8 = 0x04;
+/// Feature bit in the second octet: the LE 2M PHY (bit 8).
+const FEATURE_2M: u8 = 0x01;
 /// Feature bit in the second octet: the LE Coded PHY (bit 11).
 const FEATURE_CODED: u8 = 0x08;
 /// Feature bit in the second octet: LE extended advertising (bit 12).
@@ -3555,6 +3557,25 @@ impl Connection {
         self.encryption.armed = crypto::start_on_address(|| radio.has_address());
     }
 
+    /// Starts our PHY update with the preferred PHYs, or ends the host's
+    /// request at once where there is none to run: with a central whose
+    /// features name neither LE 2M nor LE Coded (`central_phys` false), which
+    /// does not support the procedure (Core, Vol 6, Part B, 4.6), with
+    /// Unsupported Remote Feature, as Zephyr's `ll_phy_req_send`
+    /// (`ull_conn.c`); with LE 1M alone, on LE 1M.
+    const fn start_phy_update(&mut self, deadline: At, central_phys: bool) {
+        if chip::PHY_2M && central_phys {
+            let [tx, rx] = self.preferred_phys;
+            self.expect_tx_phys(tx);
+            self.enqueue(Llid::Control, &[OP_PHY_REQ, tx, rx]);
+            self.phy_request = Request::Requested(deadline);
+            self.phy_started_by = Side::Peripheral;
+        } else {
+            self.phy_request = Request::Done;
+            self.phy_status = Some(if chip::PHY_2M { ERROR_UNSUPPORTED_FEATURE } else { STATUS_SUCCESS });
+        }
+    }
+
     /// Starts the procedures of this side while no other runs: once the link
     /// is encrypted the feature exchange, then asking for LE 2M, and at any
     /// time the host's connection parameter requests, which would otherwise
@@ -3598,6 +3619,12 @@ impl Connection {
         }
         let deadline = now.after(PROCEDURE_TIMEOUT_US);
         let encrypted = self.encryption.phase.tx_on();
+        // Unknown features count as supported, as in Zephyr; known ones
+        // without LE 2M or LE Coded, of those this side has, rule out the
+        // PHY update procedure (Zephyr's `features_used`).
+        let central_phys = self
+            .central_features
+            .is_none_or(|[_, second, ..]| second & FEATURES[1] & (FEATURE_2M | FEATURE_CODED) != 0);
         if (encrypted || self.host_queries & 1 != 0)
             && self.features_request == Request::NotStarted
             && self.central_features.is_none()
@@ -3606,21 +3633,10 @@ impl Connection {
             request[1..].copy_from_slice(&FEATURES);
             self.enqueue(Llid::Control, &request);
             self.features_request = Request::Requested(deadline);
-        } else if (self.host_phy.is_some() || (chip::PHY_2M && encrypted && self.phy == Phy::M1))
+        } else if (self.host_phy.is_some() || (chip::PHY_2M && encrypted && self.phy == Phy::M1 && central_phys))
             && self.phy_request == Request::NotStarted
         {
-            if chip::PHY_2M {
-                let [tx, rx] = self.preferred_phys;
-                self.expect_tx_phys(tx);
-                self.enqueue(Llid::Control, &[OP_PHY_REQ, tx, rx]);
-                self.phy_request = Request::Requested(deadline);
-                self.phy_started_by = Side::Peripheral;
-            } else {
-                // With LE 1M alone there is no PHY update procedure: the
-                // host's request completes at once, on LE 1M.
-                self.phy_request = Request::Done;
-                self.phy_status = Some(STATUS_SUCCESS);
-            }
+            self.start_phy_update(deadline, central_phys);
         } else if self.length.local_tx != self.length.announced_tx
             && !self.length.unsupported
             && self.central_features.is_none_or(|[first, ..]| first & FEATURE_DATA_LENGTH != 0)
