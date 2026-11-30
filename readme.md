@@ -347,9 +347,10 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   is answered as unknown, except while encryption starts or pauses (see below), when it ends the link. A central's
   `LL_PHY_REQ` is answered with `LL_PHY_RSP` and our preferences also when it names no PHY this side has. A central
   that answers a procedure of ours with `LL_UNKNOWN_RSP` ends it with Unsupported Remote Feature (0x1A), reported
-  where the procedure reports, and is not asked for it again on the link, as in Zephyr: a later `Link::set_phy` or
+  where the procedure reports, and is not asked for it again on the link: a later `Link::set_phy` or
   `Link::read_remote_features` completes at once with 0x1A, `Link::request_params` returns `Error::UnsupportedRemote`,
-  and the data length is not offered again. LE Ping is asked again when it is due, as the unknown response is an
+  and the data length is not offered again. Zephyr does the same for all but the feature exchange, which it asks for
+  again; a central without it on the link refuses it again, so it is not asked here. LE Ping is asked again when it is due, as the unknown response is an
   authenticated packet too, and an unknown response to our `LL_VERSION_IND`, which every link layer has, ends the link
   with LMP PDU Not Allowed (0x24). As in Zephyr, a PDU of the reserved LLID 0b00 is acknowledged and dropped, and so
   is any PDU without payload, whatever its LLID: it carries no MIC on an encrypted link (Core, Vol 6, Part B, 2.4),

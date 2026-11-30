@@ -832,10 +832,12 @@ pub struct Connection {
     /// ([`LACKS_PARAM_REQUESTS`], [`LACKS_FEATURE_EXCHANGE`],
     /// [`LACKS_PHY_UPDATE`]): it does not have them, whatever its features
     /// say, so they are not asked again on the link and the host's requests
-    /// for them complete at once with Unsupported Remote Feature (0x1A), as
-    /// Zephyr masks such a feature out of the features it uses
-    /// (`feature_unmask_features`). The data length update keeps its own
-    /// mark ([`DataLength::unsupported`]).
+    /// for them complete at once with Unsupported Remote Feature (0x1A). For
+    /// the parameter request and the PHY update that is as Zephyr masks such
+    /// a feature out of the features it uses (`feature_unmask_features`);
+    /// Zephyr asks for the feature exchange again, which a central without it
+    /// would refuse again on the same link, so here it is not. The data
+    /// length update keeps its own mark ([`DataLength::unsupported`]).
     central_lacks:          u8 = 0,
     /// Channel map update and its instant.
     channel_update:         Option<(UsedChannels, u16)>,
@@ -2431,7 +2433,9 @@ impl Connection {
     /// nothing of ours that runs changes nothing. An unknown
     /// response completes the procedure with Unsupported Remote Feature
     /// (0x1A), reported where the procedure reports, and the central is not
-    /// asked for it again ([`Self::central_lacks`]), as in Zephyr. Every
+    /// asked for it again ([`Self::central_lacks`]), as in Zephyr for the
+    /// parameter request, the PHY update and the data length; Zephyr asks for
+    /// the feature exchange again. Every
     /// link layer has the version exchange (Core, Vol 6, Part B, 5.1.9): an
     /// unknown response to our `LL_VERSION_IND` ends the link with LMP PDU
     /// Not Allowed (0x24), as Zephyr's `lp_comm_terminate_invalid_pdu`
