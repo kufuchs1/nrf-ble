@@ -379,17 +379,19 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
 - **Encryption:** AES-CCM. A central can refresh the key of an encrypted link: encryption pauses and starts again with
   the new key without a disconnection. From the central's `LL_ENC_REQ` or `LL_PAUSE_ENC_REQ` until the procedure has
   finished, for a first start as for a refresh and also while the host looks up the key, the central may send only the
-  procedure's next PDU, `LL_TERMINATE_IND`, or an `LL_REJECT_IND`, `LL_REJECT_EXT_IND` or `LL_UNKNOWN_RSP` that
-  refuses a procedure of ours still running (Core, Vol 6, Part B, 5.1.3), which ends that procedure as at any other
-  time, and nothing answers it: any other PDU, data or control, and one that names nothing of ours that runs, ends the
-  link unanswered, with Connection Terminated due to MIC Failure (0x3D), as in Zephyr. An encrypted link has to carry
-  a packet with a valid MIC at least every 30 s, or as long as the host sets: after three quarters of that time
-  without one, the link layer pings the central at the next connection event it listens to anyway, so the ping breaks
-  no run of skipped events; at the latest when twice the longest run of events (the latency plus one) is left of the
-  time, and at once for a time too short for that. It then listens at every event until the response arrives, and the
-  host learns when the whole time passes. A central that leaves the ping unanswered for 40 s ends the link with an LL
-  response timeout, as any other procedure does. A key reply for a link that ended before the host answered returns
-  `Error::Gone` and has no effect on the next link.
+  procedure's next PDU, `LL_TERMINATE_IND`, or an `LL_REJECT_IND`, `LL_REJECT_EXT_IND` or `LL_UNKNOWN_RSP` that refuses
+  a procedure of ours still running (Core, Vol 6, Part B, 5.1.3), which ends that procedure as at any other time, and
+  nothing answers it: any other PDU, data or control, and one that names nothing of ours that runs, ends the link
+  unanswered, with Connection Terminated due to MIC Failure (0x3D), as in Zephyr. A host without a key rejects a first
+  start (`LL_REJECT_IND` with PIN or Key Missing, 0x06), and the link goes on unencrypted; after a pause the link layer
+  ends the link with `LL_TERMINATE_IND` and 0x06 instead (5.1.3.1), sent plain as the paused central reads it, and the
+  host learns of the end with that reason. An encrypted link has to carry a packet with a valid MIC at least every 30 s,
+  or as long as the host sets: after three quarters of that time without one, the link layer pings the central at the
+  next connection event it listens to anyway, so the ping breaks no run of skipped events; at the latest when twice the
+  longest run of events (the latency plus one) is left of the time, and at once for a time too short for that. It then
+  listens at every event until the response arrives, and the host learns when the whole time passes. A central that
+  leaves the ping unanswered for 40 s ends the link with an LL response timeout, as any other procedure does. A key
+  reply for a link that ended before the host answered returns `Error::Gone` and has no effect on the next link.
 - **Connection parameter requests from the host** run one at a time: `Link::request_params` returns
   `Error::Disallowed` until the previous one reported its `Event::ParamsUpdated`, and `Error::UnsupportedRemote` for a
   central without the connection parameters request procedure or one that answered it as unknown, for which the host

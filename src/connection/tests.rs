@@ -2157,7 +2157,7 @@ fn encryption_waits_without_rng_work_and_builds_the_prefetched_response() {
     link.handle_control(&request, false);
     assert!(matches!(link.encryption.phase, Phase::AwaitingEntropy(_)));
     for _ in 0_i32..5_i32 {
-        link.drive_encryption(&shared, &prefetch);
+        link.drive_encryption(At(0), &shared, &prefetch);
         assert!(link.queue.is_empty());
         assert_eq!(link.abort, None);
     }
@@ -2165,7 +2165,7 @@ fn encryption_waits_without_rng_work_and_builds_the_prefetched_response() {
     assert_eq!(link.receive(Llid::Continuation.bits(), 0, true, 200, &shared), Some(true));
     let mut worker = pin!(prefetch.run_with(async |bytes: &mut [u8]| bytes.fill(0x22)));
     assert!(worker.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
-    link.drive_encryption(&shared, &prefetch);
+    link.drive_encryption(At(0), &shared, &prefetch);
     assert!(
         matches!(link.encryption.phase, Phase::AwaitingKey(lookup, _) if lookup == KeyLookup { ediv: [0x11; 2], rand: [0x11; 8] })
     );
@@ -2194,10 +2194,10 @@ fn the_key_request_follows_a_retained_link_start() {
     let lookup = KeyLookup { ediv: [3; 2], rand: [4; 8] };
     link.encryption.phase = Phase::AwaitingKey(lookup, false);
     // Still full: neither goes out yet.
-    link.drive_encryption(&shared, &prefetch);
+    link.drive_encryption(At(0), &shared, &prefetch);
     assert!(link.encryption.phase == Phase::AwaitingKey(lookup, false));
     assert_eq!(queued(&shared), 6);
-    link.drive_encryption(&shared, &prefetch);
+    link.drive_encryption(At(0), &shared, &prefetch);
     assert_eq!(shared.take_event(), Some(Event::Connected(Epoch::for_test(1))));
     assert_eq!(shared.take_event(), Some(Event::LtkRequest { ediv: 0x0303, rand: [4; 8] }));
     assert!(link.encryption.phase == Phase::AwaitingKey(lookup, true));
@@ -2224,7 +2224,7 @@ fn encryption_refresh_consumes_a_different_prefetched_block() {
     request[0] = OP_ENC_REQ;
     assert!(worker.as_mut().poll(&mut context).is_pending());
     link.handle_control(&request, false);
-    link.drive_encryption(&shared, &prefetch);
+    link.drive_encryption(At(0), &shared, &prefetch);
     assert_eq!(&assert_some!(link.queue.front()).data[1..13], &[1; 12]);
     assert!(worker.as_mut().poll(&mut context).is_pending());
     // Model the encrypted link after its pause handshake completed.
@@ -2232,7 +2232,7 @@ fn encryption_refresh_consumes_a_different_prefetched_block() {
     link.queue.clear();
     link.handle_control(&request, false);
     assert!(link.encryption.procedure == Procedure::Refresh);
-    link.drive_encryption(&shared, &prefetch);
+    link.drive_encryption(At(0), &shared, &prefetch);
     assert_eq!(&assert_some!(link.queue.front()).data[1..13], &[2; 12]);
     assert_eq!(&link.encryption.iv[4..], &[2; 4]);
     assert!(prefetch.take().is_none());
@@ -2252,6 +2252,54 @@ fn entropy_wait_preserves_response_deadline_and_accepts_termination() {
     link.handle_control(&[OP_TERMINATE_IND, 0x13], false);
     assert!(matches!(link.ended(At(101)), Some(Ended::Terminated(0x13))));
     assert!(link.queue.is_empty());
+}
+
+/// A key refresh the host has no key for ends the link by the ACL
+/// Termination procedure with PIN or Key Missing (Core, Vol 6, Part B,
+/// 5.1.3.1): the termination goes out plain on the paused link, once, and
+/// the host learns of it by its error code.
+#[test]
+fn a_key_refresh_without_a_key_ends_the_link_with_its_termination() {
+    let lookup = KeyLookup { ediv: [0x34, 0x12], rand: [3; 8] };
+    for acknowledged in [false, true] {
+        let shared = Shared::with_all_events();
+        shared.set_connected(true);
+        let prefetch = Prefetch::new();
+        let mut link = connection();
+        link.establishment_deadline = None;
+        assert!(link.notifications[0].is_none());
+        link.encryption.procedure = Procedure::Refresh;
+        link.encryption.phase = Phase::AwaitingKey(lookup, false);
+        link.drive_host(At(10), &shared, &prefetch);
+        assert_eq!(shared.take_event(), Some(Event::LtkRequest { ediv: 0x1234, rand: [3; 8] }));
+        assert_eq!(Link::new(&shared).ltk_reply(Epoch::for_test(1), None), Ok(()));
+        link.drive_host(At(20), &shared, &prefetch);
+        // Not a silent end: the link stays paused, and the termination
+        // waits for the central.
+        assert_eq!(link.abort, None);
+        assert!(link.encryption.phase == Phase::AwaitingKey(lookup, true));
+        assert!(link.terminate == Some((ERROR_KEY_MISSING, Termination::Queued)));
+        assert!(link.ended(At(30)).is_none());
+        // A disconnection the host asks for now changes nothing.
+        assert_eq!(Link::new(&shared).disconnect(Epoch::for_test(1), 0x13), Ok(()));
+        link.drive_host(At(30), &shared, &prefetch);
+        assert!(link.terminate == Some((ERROR_KEY_MISSING, Termination::Queued)));
+        assert_eq!(send_queue(&mut link, &shared), vec![(OP_TERMINATE_IND, false)]);
+        assert_eq!(link.current().plain.0.get(DATA_HEADER_LEN.strict_add(1)), Some(&ERROR_KEY_MISSING));
+        assert!(link.tx_kind == TxKind::Terminate);
+        assert_eq!(queued(&shared), 0);
+        // Acknowledged or not, the host learns of it by its error code, not
+        // as terminated by the local host.
+        let deadline = assert_some!(link.terminate_deadline);
+        let end = if acknowledged {
+            link.acknowledge(NESN, &shared);
+            At(40)
+        } else {
+            assert!(link.ended(deadline.before(Micros(1))).is_none());
+            deadline
+        };
+        assert!(matches!(link.ended(end), Some(Ended::Error(ERROR_KEY_MISSING))));
+    }
 }
 
 #[test]
