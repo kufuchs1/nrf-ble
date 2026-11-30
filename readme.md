@@ -399,8 +399,10 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   armed, as in Zephyr, instead of at radio READY.
 - **LE 2M PHY** (nRF52 chips only) when the central supports it, which halves the airtime of every packet: the link
   layer asks for it once the link is encrypted and answers the central's own request. Both directions use the same PHY,
-  as the radio switches PHYs only while it is disabled. With the feature `coded-phy` on the nRF52833, also LE Coded
-  (see [LE Coded](#le-coded)).
+  as the radio switches PHYs only while it is disabled. At the update's instant the anchor, the central's access address
+  event, moves by the 16 µs that event comes earlier after the packet's start on LE 2M than on LE 1M, so that the next
+  window opens where the central's packet starts. With the feature `coded-phy` on the nRF52833, also LE Coded (see
+  [LE Coded](#le-coded)).
 - **Features and parameters:** once the link is encrypted it asks for the central's features; a connection parameter
   request from the host goes out with the connection parameters request procedure if the central supports it, on an
   encrypted link or not.
@@ -751,15 +753,15 @@ the specification's, not measured with this crate.
 - **Timing:** from Zephyr's `radio_nrf52833.h` (commit 02f236e1): 42.3 µs from TXEN to the first bit on LE Coded, a
   receive chain of 29.6 µs with S=8 and 24.6 µs with S=2 (the header's comment says 19.6), the receiver ready after
   40.3 µs as on LE 1M; the access address event 376 µs after the packet's start (Zephyr's `addr_us_get`). The anchor
-  moves by 336 µs when the receive PHY changes between LE Coded and the others, and the listen for the central's first
-  packet of an event lasts 21 µs longer after its latest access address than on LE 1M, for the longer receive chain
-  (Zephyr's `lll_peripheral.c` adds the receive chain to that timeout). The answer within the interframe space
-  is started by TIMER0, 78 µs after the END of a packet sent with S=8 and 83 µs after one with S=2, once the radio's
-  RATEBOOST event told the coding, as for different PHYs per direction; a connection event on LE Coded carries one
-  exchange. Zephyr's software switch instead arms a second compare for S=2 and cancels the first on RATEBOOST, which
-  takes more PPI channels and groups; this crate leaves that out. The end of a packet is the radio's END event, as in
-  Zephyr's HAL on this chip without direction finding, which calls PHYEND without a constant tone extension "generated
-  in the same instant as EVENTS_END"; PHYEND is not used.
+  moves by the difference of the access address events when the receive PHY changes, 336 µs between LE Coded and LE 1M,
+  and the listen for the central's first packet of an event lasts 21 µs longer after its latest access address than on
+  LE 1M, for the longer receive chain (Zephyr's `lll_peripheral.c` adds the receive chain to that timeout). The answer
+  within the interframe space is started by TIMER0, 78 µs after the END of a packet sent with S=8 and 83 µs after one
+  with S=2, once the radio's RATEBOOST event told the coding, as for different PHYs per direction; a connection event on
+  LE Coded carries one exchange. Zephyr's software switch instead arms a second compare for S=2 and cancels the first on
+  RATEBOOST, which takes more PPI channels and groups; this crate leaves that out. The end of a packet is the radio's
+  END event, as in Zephyr's HAL on this chip without direction finding, which calls PHYEND without a constant tone
+  extension "generated in the same instant as EVENTS_END"; PHYEND is not used.
 - **Encryption:** the CCM decrypts at 125 kbit/s and PPI channel 18 routes the radio's RATEBOOST to the CCM's
   RATEOVERRIDE task, with `RATEOVERRIDE` at 500 kbit/s, as Zephyr does with its channel 14; the PDUs sealed ahead of
   their event are encrypted at 2 Mbit/s. `radio::Ppi::new` takes `PPI_CH18` as its fifth token, and

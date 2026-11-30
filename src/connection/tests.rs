@@ -1270,6 +1270,37 @@ fn a_phy_update_to_le_coded_moves_the_anchor_and_the_least_time() {
     }
 }
 
+/// At the instant of a change between LE 1M and LE 2M the anchor moves by
+/// the 16 us the access address event comes earlier after the packet's
+/// start on LE 2M, in every build, so that the next window still opens
+/// where the central's packet starts. The nRF51 has no LE 2M.
+#[cfg(feature = "_nrf52")]
+#[test]
+fn a_phy_update_between_le_1m_and_le_2m_moves_the_anchor() {
+    let shared = Shared::with_all_events();
+    let mut link = connection();
+    link.establishment_deadline = None;
+    link.expect = Expect::Anchor;
+    link.anchor = At(10_000);
+    link.handle_control(&[OP_PHY_UPDATE_IND, 2, 2, 10, 0], false);
+    assert_eq!(link.abort, None);
+    link.counter = 10;
+    let before = link.window();
+    link.apply_instants(&shared);
+    assert!(link.phy == Phy::M2);
+    assert_eq!(link.anchor, At(9_984));
+    // The receiver is ready where it was on LE 1M: the radio starts later by
+    // as much as it ramps up faster on LE 2M, and no later.
+    let after = link.window();
+    assert_eq!(after.enable, before.enable.after(ramp_up(Phy::M1)).before(ramp_up(Phy::M2)));
+    // Back to LE 1M, the anchor returns.
+    link.handle_control(&[OP_PHY_UPDATE_IND, 1, 1, 20, 0], false);
+    link.counter = 20;
+    link.apply_instants(&shared);
+    assert!(link.phy == Phy::M1);
+    assert_eq!(link.anchor, At(10_000));
+}
+
 /// A central that keeps the transmit PHY on LE Coded keeps this side's
 /// coding.
 #[cfg(feature = "coded-phy")]
