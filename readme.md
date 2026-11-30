@@ -371,11 +371,11 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
 - **Link end:** a link whose central sends nothing in its first six connection intervals ends with Connection Failed to
   be Established (0x3E) once the sixth transmit window (event 5) passed unheard, as Zephyr counts them down; no window
   opens at the deadline itself. A window skipped as the crystal ran too late for it counts among the six, and the next
-  one lies an interval later, as after a window missed. The supervision timeout runs from the central's first packet on, also where it is
-  shorter than those six intervals (Core, Vol 6, Part B, 4.5.2), and starts again at the instant of a connection update,
-  with the new timeout, as in Zephyr. The host reads every packet the link acknowledged before it gets
-  `Event::Disconnected`; requests of the host for a link that ended cannot reach the next one, and every link starts
-  with the default authenticated payload timeout.
+  one lies an interval later, as after a window missed. The supervision timeout runs from the central's first packet on,
+  also where it is shorter than those six intervals (Core, Vol 6, Part B, 4.5.2), and starts again at the instant of a
+  connection update, with the new timeout, as in Zephyr. The host reads every packet the link acknowledged before it
+  gets `Event::Disconnected`; requests of the host for a link that ended cannot reach the next one, and every link
+  starts with the default authenticated payload timeout.
 - **RSSI:** `Link::rssi` gives the averaged signal strength of the central's packets. The sample of a packet whose
   answer was in place only after the radio started sending it is left out, as our own packet may have measured it.
 - **Keys:** keys the host gave, and the keys of a link, are overwritten once they are no longer needed, where the
@@ -799,18 +799,19 @@ the specification's, not measured with this crate.
   RATEOVERRIDE task, with `RATEOVERRIDE` at 500 kbit/s, as Zephyr does with its channel 14; the PDUs sealed ahead of
   their event are encrypted at 2 Mbit/s. `radio::Ppi::new` takes `PPI_CH18` as its fifth token, and
   `nrf_ble::PPI_CHANNELS` holds channel 18.
-- **Data length:** on LE Coded each direction's effective time is at least 2704 µs, 27 octets with a MIC with S=8
-  (Core, Vol 6, Part B, 4.5.10); a link that starts on LE Coded starts with these times and reports no
-  `Event::DataLength` for them, as Zephyr's `ull_dle_init`. The link layer announces the time of its longest reception with S=8, and with
-  `data-length` `link::LENGTH_MAX` allows 17040 µs, 251 octets with S=8. On LE 1M and LE 2M the effective time has
-  only the least of 328 µs, as in 4.5.10 and in Zephyr: with a central that announces 17040 µs it is 17040 µs, more
-  than the 2120 µs that 251 octets take there, and the octets bound the packets. From an `LL_PHY_RSP` or `LL_PHY_REQ`
-  of ours that offers LE Coded to a central that receives it, or an `LL_PHY_UPDATE_IND` that names it for our side,
-  until the instant, the PDUs this side prepares also fit its effective time on LE Coded with this side's coding, at
-  the least time 27 octets with a MIC with S=8 and 136 with S=2, as one unacknowledged at the instant goes out again
-  there (Zephyr restricts the time likewise in `pu_select_phy_timing_restrict`). With S=2 LE Coded's least time takes
-  more than LE 1M in an effective time below about 1200 µs, so a procedure that offers both holds the PDUs to each. A PDU already on the air when the procedure starts keeps its length; one that
-  is still unacknowledged at the instant can then outlast the effective time there.
+- **Data length:** on LE Coded each direction's effective time is at least 2704 µs, 27 octets with a MIC with S=8 (Core,
+  Vol 6, Part B, 4.5.10); a link that starts on LE Coded starts with these times and reports no `Event::DataLength` for
+  them, as Zephyr's `ull_dle_init`. The link layer announces the time of its longest reception with S=8, and with
+  `data-length` `link::LENGTH_MAX` allows 17040 µs, 251 octets with S=8. On LE 1M and LE 2M the effective time has only
+  the least of 328 µs, as in 4.5.10 and in Zephyr: with a central that announces 17040 µs it is 17040 µs, more than the
+  2120 µs that 251 octets take there, and the octets bound the packets. From an `LL_PHY_RSP` or `LL_PHY_REQ` of ours
+  that offers LE Coded to a central that receives it, or an `LL_PHY_UPDATE_IND` that names it for our side, until the
+  instant, the PDUs this side prepares also fit its effective time on LE Coded with this side's coding, at the least
+  time 27 octets with a MIC with S=8 and 136 with S=2, as one unacknowledged at the instant goes out again there (Zephyr
+  restricts the time likewise in `pu_select_phy_timing_restrict`). With S=2 LE Coded's least time takes more than LE 1M
+  in an effective time below about 1200 µs, so a procedure that offers both holds the PDUs to each. A PDU already on the
+  air when the procedure starts keeps its length; one that is still unacknowledged at the instant can then outlast the
+  effective time there.
 - **Power control:** one control per PHY of the power control procedures, LE Coded with S=8 and with S=2 being PHYs 3
   and 4. Its targets are those of LE 1M; LE Coded's better sensitivity is not taken into account.
 - **Extended advertising** (with `extended-advertising`): `AdvParams::primary_phy` and `Advertising::with_primary_phy`
