@@ -90,8 +90,10 @@
 //! is a new central each time, and backs off as one central does, to about
 //! one try a minute after seven failures. A full table gives the entry whose
 //! interval ended first to the next central that fails, and a central that
-//! enters it under that pressure starts at the interval of the others. The
-//! table and that interval take 80 octets.
+//! enters it under that pressure starts at the interval of the others, or one
+//! doubling above that of the entry it takes while that entry is still held,
+//! so a new address never restarts a back-off. The table and that interval
+//! take 80 octets.
 //!
 //! Only a pairing that showed our public key used up a key pair, two P-256
 //! multiplications with its refill, or could tell a central guessing a

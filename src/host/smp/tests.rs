@@ -1951,3 +1951,52 @@ fn the_waiting_intervals_take_80_octets() {
     assert_eq!(size_of::<Attempts>(), 16_usize.strict_mul(OFFENDERS).strict_add(16));
     assert_eq!(size_of::<Attempts>(), 80);
 }
+
+/// The attempts a central gets in `minutes`, trying once a second with the
+/// first of its last `kept` addresses whose request is taken, and a new
+/// address when none is and `spacing` seconds have passed since its last new
+/// one.
+fn paced_attempts_in(minutes: u64, spacing: u64, kept: u64) -> u64 {
+    let mut attempts = Attempts::new();
+    let peer = |n: u64| {
+        let octets = n.to_le_bytes();
+        Peer::new([octets[0], octets[1], 0, 0, 0, 0x40], true)
+    };
+    let (mut taken, mut used, mut last_new) = (0_u64, 0_u64, None::<u64>);
+    for second in 0..minutes.strict_mul(60) {
+        let now = at(second.strict_mul(1_000));
+        let known = (used.saturating_sub(kept)..used).map(peer).find(|&old| attempts.admits(old, now));
+        let fresh = || last_new.is_none_or(|last| second.strict_sub(last) >= spacing);
+        let chosen = match known {
+            Some(old) => old,
+            None if fresh() => {
+                last_new = Some(second);
+                used = used.strict_add(1);
+                peer(used.strict_sub(1))
+            },
+            None => continue,
+        };
+        if attempts.admits(chosen, now) {
+            attempts.failed(chosen, now);
+            taken = taken.strict_add(1);
+        }
+    }
+    taken
+}
+
+/// A central that brings in a new address about once a minute, as the
+/// interval of the centrals not in the table decays, and reuses every
+/// address the table admits, still gets about one attempt a minute for each
+/// entry and one for the others: the entry the new address takes keeps the
+/// interval it had backed off to.
+#[test]
+fn a_new_address_a_minute_gains_no_attempts_from_the_entry_it_takes() {
+    let entries = u64::try_from(OFFENDERS).unwrap_or(u64::MAX);
+    let bound = entries.strict_add(1).strict_mul(60).strict_add(entries.strict_mul(6));
+    for kept in [entries, entries.strict_add(1), 64] {
+        for spacing in [1, 10, 30, 55, 58, 60, 61, 62, 63, 65, 70, 90, 120] {
+            let hour = paced_attempts_in(60, spacing, kept);
+            assert!(hour <= bound, "a new address every {spacing} s, {kept} kept: {hour} > {bound}");
+        }
+    }
+}

@@ -26,7 +26,11 @@
 //!   not shorter: under that pressure a new entry backs off at once.
 //! - When the table is full, a failure of a central not in it takes the entry
 //!   whose interval ended first. That central is then one of the others again,
-//!   and its next attempt waits for their interval.
+//!   and its next attempt waits for their interval. An entry taken while it is
+//!   still held keeps its back-off: the new central starts one doubling above
+//!   it, as the central it held would have, so a central that brings in a new
+//!   address each time the interval of the others has decayed, and reuses the
+//!   addresses the table admits, gains no attempt by it.
 //!
 //! So a central that keeps failing waits up to a minute between attempts
 //! while every other central pairs, and the P-256 work of all failed
@@ -92,7 +96,8 @@ impl Attempts {
     /// Takes a failed pairing of `peer` at `now`: its interval doubles,
     /// after the decay of the quiet time before. A central not in the table
     /// counts in the interval of the others and takes a free entry, or the
-    /// one whose interval ended first, at the level of the others.
+    /// one whose interval ended first, at the level of the others or one
+    /// above that entry's, whichever is higher.
     pub fn failed(&mut self, peer: Peer, now: Instant) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.holds(peer, now)) {
             let level = decayed(entry.level, entry.until, now).saturating_add(1).min(LEVEL_MAX);
@@ -103,12 +108,17 @@ impl Attempts {
             decayed(self.others, self.others_until, now).saturating_add(1).min(LEVEL_MAX.saturating_add(FREE));
         let waits = self.others.saturating_sub(FREE);
         self.others_until = interval_end(waits, now);
-        let level = waits.max(1);
         let oldest = self.entries.iter_mut().min_by_key(|entry| {
             // A free entry first, then the one whose interval ended first.
             (decayed(entry.level, entry.until, now) != 0, entry.until)
         });
         if let Some(entry) = oldest {
+            // An entry still held keeps its back-off: the failure counts as
+            // one more of the central it held, so that a new address cannot
+            // start a fresh one in its place.
+            let held = decayed(entry.level, entry.until, now);
+            let taken = if held == 0 { 0 } else { held.saturating_add(1).min(LEVEL_MAX) };
+            let level = waits.max(taken).max(1);
             *entry = Entry { level, peer, until: interval_end(level, now) };
         }
     }
