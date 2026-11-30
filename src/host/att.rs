@@ -105,13 +105,27 @@
 //! declarations or one over the whole range 0x0001 to 0xFFFF, as `BlueZ`
 //! reads the Database Hash with. Its Write Commands are ignored. Discovery by
 //! group, Find Information, Find By Type Value, Exchange MTU and Execute
-//! Write are served. Such a client becomes
-//! change-aware, and its request is served, once it read the Database Hash
-//! on the link, or once the fixed channel answered it with the error while no
-//! enhanced bearer was open, and then sends another such request: as Zephyr's
-//! `bt_gatt_change_aware`, which counts the error only on the fixed channel
-//! alone.
+//! Write are served.
+//!
+//! The error goes out once on each bearer (Core specification, volume 3,
+//! part G, section 2.5.2.1), as Zephyr's `ATT_OUT_OF_SYNC_SENT` of each
+//! channel counts it. The client becomes change-aware, and its request is
+//! served, at its next such request once it read the Database Hash on the
+//! link, or, while the fixed channel is its only bearer, once the fixed
+//! channel answered it with the error: as Zephyr's `bt_gatt_change_aware`,
+//! which counts the error only on the fixed channel alone. While an enhanced
+//! bearer is open, only the Database Hash makes it change-aware, and a further
+//! such request on a bearer that already gave the error is served while the
+//! client stays change-unaware. Zephyr answers that request with nothing at
+//! all, which leaves the client's transaction to its 30 s timeout and the
+//! bearer unusable after it (volume 3, part F, section 3.3.3); a bearer
+//! carries one request at a time, so the request came after the client got
+//! the error on it, which told it to use no cached handle until it
+//! discovered again. A bearer that closes forgets its error, and one opened
+//! in its place gets the error once again, as a new channel of Zephyr's.
 
+#[cfg(feature = "eatt")]
+use crate::host::ecfc::BearerId;
 use crate::host::gatt::{
     AttError,
     Attr,
@@ -279,13 +293,27 @@ pub enum Bearer {
     /// [`ATT_MAX`]. It serves no Exchange MTU.
     #[cfg(feature = "eatt")]
     Enhanced {
+        /// Which bearer it is.
+        bearer: BearerId,
         /// The ATT MTU.
-        mtu: usize,
+        mtu:    usize,
     },
     /// The fixed channel of the attribute protocol, CID 0x0004, whose
     /// ATT MTU is [`MTU`] until an Exchange MTU raises it, with the feature
     /// `att-mtu`.
     Fixed,
+}
+
+impl Bearer {
+    /// The bearer's bit in the set of bearers that gave Database Out Of Sync:
+    /// bit 0 the fixed channel, bit `1 + i` enhanced bearer `i`.
+    const fn bit(self) -> u8 {
+        match self {
+            #[cfg(feature = "eatt")]
+            Self::Enhanced { bearer, mtu: _ } => 2_u8.unbounded_shl(bearer.index().saturating_cast::<u32>()),
+            Self::Fixed => 1,
+        }
+    }
 }
 
 /// The values of Prepare Write Requests that wait for the Execute Write
@@ -308,16 +336,17 @@ struct Prepared {
 /// ([`Server::change_aware`]).
 #[derive(Clone, Copy, Debug)]
 struct Caching {
-    /// Whether an enhanced bearer is open besides the fixed channel
-    /// ([`Server::set_enhanced_open`]): Database Out Of Sync on the fixed
-    /// channel then makes the client change-aware no more. Never without
-    /// the feature `eatt`.
-    enhanced_open: bool,
+    /// The enhanced bearers open besides the fixed channel, bit `i` for
+    /// bearer `i` ([`Server::set_enhanced_open`]): while one is, Database Out
+    /// Of Sync on the fixed channel makes the client change-aware no more.
+    /// None without the feature `eatt`.
+    enhanced:    u8,
     /// Whether the client read the Database Hash on this link.
-    hash_read:     bool,
-    /// Whether the fixed channel answered a request with Database Out Of
-    /// Sync since the client was last change-aware.
-    out_of_sync:   bool,
+    hash_read:   bool,
+    /// The bearers that answered a request with Database Out Of Sync since
+    /// the client was last change-aware ([`Bearer::bit`]): bit 0 the fixed
+    /// channel, bit `1 + i` enhanced bearer `i`.
+    out_of_sync: u8,
 }
 
 /// The attribute server of one link: the table and the link's client
@@ -430,7 +459,7 @@ impl Server {
     #[inline]
     pub const fn confirm_service_changed(&mut self) -> bool {
         #[cfg(feature = "eatt")]
-        if self.client_features & ROBUST_CACHING != 0 && self.caching.enhanced_open {
+        if self.client_features & ROBUST_CACHING != 0 && self.caching.enhanced != 0 {
             return false;
         }
         self.set_aware();
@@ -550,7 +579,7 @@ impl Server {
             #[cfg(not(feature = "att-mtu"))]
             Bearer::Fixed => MTU,
             #[cfg(feature = "eatt")]
-            Bearer::Enhanced { mtu } => mtu.clamp(MTU, ATT_MAX),
+            Bearer::Enhanced { bearer: _, mtu } => mtu.clamp(MTU, ATT_MAX),
         };
         let out = slot.get_mut(..mtu)?;
         let (&opcode, params) = pdu.split_first()?;
@@ -613,7 +642,7 @@ impl Server {
             aware: true,
             client_features: 0,
             db,
-            caching: Caching { enhanced_open: false, hash_read: false, out_of_sync: false },
+            caching: Caching { enhanced: 0, hash_read: false, out_of_sync: 0 },
             #[cfg(feature = "att-mtu")]
             mtu: MTU.saturating_cast(),
             #[cfg(feature = "eatt")]
@@ -692,7 +721,10 @@ impl Server {
     /// change-aware instead, and is served, once it read the Database Hash
     /// before, or once the fixed channel, its only bearer, answered one with
     /// the error (Core specification, volume 3, part G, section 2.5.2.1).
-    fn out_of_sync_gate(&mut self, bearer: Bearer, opcode: u8, params: &[u8]) -> bool {
+    /// Each bearer gives the error once; a later such request on it is
+    /// served, and leaves the client change-unaware (see the module
+    /// documentation).
+    const fn out_of_sync_gate(&mut self, bearer: Bearer, opcode: u8, params: &[u8]) -> bool {
         if self.aware || self.client_features & ROBUST_CACHING == 0 || params.len() < 2 {
             return false;
         }
@@ -713,17 +745,20 @@ impl Server {
         if !gated {
             return false;
         }
-        let is_request = opcode & COMMAND_FLAG == 0;
+        if opcode & COMMAND_FLAG != 0 {
+            // A change-unaware client's command is ignored.
+            return true;
+        }
         let caching = self.caching;
-        if is_request
-            && (caching.hash_read || (bearer == Bearer::Fixed && caching.out_of_sync && !caching.enhanced_open))
-        {
+        if caching.hash_read || (caching.enhanced == 0 && caching.out_of_sync & Bearer::Fixed.bit() != 0) {
             self.set_aware();
             return false;
         }
-        if is_request && bearer == Bearer::Fixed {
-            self.caching.out_of_sync = true;
+        if caching.out_of_sync & bearer.bit() != 0 {
+            // The bearer gave the error already.
+            return false;
         }
+        self.caching.out_of_sync |= bearer.bit();
         true
     }
 
@@ -963,7 +998,8 @@ impl Server {
     /// anew.
     const fn set_aware(&mut self) {
         self.aware = true;
-        self.caching.out_of_sync = false;
+        self.caching.hash_read = false;
+        self.caching.out_of_sync = 0;
     }
 
     /// Notes that the client is change-aware: a pairing on the link made a
@@ -977,13 +1013,23 @@ impl Server {
     #[inline]
     pub const fn set_change_unaware(&mut self) { self.aware = false; }
 
-    /// Notes whether an enhanced bearer is open besides the fixed channel:
-    /// while one is, Database Out Of Sync on the fixed channel and a further
-    /// request make the client change-aware no more, as Zephyr's
-    /// `bt_gatt_change_aware` counts that only on the fixed channel alone.
+    /// Notes whether the enhanced bearer `bearer` is open besides the fixed
+    /// channel: while one is, Database Out Of Sync on the fixed channel and a
+    /// further request make the client change-aware no more, as Zephyr's
+    /// `bt_gatt_change_aware` counts that only on the fixed channel alone. A
+    /// bearer that is not open forgets that it gave the error, so one opened
+    /// in its place gives it once again.
     #[cfg(feature = "eatt")]
     #[inline]
-    pub const fn set_enhanced_open(&mut self, open: bool) { self.caching.enhanced_open = open; }
+    pub const fn set_enhanced_open(&mut self, bearer: BearerId, open: bool) {
+        let bit = 1_u8.unbounded_shl(bearer.index().saturating_cast::<u32>());
+        if open {
+            self.caching.enhanced |= bit;
+        } else {
+            self.caching.enhanced &= !bit;
+            self.caching.out_of_sync &= !Bearer::Enhanced { bearer, mtu: MTU }.bit();
+        }
+    }
 
     /// The link's client characteristic configuration.
     #[inline]

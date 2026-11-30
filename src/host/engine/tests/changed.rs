@@ -285,6 +285,45 @@ fn the_confirmation_leaves_a_robust_caching_client_with_a_bearer_open_change_una
     assert!(assert_some!(sim.engine.bond()).layout_known(&DB));
 }
 
+/// With an enhanced bearer open, the fixed channel and the bearer each
+/// answer a change-unaware client with Robust Caching Database Out Of Sync
+/// once and serve its next requests, and the client stays change-unaware,
+/// its bond's layout unchanged, until it reads the Database Hash.
+#[cfg(feature = "eatt")]
+#[test]
+fn with_a_bearer_open_each_bearer_gives_the_error_once_and_the_hash_ends_it() {
+    use super::sim::{Kernel, On, Sim};
+    let mut sim = Sim::reconnect(Engine::new(&DB, example::CONFIG), bond(false, 0x03, true), Kernel::linux());
+    sim.encrypt();
+    sim.kernel.connect_eatt(2);
+    sim.pump();
+    let bearers = sim.kernel.bearers();
+    let bearer = *assert_some!(bearers.first());
+    let [handle0, handle1] = BATTERY.handle().to_le_bytes();
+    let refused = vec![0x01, 0x0A, handle0, handle1, 0x12];
+    let mut answers = Vec::new();
+    for on in [On::Fixed, On::Fixed, On::Chan(bearer), On::Chan(bearer)] {
+        sim.kernel.request_on(on, &read_battery());
+        sim.pump();
+        let answer = assert_some!(sim.kernel.responses.last());
+        answers.push((answer.0, answer.2.clone()));
+    }
+    assert_eq!(answers, [
+        (On::Fixed, refused.clone()),
+        (On::Fixed, vec![0x0B, 90]),
+        (On::Chan(bearer), refused),
+        (On::Chan(bearer), vec![0x0B, 90])
+    ]);
+    assert!(!assert_some!(sim.engine.bond()).layout_known(&DB));
+    sim.kernel.request_on(On::Chan(bearer), &[0x08, 0x01, 0x00, 0xFF, 0xFF, 0x2A, 0x2B]);
+    sim.pump();
+    sim.kernel.request_on(On::Fixed, &read_battery());
+    sim.pump();
+    let served = assert_some!(sim.kernel.responses.last());
+    assert_eq!((served.0, served.2.clone()), (On::Fixed, vec![0x0B, 90]));
+    assert!(assert_some!(sim.engine.bond()).layout_known(&DB));
+}
+
 /// Without an enhanced bearer the confirmation makes a client with Robust
 /// Caching change-aware.
 #[test]

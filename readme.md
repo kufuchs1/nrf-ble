@@ -135,18 +135,22 @@ layout than the table's, the client is change-unaware:
   notified as before, as in Zephyr, since one that never enabled the indication would otherwise get none again.
 
 The client becomes change-aware when it confirms the indication, which counts for a client with Robust Caching only
-while no enhanced bearer is open, as in Zephyr, or, with Robust Caching, when it read the Database Hash or got the
-error on the fixed channel alone and then sends another request. The bond then records the table's
-layout and `ConnEvent::BondUpdated` hands it to the firmware to store. A bond made under a table without Service
+while no enhanced bearer is open, as in Zephyr, or, with Robust Caching, when it read the Database Hash or got the error
+on the fixed channel alone and then sends another request. Each bearer gives the error once, as the specification asks
+and Zephyr counts it for each channel; while an enhanced bearer is open, a later such request on a bearer that gave it
+is served and the client stays change-unaware until it read the hash. Zephyr answers that request with nothing, which
+leaves it to the 30 s transaction timeout; the bearer carries one request at a time, so it came after the client learned
+on that bearer that its cache is invalid. A bearer opened anew gives the error once again. The bond then records the
+table's layout and `ConnEvent::BondUpdated` hands it to the firmware to store. A bond made under a table without Service
 Changed is taken as change-unaware, its subscriptions moved to the places the new descriptor gives them
 (`Bond::for_table`). Its client never enabled the indication, which the table did not have, so the indication cannot
 tell it: only a client that reads the Database Hash on reconnection, as BlueZ does, finds the change and discovers
-again. A client that caches the table of a bonded device without reading the hash, as Windows and macOS may, keeps
-its old handles, and when adding Service Changed moved them, it has to pair again once. The indication tells any
-client that enabled it. The indication is an ATT transaction, which the client's confirmation is to complete within
-30 s (`ATT_TIMEOUT`); without one the transaction fails as in Zephyr: the fixed channel sends and takes no more ATT
-PDUs, the enhanced bearers serve on until the link ends with Remote User Terminated (0x13), and the client stays
-change-unaware, so the next link sends the indication again.
+again. A client that caches the table of a bonded device without reading the hash, as Windows and macOS may, keeps its
+old handles, and when adding Service Changed moved them, it has to pair again once. The indication tells any client that
+enabled it. The indication is an ATT transaction, which the client's confirmation is to complete within 30 s
+(`ATT_TIMEOUT`); without one the transaction fails as in Zephyr: the fixed channel sends and takes no more ATT PDUs, the
+enhanced bearers serve on until the link ends with Remote User Terminated (0x13), and the client stays change-unaware,
+so the next link sends the indication again.
 
 ## Optional features
 

@@ -216,26 +216,69 @@ fn without_robust_caching_a_change_unaware_client_is_served() {
     assert_eq!(server.notify(LEVEL, &[50], Sec::Encrypted, &mut out), Ok(4));
 }
 
+/// The answer to `request` on the enhanced bearer `bearer`.
+#[cfg(feature = "eatt")]
+fn on_bearer(server: &mut Server, bearer: BearerId, request: &[u8]) -> Option<Vec<u8>> {
+    let app = App::new();
+    let mut slot = [0; ATT_MAX];
+    let len = server.handle_on(Bearer::Enhanced { bearer, mtu: ATT_MAX }, request, Sec::Encrypted, &app, &mut slot)?;
+    slot.get(..len).map(<[u8]>::to_vec)
+}
+
+/// With an enhanced bearer open, each bearer gives Database Out Of Sync
+/// once and serves the requests after it, while the client stays
+/// change-unaware and gets no notification; only reading the Database Hash
+/// makes it change-aware, at its next request on any bearer.
 #[cfg(feature = "eatt")]
 #[test]
-fn with_enhanced_bearers_only_reading_the_hash_makes_the_client_change_aware() {
+fn with_enhanced_bearers_each_gives_the_error_once_and_only_the_hash_makes_the_client_change_aware() {
     let app = App::new();
     let mut server = change_unaware();
-    server.set_enhanced_open(true);
+    let bearer = BearerId::FIRST;
+    server.set_enhanced_open(bearer, true);
+    golden(&mut server, &app, &[0x12, LEVEL_CCC, 0x00, 0x01, 0x00], &error(0x12, LEVEL_CCC, 0x12));
     let read = [0x0A, LEVEL_CCC, 0x00];
-    assert!(out_of_sync(exchange(&mut server, &app, &read, Sec::Encrypted).as_deref()));
-    assert!(out_of_sync(exchange(&mut server, &app, &read, Sec::Encrypted).as_deref()));
-    let mut slot = [0; ATT_MAX];
-    let enhanced = Bearer::Enhanced { mtu: ATT_MAX };
-    assert!(out_of_sync(
-        server.handle_on(enhanced, &read, Sec::Encrypted, &app, &mut slot).and_then(|len| slot.get(..len))
-    ));
+    // The fixed channel gave the error: its next request is served, but
+    // with the bearer open it leaves the client change-unaware.
+    golden(&mut server, &app, &[0x12, LEVEL_CCC, 0x00, 0x01, 0x00], &[0x13]);
+    golden(&mut server, &app, &read, &[0x0B, 0x01, 0x00]);
     assert!(!server.change_aware());
-    let hash = exchange(&mut server, &app, &[0x08, 0x01, 0x00, 0xFF, 0xFF, 0x2A, 0x2B], Sec::Encrypted);
+    let mut out = [0_u8; MTU];
+    assert_eq!(server.notify(LEVEL, &[50], Sec::Encrypted, &mut out), Err(NotifyError::ChangeUnaware));
+    // The enhanced bearer gives the error once too, then serves.
+    assert!(out_of_sync(on_bearer(&mut server, bearer, &read).as_deref()));
+    assert_eq!(on_bearer(&mut server, bearer, &read).as_deref(), Some(&[0x0B, 0x01, 0x00][..]));
+    assert_eq!(on_bearer(&mut server, bearer, &read).as_deref(), Some(&[0x0B, 0x01, 0x00][..]));
+    assert!(!server.change_aware());
+    // The hash, and then a request on any bearer.
+    let hash = on_bearer(&mut server, bearer, &[0x08, 0x01, 0x00, 0xFF, 0xFF, 0x2A, 0x2B]);
     assert_eq!(hash, Some([&[0x09, 0x12, HASH, 0x00][..], &DB.hash()].concat()));
     assert!(!server.change_aware());
-    assert!(!out_of_sync(
-        server.handle_on(enhanced, &read, Sec::Encrypted, &app, &mut slot).and_then(|len| slot.get(..len))
-    ));
+    golden(&mut server, &app, &read, &[0x0B, 0x01, 0x00]);
+    assert!(server.change_aware());
+    assert_eq!(server.notify(LEVEL, &[50], Sec::Encrypted, &mut out), Ok(4));
+}
+
+/// An enhanced bearer that closes forgets its error, and one opened in its
+/// place gives it once again; once the last enhanced bearer is closed, the
+/// fixed channel's error and the next request make the client change-aware.
+#[cfg(feature = "eatt")]
+#[test]
+fn a_bearer_opened_anew_gives_the_error_again_and_the_fixed_channel_alone_ends_it() {
+    let app = App::new();
+    let mut server = change_unaware();
+    let bearer = BearerId::FIRST;
+    server.set_enhanced_open(bearer, true);
+    let read = [0x0A, LEVEL_CCC, 0x00];
+    assert!(out_of_sync(on_bearer(&mut server, bearer, &read).as_deref()));
+    assert!(!out_of_sync(on_bearer(&mut server, bearer, &read).as_deref()));
+    server.set_enhanced_open(bearer, false);
+    server.set_enhanced_open(bearer, true);
+    assert!(out_of_sync(on_bearer(&mut server, bearer, &read).as_deref()));
+    assert!(out_of_sync(exchange(&mut server, &app, &read, Sec::Encrypted).as_deref()));
+    golden(&mut server, &app, &read, &[0x0B, 0x00, 0x00]);
+    assert!(!server.change_aware());
+    server.set_enhanced_open(bearer, false);
+    golden(&mut server, &app, &read, &[0x0B, 0x00, 0x00]);
     assert!(server.change_aware());
 }

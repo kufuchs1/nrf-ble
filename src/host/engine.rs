@@ -736,7 +736,7 @@ impl Engine {
             // waiting for it, Service Changed's.
             confirmed.service_changed = Indication::Idle;
             #[cfg(feature = "eatt")]
-            self.att.set_enhanced_open(BearerId::all().any(|bearer| self.ecfc.is_open(bearer)));
+            self.note_bearers();
             if self.att.confirm_service_changed() {
                 self.learn_layout();
             }
@@ -755,13 +755,13 @@ impl Engine {
         #[cfg(not(feature = "passkey"))]
         let level = received;
         #[cfg(feature = "eatt")]
-        self.att.set_enhanced_open(BearerId::all().any(|bearer| self.ecfc.is_open(bearer)));
+        self.note_bearers();
         let mut out: [u8; ATT_MAX] = [0; ATT_MAX];
         let answer = match slot {
             #[cfg(feature = "eatt")]
             AttSlot::Eatt(bearer) => {
                 let Some(mtu) = self.ecfc.att_mtu(bearer) else { return };
-                self.att.handle_on(Bearer::Enhanced { mtu }, pdu, level, app, &mut out)
+                self.att.handle_on(Bearer::Enhanced { bearer, mtu }, pdu, level, app, &mut out)
             },
             AttSlot::Fixed => self.att.handle(pdu, level, app, &mut out),
         };
@@ -1445,6 +1445,16 @@ impl Engine {
         };
         self.sending = Some((source, segmenter));
         segmenter.fragment(payload.bytes.get(..payload.len)?)
+    }
+
+    /// Tells the ATT server which enhanced bearers are open, before it takes
+    /// a PDU: Robust Caching counts Database Out Of Sync on each bearer once,
+    /// and on the fixed channel only while it is the only bearer.
+    #[cfg(feature = "eatt")]
+    fn note_bearers(&mut self) {
+        for bearer in BearerId::all() {
+            self.att.set_enhanced_open(bearer, self.ecfc.is_open(bearer));
+        }
     }
 
     /// The notification of `data` for `characteristic` on the link `epoch`,
