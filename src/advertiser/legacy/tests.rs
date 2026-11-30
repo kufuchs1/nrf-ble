@@ -86,7 +86,7 @@ fn turnarounds_of_the_scan_response_armed_late_send_no_further_packet() {
     let late_answer = [(0, 0), (past_end, 0)];
     let mut request = Shortcuts::new(&late_answer);
     request.wait_end();
-    assert!(radio::turn_after_answer(&mut request, true));
+    assert!(radio::arm_after_answer(&mut request, Turnaround::Receive));
     request.wait_end();
     request.clear_end();
     assert!(!turn_to_scan_response(&mut request));

@@ -46,7 +46,7 @@ use crate::{
     maintenance,
     pdu::{ConnectInd, LLID_MASK, Llid, NESN, ParamCheck, SN, concat_into, field, used_channel_map, valid_channel_map},
     power_control::{DEFAULT_LEVEL, LEVELS_DBM, PowerControl},
-    radio::{PacketBuffer, Phy, Radio, TURNAROUND_IN_ANSWER, Turnaround},
+    radio::{self, PacketBuffer, Phy, Radio, Switching, TURNAROUND_IN_ANSWER, Turnaround},
 };
 use core::{iter, mem};
 use embassy_futures::select::{Either, select};
@@ -367,6 +367,12 @@ pub struct Stats {
     /// Answers without an acknowledgement in place only after the radio
     /// started sending: our PDU went out with its previous flags.
     pub late_noack:        u32,
+    /// Radio starts and turnarounds armed only once their time had passed,
+    /// by a CPU held up past them: the receiver's start at an event, which
+    /// is then missed ([`Self::missed`]), our answer, which is not sent
+    /// ([`Self::unsent`]), and the turnaround after our answer, armed only
+    /// once that answer had ended, which ends the event.
+    pub late_starts:       u32,
     /// Connection events without a packet from the central.
     pub missed:            u32,
     /// Longest preparation of the next PDU between events, copy and
@@ -412,7 +418,7 @@ impl Stats {
     #[inline]
     pub fn log_answers(&self, label: defmt::Str) {
         info!(
-            "{=istr}: {} retx ({} with ack), {} acked ({} data), {} late ({} on ack), {} unsent, answer max {} us (ack {} us), {} fallback, prepare max {} us, setup max {} us",
+            "{=istr}: {} retx ({} with ack), {} acked ({} data), {} late ({} on ack), {} unsent, {} late starts, answer max {} us (ack {} us), {} fallback, prepare max {} us, setup max {} us",
             label,
             self.retx,
             self.retx_with_ack,
@@ -421,6 +427,7 @@ impl Stats {
             self.late_ack.wrapping_add(self.late_noack),
             self.late_ack,
             self.unsent,
+            self.late_starts,
             self.answer_us_max,
             self.answer_ack_us_max,
             self.fallback,
@@ -1533,6 +1540,17 @@ impl Connection {
         self.flush_notifications(shared);
     }
 
+    /// Counts a radio start or turnaround armed only once its time had
+    /// passed ([`Stats::late_starts`]).
+    const fn count_late_start(&mut self) { self.stats.late_starts = self.stats.late_starts.wrapping_add(1); }
+
+    /// Counts an answer not sent as its start had passed once armed
+    /// ([`Stats::unsent`]), a late start too.
+    const fn count_unsent(&mut self) {
+        self.stats.unsent = self.stats.unsent.wrapping_add(1);
+        self.count_late_start();
+    }
+
     /// The slot of the PDU on the air until the central acknowledges it.
     const fn current(&self) -> &TxSlot { self.slot(self.cur) }
 
@@ -1887,12 +1905,7 @@ impl Connection {
         // its ready time.
         radio.clear_ready();
         let Some(ahead) = clock.receive_ahead(radio, enable) else {
-            clock.cancel_start();
-            radio.disable();
-            crypto::disarm();
-            // The key stream `arm_decryption` started ends too: it would run
-            // on into the next seal.
-            self.stop_decryption();
+            self.late_receiver_start(radio, clock);
             return None;
         };
         // What the setup since TIMER0's restart left of `SETUP_US`.
@@ -1952,7 +1965,7 @@ impl Connection {
             } else {
                 // The switch started the answer; the next turnaround follows
                 // its end. On the nRF51 the answer set it already.
-                let listen_on = if TURNAROUND_IN_ANSWER { more } else { radio.turn_after_answer(more) };
+                let listen_on = if TURNAROUND_IN_ANSWER { more } else { self.turn_after_answer(radio, more) };
                 // Our answer took its buffer when it started: the reception
                 // after it gets `rx` now, not once our answer ended. A CPU
                 // held up by the preparation below would otherwise leave the
@@ -1992,7 +2005,7 @@ impl Connection {
                 // heard but not taken, it ends the event as a packet not
                 // heard does, and the central sends it again.
                 self.reception.after_ours(self.phy, true);
-                self.stats.unsent = self.stats.unsent.wrapping_add(1);
+                self.count_unsent();
                 self.stop_listening(radio);
                 return Some(anchor);
             }
@@ -2634,6 +2647,21 @@ impl Connection {
         self.channel_update.is_some() || self.param_update.is_some() || self.phy_update.is_some()
     }
 
+    /// Gives up an event whose receiver's start had passed once it was armed
+    /// ([`Clock::receive_ahead`]), by a CPU held up past it: the event is
+    /// missed as one not heard, as Zephyr's `lll_preempt_calc` aborts an
+    /// event whose start passed, and counted as a late start. A start that
+    /// raced the check may have enabled the radio, which stops here.
+    fn late_receiver_start(&mut self, radio: &mut Radio<'_>, clock: &mut Clock<'_>) {
+        self.count_late_start();
+        clock.cancel_start();
+        radio.disable();
+        crypto::disarm();
+        // The key stream `arm_decryption` started ends too: it would run on
+        // into the next seal.
+        self.stop_decryption();
+    }
+
     /// Event to listen at after skipping from the current one: as many as
     /// the latency leaves.
     const fn listen_counter(&self) -> u16 { self.counter.wrapping_add(self.latency.saturating_sub(self.skipped)) }
@@ -3125,6 +3153,7 @@ impl Connection {
             end,
             events: self.stats.events,
             late_crystal: crystal.late.wrapping_sub(self.late_start),
+            late_starts: self.stats.late_starts,
             missed: self.stats.missed,
             received: self.stats.received,
             retransmissions: self.stats.retx,
@@ -3205,7 +3234,7 @@ impl Connection {
             self.drift.1.0
         );
         info!(
-            "10 s: {} retx ({} with ack), {} acked ({} data), {} late ({} on ack), {} unsent, answer max {} us (ack {} us), {} fallback, prepare max {} us",
+            "10 s: {} retx ({} with ack), {} acked ({} data), {} late ({} on ack), {} unsent, {} late starts, answer max {} us (ack {} us), {} fallback, prepare max {} us",
             self.stats.retx.wrapping_sub(last.retx),
             self.stats.retx_with_ack.wrapping_sub(last.retx_with_ack),
             self.stats.acked.wrapping_sub(last.acked),
@@ -3216,6 +3245,7 @@ impl Connection {
                 .wrapping_sub(last.late_ack.wrapping_add(last.late_noack)),
             self.stats.late_ack.wrapping_sub(last.late_ack),
             self.stats.unsent.wrapping_sub(last.unsent),
+            self.stats.late_starts.wrapping_sub(last.late_starts),
             self.peaks.answer.0,
             self.peaks.answer_ack.0,
             self.stats.fallback.wrapping_sub(last.fallback),
@@ -3305,8 +3335,11 @@ impl Connection {
         // Before our answer ends, also a late one: the radio's own
         // turnaround follows that END (see `switch_tifs`). One that ended
         // already stops the radio and the event.
-        let listen =
-            if TURNAROUND_IN_ANSWER { radio.turn_after_answer(decision.follow.more) } else { decision.follow.more };
+        let listen = if TURNAROUND_IN_ANSWER {
+            self.turn_after_answer(radio, decision.follow.more)
+        } else {
+            decision.follow.more
+        };
         // The signal strength before the check for a late answer: read
         // before our answer started sending, it is the central's packet's.
         // The access address of our own packet starts a measurement again
@@ -3848,6 +3881,23 @@ impl Connection {
         self.stop_decryption();
     }
 
+    /// Arms the turnaround after our answer once the switch started that
+    /// answer: the reception of the central's next packet if `more`, else
+    /// none. Returns whether the event goes on after the answer. One armed
+    /// only once our answer had ended stops the radio
+    /// ([`radio::arm_after_answer`]) and ends the event, as without more
+    /// data, and is counted in [`Stats::late_starts`].
+    fn turn_after_answer<Switch>(&mut self, radio: &mut Switch, more: bool) -> bool
+    where
+        Switch: Switching,
+    {
+        let in_time = radio::arm_after_answer(radio, if more { Turnaround::Receive } else { Turnaround::None });
+        if !in_time {
+            self.count_late_start();
+        }
+        in_time && more
+    }
+
     /// Longest payload this side may send now: the effective octets, and as
     /// many as fit the effective time on the transmit PHY with the MIC, and
     /// while a PHY procedure may move the transmissions to a slower PHY
@@ -3884,7 +3934,7 @@ impl Connection {
     #[cfg(feature = "_nrf52")]
     const fn unsent_answer(&mut self) {
         self.late_answer = true;
-        self.stats.unsent = self.stats.unsent.wrapping_add(1);
+        self.count_unsent();
     }
 
     /// Sleeps until an access address arrives or `deadline` passes, woken by

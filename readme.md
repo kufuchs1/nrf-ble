@@ -320,14 +320,15 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   separately, our own address on the air (the resolvable private address or the identity), the parameters and the
   central's clock accuracy: pairing uses the addresses on the air.
 - **Long term key:** `ltk_reply` takes the key least significant octet first, as the link layer uses it.
-- **Link counters:** `Link::counters` gives the link layer's counters of the current link as of its last 10 s report,
-  or of the last link with how it ended (`End`: supervision timeout, the central's or the host's termination, or an
-  error of the link layer, with the code), until the next link starts or a reset: connection events, skipped and
-  missed events, CRC errors, packets received, retransmissions, late crystal starts with the crystal's current lead,
+- **Link counters:** `Link::counters` gives the link layer's counters of the current link as of its last 10 s report, or
+  of the last link with how it ended (`End`: supervision timeout, the central's or the host's termination, or an error
+  of the link layer, with the code), until the next link starts or a reset: connection events, skipped and missed
+  events, CRC errors, packets received, retransmissions, late crystal starts with the crystal's current lead, late radio
+  starts (a receiver start, answer or turnaround armed only once its time had passed, each handled as that packet lost),
   and the largest anchor drift with the window widening it came with. The link layer copies them under the lock every
-  10 s, at the first connection event it listens at once that time passed (an interval after that event if a long run
-  of skipped events made it later), and when the link ends, from the counters of its statistics log, so a firmware can
-  keep them without a log.
+  10 s, at the first connection event it listens at once that time passed (an interval after that event if a long run of
+  skipped events made it later), and when the link ends, from the counters of its statistics log, so a firmware can keep
+  them without a log.
 
 ## What it does
 
@@ -878,18 +879,20 @@ nrf-pac's build script with "Multiple nrfxx Cargo features enabled", as both chi
   previous PDU with its previous flags (see [What it does](#what-it-does)). The answer takes about 400 to 600 cycles
   from the start of `Connection::respond` to the packet pointer, and about 100 more from the wake-up at the END
   (emulated on an nRF51 firmware's release build). The 10 s report and the end of each link log its counters: `R retx (A
-  with ack), K acked (D data), L late (La on ack), U unsent, answer max X us (ack Y us), F fallback, prepare max P us,
-  setup max S us`, where `late` counts answers in place only after the radio started sending, `unsent` the answers
-  not sent as their start had passed once armed, so that the central sends its packet again: on the nRF52 chips those
-  with different PHYs per direction whose start from TIMER0 had passed once they were in place, and on every chip
-  those to a packet within an event whose turnaround was armed only once that packet had ended, `answer max` the time
+  with ack), K acked (D data), L late (La on ack), U unsent, T late starts, answer max X us (ack Y us), F fallback,
+  prepare max P us, setup max S us`, where `late` counts answers in place only after the radio started sending, `unsent`
+  the answers not sent as their start had passed once armed, so that the central sends its packet again: on the nRF52
+  chips those with different PHYs per direction whose start from TIMER0 had passed once they were in place, and on every
+  chip those to a packet within an event whose turnaround was armed only once that packet had ended, `late starts` those
+  and every other radio start armed only once its time had passed: an event's receiver start, which misses the event,
+  and the turnaround after our answer armed only once that answer had ended, which ends the event, `answer max` the time
   from the END until the answer was in place, `retx with ack` the central's retransmissions that acknowledged ours,
   which also follow late answers without an acknowledgement (`late` less `on ack`), as those sent our PDU with its
-  previous flags, so that only a count beyond those points to an answer the central did not take, such as an echo of
-  its packet, `prepare max` the time preparing and sealing the next PDU takes between events, and `setup max` the
-  time from TIMER0's restart, 300 µs before the radio's start, until that start is programmed: a late crystal and the
-  radio's setup. The first eight events of a link log both headers of their first exchange, every control PDU of ours
-  logs when it is sent and acknowledged, and the radio's packet layout is logged once per link.
+  previous flags, so that only a count beyond those points to an answer the central did not take, such as an echo of its
+  packet, `prepare max` the time preparing and sealing the next PDU takes between events, and `setup max` the time from
+  TIMER0's restart, 300 µs before the radio's start, until that start is programmed: a late crystal and the radio's
+  setup. The first eight events of a link log both headers of their first exchange, every control PDU of ours logs when
+  it is sent and acknowledged, and the radio's packet layout is logged once per link.
   On the nRF51 the answer sets the turnaround after it at once, as the radio's own turnaround follows the END of our
   answer, about 230 µs after the central's for an empty PDU, also when the answer is late.
   The advertiser points the radio at the scan response once a request's access address came and stops at once for

@@ -14,6 +14,7 @@ use crate::{
     channel::Hopping,
     link::{self, Epoch, Link, ParamRange},
     pdu::BUFFER_LEN,
+    radio::tests::{EMPTY_US, Exchange as _, Shortcuts, T_IFS_US},
 };
 use alloc::{vec, vec::Vec};
 use core::{
@@ -3665,6 +3666,69 @@ fn the_host_gets_the_counters_of_the_link_with_the_largest_drift_and_how_it_ende
     assert_eq!((ended.drift_us, ended.widening_us, ended.late_crystal, ended.crystal_lead_us), (70_i32, 80, 3, 998));
     assert_eq!(ended.end, Some(End::Timeout));
     assert_eq!(ended.end.map(End::reason), Some(0x08));
+}
+
+/// An event whose receiver's start had passed once it was armed is missed as
+/// one not heard, and counted as a late start, which the host gets with the
+/// link's counters.
+#[test]
+fn an_event_whose_radio_start_came_late_is_missed_like_one_not_heard() {
+    let shared = Shared::new();
+    let counters = Link::new(&shared);
+    let mut link = latent(false);
+    link.latency = 0;
+    let before = link.window();
+    // The receiver's start passed before it was armed: the exchange counts
+    // it and returns no anchor, as the run loop then takes it.
+    for _ in 0_i32..3_i32 {
+        let heard_before = link.listening();
+        link.count_late_start();
+        link.note_miss(5, link.window());
+        link.listened(heard_before);
+        link.counter = link.counter.wrapping_add(1);
+    }
+    // No anchor came: the anchor and the supervision timeout stay where the
+    // last packet put them, and each event counts as missed.
+    assert_eq!((link.anchor, link.anchor_counter, link.last_valid), (At(5_000_000), 1000, At(5_000_000)));
+    assert_eq!((link.stats.missed, link.stats.late_starts), (3, 3));
+    // The window of the next event widens for the time since that anchor.
+    let after = link.window();
+    let nominal = link.anchor.after(link.interval.wrapping_mul(3));
+    assert!(nominal.since(after.enable) > link.anchor.since(before.enable));
+    // Late starts until the supervision timeout end the link as lost, as
+    // events not heard do.
+    assert!(link.ended(link.last_valid.after(link.timeout).before(Micros(1))).is_none());
+    assert!(matches!(link.ended(link.last_valid.after(link.timeout)), Some(Ended::Lost)));
+    // An answer whose start had passed is not sent, and counts as one too.
+    #[cfg(feature = "_nrf52")]
+    link.unsent_answer();
+    let unsent = u32::from(cfg!(feature = "_nrf52"));
+    assert_eq!((link.stats.unsent, link.stats.late_starts), (unsent, unsent.strict_add(3)));
+    link.report(link.report_at, CrystalStats { late: 0, lead: Micros(900) }, &shared);
+    assert_eq!((counters.counters().late_starts, counters.counters().missed), (unsent.strict_add(3), 3));
+}
+
+/// A turnaround after our answer armed only once that answer ended stops the
+/// radio and ends the event, with more data or without, and counts as a
+/// late start; one armed in time counts nothing. On the nRF51's shortcuts
+/// the late one would otherwise send our answer a second time.
+#[test]
+fn a_turnaround_after_our_answer_armed_late_counts_as_a_late_start() {
+    let mut link = connection();
+    let mut in_time = Shortcuts::new(&[]);
+    in_time.wait_end();
+    assert!(link.turn_after_answer(&mut in_time, true));
+    assert_eq!(link.stats.late_starts, 0);
+    let past_end = [(T_IFS_US.strict_add(EMPTY_US).strict_add(20), 0)];
+    for (count, more) in [(1_u32, true), (2, false)] {
+        let mut ended = Shortcuts::new(&past_end);
+        ended.wait_end();
+        assert!(!link.turn_after_answer(&mut ended, more));
+        ended.run_to(ended.now().strict_add(1000));
+        assert!(ended.stopped().is_some());
+        assert_eq!(ended.packets(), (1, 1), "our answer went out a second time");
+        assert_eq!(link.stats.late_starts, count);
+    }
 }
 
 #[test]

@@ -3,7 +3,7 @@
 
 #[cfg(feature = "coded-phy")]
 use super::{CODED_ADDRESS_US, Coding};
-use super::{Phy, Switching, Turnaround, turn_after_answer, turn_to_answer};
+use super::{Phy, Switching, Turnaround, arm_after_answer, turn_to_answer};
 use core::slice::Iter;
 
 /// When the stand-in's turnaround timer enables the radio after the END of
@@ -408,7 +408,7 @@ where
 {
     air.wait_end();
     for _ in 0..exchanges {
-        if !turn_after_answer(air, true) {
+        if !arm_after_answer(air, Turnaround::Receive) {
             return false;
         }
         air.wait_end();
@@ -505,7 +505,7 @@ fn the_nrf51_s_last_answer_set_after_it_ended_sends_no_second_packet() {
     let delays = [(T_IFS_US.strict_add(EMPTY_US).strict_add(20), 0)];
     let mut air = Shortcuts::new(&delays);
     air.wait_end();
-    assert!(!turn_after_answer(&mut air, false));
+    assert!(!arm_after_answer(&mut air, Turnaround::None));
     air.run_to(air.now.strict_add(1000));
     assert!(air.stopped.is_some());
     assert_eq!(air.packets(), (1, 1), "a second packet of ours went out");

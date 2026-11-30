@@ -850,15 +850,6 @@ impl<'peripherals> Radio<'peripherals> {
     #[inline]
     pub fn transmit(&mut self) { REGS.tasks_txen().write_value(1); }
 
-    /// Sets the turnaround after our answer once the switch started that
-    /// answer: to receive if `listen`, else none. Returns whether the radio
-    /// listens after the answer, as [`turn_after_answer`] has it; if our
-    /// answer had ended already, the radio is stopped. The nRF52 chips set it
-    /// while their answer goes out, the nRF51 within the answer
-    /// ([`TURNAROUND_IN_ANSWER`]).
-    #[inline]
-    pub(crate) fn turn_after_answer(&mut self, listen: bool) -> bool { turn_after_answer(self, listen) }
-
     /// Sleeps until the turnaround after our answer enabled the receiver,
     /// and arms the answer to the central's next packet. Returns whether it
     /// was armed in time, as [`turn_to_answer`] has it; if not, the radio is
@@ -980,7 +971,8 @@ impl Switching for Radio<'_> {
 /// Arms `turnaround` after our answer once the switch started that answer:
 /// the reception of a connection event's next packet, or none after the
 /// last answer, a scan response or an `AUX_CONNECT_RSP`. Returns whether the
-/// arming came before the answer ended.
+/// arming came before the answer ended. The nRF52 chips arm it while their
+/// answer goes out, the nRF51 within the answer ([`TURNAROUND_IN_ANSWER`]).
 ///
 /// A turnaround armed only once our answer had ended comes too late. On the
 /// nRF52 chips that END started TIMER1 before, which the arming stopped, and
@@ -1006,18 +998,6 @@ where
     true
 }
 
-/// Sets the turnaround after our answer once the switch started that answer:
-/// to receive if `listen`, else none. Returns whether `radio` listens after
-/// the answer: not after one that ended before the arming, as
-/// [`arm_after_answer`] has it, where the event ends as without more data.
-#[inline]
-pub(crate) fn turn_after_answer<Switch>(radio: &mut Switch, listen: bool) -> bool
-where
-    Switch: Switching,
-{
-    arm_after_answer(radio, if listen { Turnaround::Receive } else { Turnaround::None }) && listen
-}
-
 /// Sleeps until the turnaround after our answer enabled the receiver, and
 /// arms the answer to the central's next packet. Returns whether the answer
 /// was armed in time.
@@ -1026,7 +1006,7 @@ where
 /// for the answer. Armed only once that packet had ended, by a CPU held up
 /// from the receiver's start until then, about 130 us for an empty PDU on
 /// LE 1M, nothing would start the answer, and the wait for its compare in
-/// [`turn_after_answer`] would never end. On the nRF51, whose shortcuts to
+/// [`arm_after_answer`] would never end. On the nRF51, whose shortcuts to
 /// send would be set only once the radio was disabled after the packet, the
 /// wait for our answer's END would not end either. So an END already there
 /// once the answer is armed stops the radio, and the event ends as after a
