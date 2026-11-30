@@ -652,11 +652,13 @@ let calibration = clock::calibrate_rc(p.TEMP, clock::CalibrationPpi::new(p.PPI_C
 ```
 
 The high frequency crystal and TIMER0 run only around radio events and RC calibrations. Between events RTC0 keeps the
-time and restarts TIMER0 at an exact tick before the next event. During radio events the CPU sleeps with `WFE` inside
-the link layer interrupt and wakes only on the radio events and, for the end of a receive window, a TIMER0 compare,
-instead of polling them. Their interrupts stay disabled in the NVIC and only mark themselves pending, so keep the
-`RADIO` and `TIMER0` interrupts disabled there. Only the short waits for an RTC compare a few ticks ahead also wake on
-the RTC tick (30.5 µs).
+time and restarts TIMER0 at an exact tick before the next event. The time keeps the fractions of a microsecond that the
+handovers cut, in 1/512 µs: the exact fraction of each restart's tick, and at each stop the mean half microsecond that
+TIMER0's whole-microsecond reading cuts, so pauses do not make the time fall behind. During radio events the CPU sleeps
+with `WFE` inside the link layer interrupt and wakes only on the radio events and, for the end of a receive window, a
+TIMER0 compare, instead of polling them. Their interrupts stay disabled in the NVIC and only mark themselves pending, so
+keep the `RADIO` and `TIMER0` interrupts disabled there. Only the short waits for an RTC compare a few ticks ahead also
+wake on the RTC tick (30.5 µs).
 
 The crystal starts 800 µs before TIMER0 at first. That lead then follows the crystal: 2 µs shorter after each restart
 whose crystal already ran 100 µs before it, 100 µs longer after one whose crystal was late, within 300 to 1500 µs, so

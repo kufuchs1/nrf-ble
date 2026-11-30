@@ -49,6 +49,13 @@ const CC_ADDRESS: usize = 1;
 const CC_END: usize = 2;
 /// Capture register of [`Clock::now`] and of the RTC tick before sleeping.
 const CC_NOW: usize = 3;
+/// Mean fraction of a microsecond, in 1/512 us, that the capture of
+/// [`CC_NOW`] cuts: TIMER0 counts whole microseconds since its start on an
+/// RTC tick, and the pause's tick falls anywhere within one of them.
+const CAPTURE_FRACTION: u32 = 256;
+/// Mask of the fractions of a microsecond, in 1/512 us, that the clock
+/// carries.
+const FRACTION_MASK: u32 = 511;
 /// Compare register starting the radio (PPI channels 20 and 21), and once
 /// the radio started the deadline of a wait.
 const CC_START: usize = 0;
@@ -283,6 +290,9 @@ pub struct Clock<'peripherals> {
     _timer: Peri<'peripherals, TIMER0>,
     /// Time at which TIMER0 counted zero.
     base:   At,
+    /// Fractions of a microsecond, in 1/512 us, cut from the time at pauses
+    /// and restarts and not yet carried into it.
+    carry:  u32,
     /// Restarts at which the crystal was not running yet.
     late:   u32,
     /// Current crystal lead time.
@@ -418,6 +428,8 @@ impl Drop for TemperatureMeasurement {
 
 /// Owns an in-progress clock restart until its future commits or cancels.
 struct ResumeGuard<'clock, 'peripherals> {
+    /// Carried fractions restored when the future is cancelled.
+    carry:     u32,
     /// Borrow prevents any other clock operation until this restart finishes.
     clock:     &'clock mut Clock<'peripherals>,
     /// Successful restarts transfer their crystal reference to the clock.
@@ -434,7 +446,7 @@ impl<'clock, 'peripherals> ResumeGuard<'clock, 'peripherals> {
 
     /// Starts a restart transaction without acquiring the crystal early.
     const fn new(clock: &'clock mut Clock<'peripherals>, origin: (u32, At)) -> Self {
-        Self { clock, finished: false, origin, requested: false }
+        Self { carry: clock.carry, clock, finished: false, origin, requested: false }
     }
 
     /// Acquires the crystal only once the scheduled wake time is reached.
@@ -459,6 +471,7 @@ impl Drop for ResumeGuard<'_, '_> {
         REGS.tasks_clear().write_value(1);
         RTC.events_compare(RTC_RESUME).write_value(0);
         self.clock.paused = Some(self.origin);
+        self.clock.carry = self.carry;
         if self.requested {
             CLOCK.intenclr().write(|w| w.set_hfclkstarted(true));
             release_crystal();
@@ -619,7 +632,7 @@ impl<'peripherals> Clock<'peripherals> {
             warn!("clock restart missed its tick");
         }
         PPI.chenclr().write(|w| w.set_ch(PPI_RESUME, true));
-        self.base = time.after(ticks_to_us(started_at));
+        (self.base, self.carry) = restarted_base(time, started_at, self.carry);
         self.paused = None;
         let (shortest, longest) = CRYSTAL_LEAD_RANGE_US;
         if !crystal_running() {
@@ -706,7 +719,8 @@ impl<'peripherals> Clock<'peripherals> {
             }
         };
         chip::disable_channel(PPI_SYNC);
-        let time = self.base.after(Micros(REGS.cc(CC_NOW).read()));
+        let (time, carry) = paused_time(self.base, Micros(REGS.cc(CC_NOW).read()), self.carry);
+        self.carry = carry;
         REGS.tasks_stop().write_value(1);
         // STOP alone keeps drawing current (anomaly 78 of the nRF52832 and the
         // nRF52833), and on the nRF51 only SHUTDOWN powers the timer down.
@@ -783,6 +797,7 @@ impl<'peripherals> Clock<'peripherals> {
             _rtc:   rtc,
             _timer: timer,
             base:   At::ZERO,
+            carry:  0,
             late:   0,
             lead:   CRYSTAL_LEAD_US,
             paused: Some((rtc_now(), At::ZERO)),
@@ -1170,6 +1185,39 @@ fn passed(tick: u32) -> bool {
 
 /// The RTC counter.
 fn rtc_now() -> u32 { RTC.counter().read().counter() }
+
+/// `carry` and `fraction`, both in 1/512 us, split into the fraction still
+/// carried and the whole microseconds among them.
+const fn carry_fraction(carry: u32, fraction: u32) -> (u32, Micros) {
+    let sum = carry.wrapping_add(fraction);
+    (sum & FRACTION_MASK, Micros(sum.wrapping_shr(9)))
+}
+
+/// Time at a pause whose capture of [`CC_NOW`] read `capture` on the time
+/// base `base`, with the fractions `carry` (in 1/512 us), and the fractions
+/// carried on. The capture counts whole microseconds: it cuts half of one on
+/// average, which is carried, as the exact fraction of each capture is
+/// unknown.
+const fn paused_time(base: At, capture: Micros, carry: u32) -> (At, u32) {
+    let (left, whole) = carry_fraction(carry, CAPTURE_FRACTION);
+    (base.after(capture).after(whole), left)
+}
+
+/// Time base of TIMER0 started `ticks` RTC ticks after the time `time`, with
+/// the fractions `carry` (in 1/512 us), and the fractions carried on.
+/// [`ticks_to_us`] floors: its exact remainder is carried, as Zephyr's
+/// ticker keeps the remainder of each expiry (`remainder_current` in
+/// `ticker.c`) and starts the event's timer with it (`radio_tmr_start` in
+/// `radio.c`), so the handover from the RTC to TIMER0 adds no bias.
+const fn restarted_base(time: At, ticks: u32, carry: u32) -> (At, u32) {
+    let (left, whole) = carry_fraction(carry, tick_fraction(ticks));
+    (time.after(ticks_to_us(ticks)).after(whole), left)
+}
+
+/// Fraction of a microsecond, in 1/512 us, that [`ticks_to_us`] cuts from
+/// `ticks`. The low 9 bits of the product do not depend on its wrap, as 2^32
+/// is a multiple of 512.
+const fn tick_fraction(ticks: u32) -> u32 { ticks.wrapping_mul(15_625) & FRACTION_MASK }
 
 /// Time of `ticks` RTC ticks, 15625/512 us each.
 const fn ticks_to_us(ticks: u32) -> Micros {
