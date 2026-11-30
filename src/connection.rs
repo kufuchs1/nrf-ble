@@ -3116,7 +3116,9 @@ impl Connection {
     /// packet with a CRC error is answered too, with the unacknowledged PDU
     /// again (Core, Vol 6, Part B, 4.5.6). Returns `None` if no answer may
     /// be sent, and otherwise whether the event goes on after the answer
-    /// (see [`Self::decide`]) and whether the answer came too late.
+    /// (see [`Self::decide`]; on the nRF51 not if the answer had ended once
+    /// its turnaround was armed, which stops the radio) and whether the
+    /// answer came too late.
     ///
     /// The radio latches the packet pointer when the answer starts, about
     /// 140 us after the END on the nRF51, and sends whatever it points at.
@@ -3172,12 +3174,11 @@ impl Connection {
         // SAFETY: the slots belong to this connection, and the exchange
         // disables the radio before it returns.
         unsafe { radio.set_buffer(buffer) }
-        if TURNAROUND_IN_ANSWER {
-            // Before our answer ends, also a late one: the radio's own
-            // turnaround follows that END (see `switch_tifs`).
-            radio.wait_switched();
-            radio.set_turnaround(if decision.follow.more { Turnaround::Receive } else { Turnaround::None });
-        }
+        // Before our answer ends, also a late one: the radio's own
+        // turnaround follows that END (see `switch_tifs`). One that ended
+        // already stops the radio and the event.
+        let listen =
+            if TURNAROUND_IN_ANSWER { radio.turn_after_answer(decision.follow.more) } else { decision.follow.more };
         // The signal strength before the check for a late answer: read
         // before our answer started sending, it is the central's packet's.
         // The access address of our own packet starts a measurement again
@@ -3193,7 +3194,7 @@ impl Connection {
             crypto::stop();
         }
         self.after_answer(decision, rx, (rssi, late, answer_us), shared);
-        Some((decision.follow.more, late))
+        Some((listen, late))
     }
 
     /// Runs connection events until the connection ends, exchanging data and

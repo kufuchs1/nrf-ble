@@ -19,6 +19,11 @@ const RX_END_US: u32 = 150 + 80 - RXEN_US;
 /// From our answer's start to its END: an empty PDU on LE 1M.
 const TX_END_US: u32 = 150 + 80 - TXEN_US;
 
+/// The interframe space, from a packet's END to the start of the next.
+const T_IFS_US: u32 = 150;
+/// An empty PDU on LE 1M on the air.
+const EMPTY_US: u32 = 80;
+
 /// A stand-in for the radio and the nRF52 chips' turnaround timer through a
 /// connection event of empty PDUs on LE 1M, in microseconds.
 ///
@@ -112,19 +117,6 @@ impl<'delays> Air<'delays> {
             Some(Turnaround::None) | None => {},
         }
     }
-
-    /// Sleeps until the radio ends a packet, and clears the END event, as
-    /// `Radio::wait_end` does.
-    fn wait_end(&mut self) {
-        while !self.end {
-            let Some(at) = self.next_event() else {
-                self.hung = true;
-                return;
-            };
-            self.step(at);
-        }
-        self.end = false;
-    }
 }
 
 impl Switching for Air<'_> {
@@ -161,6 +153,163 @@ impl Switching for Air<'_> {
         self.enable = None;
         self.compare = None;
         self.end_at = None;
+    }
+}
+
+/// What the exchange does with a stand-in besides the turnarounds.
+trait Exchange: Switching {
+    /// Clears the END event, as the reception's preparation does.
+    fn clear_end(&mut self);
+    /// Whether a wait found nothing that would end it.
+    fn hung(&self) -> bool;
+    /// Sleeps until the radio ends a packet, and clears the END event.
+    fn wait_end(&mut self);
+}
+
+impl Exchange for Air<'_> {
+    fn clear_end(&mut self) { self.end = false; }
+
+    fn hung(&self) -> bool { self.hung }
+
+    fn wait_end(&mut self) {
+        while !self.end {
+            let Some(at) = self.next_event() else {
+                self.hung = true;
+                return;
+            };
+            self.step(at);
+        }
+        self.end = false;
+    }
+}
+
+/// A stand-in for the nRF51's radio through a connection event of empty PDUs
+/// on LE 1M, in microseconds: its own turnaround through the shortcuts.
+///
+/// The END of a packet disables the radio, and the shortcut set at that
+/// moment enables it again: to send, which ramps up and starts our packet
+/// one interframe space later, or to receive, which hears the central's
+/// packet one interframe space after ours (the central sends only after
+/// ours). Stopping the radio cuts a ramp-up short. Each arming takes the CPU
+/// time of `delays`, before and after it.
+struct Shortcuts<'delays> {
+    /// The CPU time before and after each arming.
+    delays:   Iter<'delays, (u32, u32)>,
+    /// The DISABLED event, until a wait took it.
+    disabled: bool,
+    /// The END event, until a wait or the reception's preparation took it.
+    end:      bool,
+    /// Whether a wait found nothing that would end it.
+    hung:     bool,
+    /// The time.
+    now:      u32,
+    /// The packet on the air or ramping up: its start, its END and whether
+    /// it is ours.
+    packet:   Option<(u32, u32, bool)>,
+    /// The packets of the central and ours, counted once they ramp up.
+    ramped:   (u32, u32),
+    /// What the DISABLED event enables.
+    short:    Turnaround,
+    /// When the radio was stopped.
+    stopped:  Option<u32>,
+}
+
+impl<'delays> Shortcuts<'delays> {
+    /// The radio receiving the central's first packet, which ends at 230 us,
+    /// with the shortcut to answer it set.
+    fn new(delays: &'delays [(u32, u32)]) -> Self {
+        Self {
+            delays:   delays.iter(),
+            disabled: false,
+            end:      false,
+            hung:     false,
+            now:      0,
+            packet:   Some((T_IFS_US, T_IFS_US.strict_add(EMPTY_US), false)),
+            ramped:   (1, 0),
+            short:    Turnaround::Transmit,
+            stopped:  None,
+        }
+    }
+
+    /// The packets of the central received and our packets sent: those that
+    /// started by now.
+    fn packets(&self) -> (u32, u32) {
+        match self.packet {
+            Some((start, _, true)) if start > self.now => (self.ramped.0, self.ramped.1.strict_sub(1)),
+            Some((start, _, false)) if start > self.now => (self.ramped.0.strict_sub(1), self.ramped.1),
+            _ => self.ramped,
+        }
+    }
+
+    /// Lets the time run to `until`, with the ENDs on the way.
+    fn run_to(&mut self, until: u32) {
+        while let Some((_, end, ours)) = self.packet.filter(|&(_, end, _)| end <= until) {
+            self.now = end;
+            self.end = true;
+            self.disabled = true;
+            let next = end.strict_add(T_IFS_US);
+            self.packet = match self.short {
+                Turnaround::Transmit => Some((next, next.strict_add(EMPTY_US), true)),
+                // The central answers ours only.
+                Turnaround::Receive if ours => Some((next, next.strict_add(EMPTY_US), false)),
+                Turnaround::Receive | Turnaround::None => None,
+            };
+            if let Some((_, _, next_ours)) = self.packet {
+                if next_ours {
+                    self.ramped.1 = self.ramped.1.strict_add(1);
+                } else {
+                    self.ramped.0 = self.ramped.0.strict_add(1);
+                }
+            }
+        }
+        self.now = self.now.max(until);
+    }
+
+    /// Lets the time run until `event` holds, or marks the wait hung if no
+    /// packet would end it.
+    fn run_until(&mut self, event: fn(&Self) -> bool) {
+        while !event(self) {
+            let Some((_, end, _)) = self.packet else {
+                self.hung = true;
+                return;
+            };
+            self.run_to(end);
+        }
+    }
+}
+
+impl Switching for Shortcuts<'_> {
+    fn arm_turnaround(&mut self, turnaround: Turnaround) {
+        let (before, after) = self.delays.next().copied().unwrap_or_default();
+        self.run_to(self.now.strict_add(before));
+        self.short = turnaround;
+        self.run_to(self.now.strict_add(after));
+    }
+
+    fn await_switch(&mut self) {
+        self.run_until(|radio| radio.disabled);
+        self.disabled = false;
+    }
+
+    fn packet_ended(&self) -> bool { self.end }
+
+    fn stop(&mut self) {
+        self.stopped = Some(self.now);
+        self.short = Turnaround::None;
+        // A ramp-up stops before its packet starts, which then is not sent.
+        self.ramped = self.packets();
+        self.packet = None;
+    }
+}
+
+impl Exchange for Shortcuts<'_> {
+    fn clear_end(&mut self) { self.end = false; }
+
+    fn hung(&self) -> bool { self.hung }
+
+    fn wait_end(&mut self) {
+        self.run_until(|radio| radio.end);
+        self.end = false;
     }
 }
 
@@ -246,7 +395,10 @@ fn the_link_layer_values_of_le_coded() {
 /// Runs the turnarounds of a connection event over `air` as
 /// `Connection::exchange` does, with more data on both sides, for at most
 /// `exchanges` answers. Returns whether every exchange went on.
-fn exchange(air: &mut Air<'_>, exchanges: u32) -> bool {
+fn exchange<Radio>(air: &mut Radio, exchanges: u32) -> bool
+where
+    Radio: Exchange,
+{
     air.wait_end();
     for _ in 0..exchanges {
         if !turn_after_answer(air, true) {
@@ -254,12 +406,12 @@ fn exchange(air: &mut Air<'_>, exchanges: u32) -> bool {
         }
         air.wait_end();
         // The reception's preparation clears the END of our answer.
-        air.end = false;
-        if air.hung || !turn_to_answer(air) {
+        air.clear_end();
+        if air.hung() || !turn_to_answer(air) {
             return false;
         }
         air.wait_end();
-        if air.hung {
+        if air.hung() {
             return false;
         }
     }
@@ -315,4 +467,55 @@ fn a_turnaround_to_receive_armed_after_our_answer_ended_ends_the_event() {
     assert!(!exchange(&mut air, 4));
     assert!(!air.hung && air.stopped.is_some());
     assert_eq!(air.packets, (1, 1));
+}
+
+/// On the nRF51 too, turnarounds set in time carry the event on.
+#[test]
+fn the_nrf51_s_shortcuts_set_in_time_carry_the_exchange_on() {
+    let mut air = Shortcuts::new(&[(100, 0); 8]);
+    assert!(exchange(&mut air, 4));
+    assert!(!air.hung && air.stopped.is_none());
+    assert_eq!(air.packets(), (5, 4));
+}
+
+/// On the nRF51 a turnaround to receive set only once our answer ended
+/// comes after the shortcut to send ramped up a second packet: the radio
+/// is stopped before it starts, and the event ends.
+#[test]
+fn the_nrf51_s_turnaround_to_receive_set_after_our_answer_ended_sends_no_second_packet() {
+    let delays = [(T_IFS_US.strict_add(EMPTY_US).strict_add(20), 0)];
+    let mut air = Shortcuts::new(&delays);
+    assert!(!exchange(&mut air, 4));
+    air.run_to(air.now.strict_add(1000));
+    assert!(!air.hung && air.stopped.is_some());
+    assert_eq!(air.packets(), (1, 1), "a second packet of ours went out");
+}
+
+/// The same for the last answer of an event, after which no turnaround
+/// follows.
+#[test]
+fn the_nrf51_s_last_answer_set_after_it_ended_sends_no_second_packet() {
+    let delays = [(T_IFS_US.strict_add(EMPTY_US).strict_add(20), 0)];
+    let mut air = Shortcuts::new(&delays);
+    air.wait_end();
+    assert!(!turn_after_answer(&mut air, false));
+    air.run_to(air.now.strict_add(1000));
+    assert!(air.stopped.is_some());
+    assert_eq!(air.packets(), (1, 1), "a second packet of ours went out");
+}
+
+/// On the nRF51 a turnaround to answer set only once the central's packet
+/// ended ends the event, instead of waiting for an END of ours that never
+/// comes; one whose END comes just after it sends nothing either.
+#[test]
+fn the_nrf51_s_turnaround_to_answer_set_late_ends_the_event() {
+    let central_end = T_IFS_US.strict_add(EMPTY_US);
+    for delays in [[(0, 0), (central_end.strict_add(20), 0)], [(0, 0), (central_end.strict_sub(1), 2)]] {
+        let mut air = Shortcuts::new(&delays);
+        assert!(!exchange(&mut air, 4));
+        air.run_to(air.now.strict_add(1000));
+        assert!(!air.hung, "the exchange waited for an END that never came");
+        assert!(air.stopped.is_some());
+        assert_eq!(air.packets(), (2, 1), "the late packet is not answered");
+    }
 }

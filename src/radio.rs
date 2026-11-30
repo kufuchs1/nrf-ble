@@ -846,8 +846,9 @@ impl<'peripherals> Radio<'peripherals> {
 
     /// Sets the turnaround after our answer once the switch started that
     /// answer: to receive if `listen`, else none. Returns whether the radio
-    /// listens after the answer, as [`turn_after_answer`] has it. For the
-    /// nRF52 chips, whose answer arms no turnaround
+    /// listens after the answer, as [`turn_after_answer`] has it; if our
+    /// answer had ended already, the radio is stopped. The nRF52 chips set it
+    /// while their answer goes out, the nRF51 within the answer
     /// ([`TURNAROUND_IN_ANSWER`]).
     #[inline]
     pub(crate) fn turn_after_answer(&mut self, listen: bool) -> bool { turn_after_answer(self, listen) }
@@ -974,11 +975,16 @@ impl Switching for Radio<'_> {
 /// to receive if `listen`, else none. Returns whether `radio` listens after
 /// the answer.
 ///
-/// A turnaround to receive armed only once our answer had ended comes too
-/// late: that END started TIMER1 before, which the arming stopped, and
-/// nothing enables the radio; it is then stopped, and the event ends as
-/// without more data. An END that comes just after the arming started TIMER1
-/// all the same: the radio is stopped before its compare.
+/// A turnaround armed only once our answer had ended comes too late. On the
+/// nRF52 chips that END started TIMER1 before, which the arming stopped, and
+/// nothing enables the radio. On the nRF51 the radio was disabled after that
+/// END with the shortcut to send still set, which ramps up a second packet
+/// from the buffer the radio points at, also where no turnaround follows. So
+/// an END already there once the turnaround is armed stops the radio, and the
+/// event ends as without more data. An END that comes just after the arming
+/// started TIMER1 all the same, or ramped up the receiver: the radio is
+/// stopped before the compare, or once the receiver is up, as nothing
+/// preempts the link layer's interrupt between the check and the stop.
 #[inline]
 pub(crate) fn turn_after_answer<Switch>(radio: &mut Switch, listen: bool) -> bool
 where
@@ -986,7 +992,7 @@ where
 {
     radio.await_switch();
     radio.arm_turnaround(if listen { Turnaround::Receive } else { Turnaround::None });
-    if listen && radio.packet_ended() {
+    if radio.packet_ended() {
         radio.stop();
         return false;
     }
@@ -1008,7 +1014,8 @@ where
 /// packet not heard: the central, unanswered, sends its packet again. An
 /// END just after the arming may have started the turnaround all the same:
 /// the stop disarms it before TIMER1's compare, and on the nRF51 cuts short
-/// the ramp-up its shortcut started.
+/// the ramp-up its shortcut started, as nothing preempts the link layer's
+/// interrupt between the check and the stop.
 #[inline]
 pub(crate) fn turn_to_answer<Switch>(radio: &mut Switch) -> bool
 where

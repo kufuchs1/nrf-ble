@@ -433,9 +433,11 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   so an event carries several PDUs of ours; the nRF51 prepares between events only and sends one new PDU per event
   until its timing is measured. Within an event the turnaround after a packet is armed once the one before it
   enabled the radio; one armed only after its packet had ended, by a CPU held up for about 130 µs, would never
-  enable the radio. So the link layer checks the packet's END once it armed the turnaround: the turnaround to receive
-  after our answer then ends the event as without more data, and the one to answer the central's packet ends it as
-  after a packet not heard, unanswered, which the central sends again.
+  enable the radio on the nRF52 chips, and on the nRF51, whose radio follows the shortcuts set at the END, the
+  turnaround after our answer would come after the shortcut to send had ramped up a second packet. So the link layer
+  checks the packet's END once it armed the turnaround: the turnaround after our answer then stops the radio and ends
+  the event as without more data, and the one to answer the central's packet ends it as after a packet not heard,
+  unanswered, which the central sends again.
 - **Host data before an event:** the next PDU is prepared before the link layer sleeps towards an event, and the sleep
   wakes on the host's signal, so data the host queues meanwhile is prepared again and goes out at that event while at
   least 500 µs remain. The sleep listens for the host only until the crystal starts, 300 µs plus the crystal's lead
