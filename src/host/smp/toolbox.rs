@@ -35,7 +35,10 @@
 //! are derived. The keys these functions return, and those the caller passes
 //! in, are the caller's to wipe.
 
-use crate::{crypto::wipe, host::Aes, pdu::Peer};
+use crate::{
+    host::{Aes, util::wipe},
+    pdu::Peer,
+};
 use cipher::{
     Block,
     BlockCipherEncBackend,

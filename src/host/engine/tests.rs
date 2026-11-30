@@ -52,15 +52,7 @@ fn identity() -> identity::Local {
 
 /// The information of a link from `peer`, resolved to `identity`.
 fn info(peer: Peer, identity: Option<Peer>) -> Info {
-    Info {
-        central_accuracy: 0,
-        directed: false,
-        epoch: Epoch::for_test(1),
-        identity,
-        local: local_rpa(),
-        params: ConnectionParams::new(24, 0, 72),
-        peer,
-    }
+    Info::for_test(Epoch::for_test(1), peer, identity, local_rpa(), ConnectionParams::new(24, 0, 72))
 }
 
 /// `payload` on `cid` as the fragments of a received PDU, unencrypted.
@@ -76,7 +68,7 @@ fn receive_as(engine: &mut Engine, device: &mut Device, cid: u16, payload: &[u8]
     pdu.extend_from_slice(&cid.to_le_bytes());
     pdu.extend_from_slice(payload);
     for (index, chunk) in pdu.chunks(27).enumerate() {
-        engine.on_acl(device, &App, &AclIn::for_test(index == 0, encrypted, chunk), now);
+        engine.on_acl(device, &App, &AclIn::for_test(index == 0, u32::from(encrypted), chunk), now);
     }
 }
 
@@ -226,14 +218,14 @@ fn a_dropped_pdu_leaves_no_copy_in_the_reassembly_buffer() {
     // A PDU with more octets than its header announces.
     let mut overlong = vec![2, 0, 6, 0];
     overlong.extend_from_slice(&[0x5A; 20]);
-    engine.on_acl(&mut device, &App, &AclIn::for_test(true, false, &overlong), at(0));
+    engine.on_acl(&mut device, &App, &AclIn::for_test(true, 0, &overlong), at(0));
     assert_eq!(engine.rx.buffer(), &[0; RX_MAX]);
     // A PDU still being received keeps its octets.
-    engine.on_acl(&mut device, &App, &AclIn::for_test(true, false, &[40, 0, 6, 0, 0x5A]), at(0));
+    engine.on_acl(&mut device, &App, &AclIn::for_test(true, 0, &[40, 0, 6, 0, 0x5A]), at(0));
     assert_ne!(engine.rx.buffer(), &[0; RX_MAX]);
     // A continuation without a start leaves none.
-    engine.on_acl(&mut device, &App, &AclIn::for_test(true, false, &[1, 0, 7, 0, 0x5A]), at(0));
-    engine.on_acl(&mut device, &App, &AclIn::for_test(false, false, &[0x5A; 3]), at(0));
+    engine.on_acl(&mut device, &App, &AclIn::for_test(true, 0, &[1, 0, 7, 0, 0x5A]), at(0));
+    engine.on_acl(&mut device, &App, &AclIn::for_test(false, 0, &[0x5A; 3]), at(0));
     assert_eq!(engine.rx.buffer(), &[0; RX_MAX]);
 }
 

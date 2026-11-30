@@ -15,6 +15,7 @@ use crate::{
 };
 use alloc::boxed::Box;
 use core::cell::RefCell;
+use nrf_ll::testing;
 
 /// The bonded central: `BlueZ`'s public identity address.
 const CENTRAL: Peer = Peer::new([1, 2, 3, 4, 5, 6], false);
@@ -409,25 +410,25 @@ fn the_link_layer_takes_the_reconnection_setup() {
     // checked advertising from the identity address.
     let params = advertising.mode().params(&example::PHASES[0]).private(false);
     assert_ok!(link.advertise(&params, advertising.data().as_bytes(), advertising.scan().as_bytes()));
-    let settings = assert_some!(shared.advertising());
+    let settings = assert_some!(testing::advertising(&shared));
     assert!(settings.address == identity.peer() && settings.own == identity.peer());
     assert_eq!(settings.filter_policy, 0x03);
     assert!(settings.filter.contains(CENTRAL));
     assert!(settings.resolution_enabled);
-    assert_eq!(settings.resolving.local_key(None), Some(identity.irk()));
+    assert_eq!(settings.resolving.local_key(settings.peer, false), Some(identity.irk()));
     assert_eq!(settings.interval, 20_000);
     // Setting up again stops the advertising first, and pairing forgets the
     // central.
     let pairing = assert_ok!(example::advertising(Mode::Pairing, None));
     assert_ok!(pairing.configure(&link, &identity));
-    assert!(shared.advertising().is_none());
+    assert!(testing::advertising(&shared).is_none());
     assert_ok!(link.advertise(&pairing.mode().params(&example::PHASES[0]).private(false), &[], &[]));
-    let pairing_settings = assert_some!(shared.advertising());
+    let pairing_settings = assert_some!(testing::advertising(&shared));
     assert_eq!(pairing_settings.filter_policy, 0);
     assert!(!pairing_settings.filter.contains(CENTRAL));
     assert!(!pairing_settings.resolution_enabled);
-    assert_eq!(pairing_settings.resolving.local_key(None), Some(identity.irk()));
-    assert_eq!(pairing_settings.resolving.local_key(Some(CENTRAL)), None);
+    assert_eq!(pairing_settings.resolving.local_key(settings.peer, false), Some(identity.irk()));
+    assert_eq!(pairing_settings.resolving.local_key(CENTRAL, true), None);
 }
 
 #[test]
@@ -438,9 +439,9 @@ fn the_link_layer_refuses_to_start_while_a_central_is_connected() {
     // Without an identity address.
     assert_eq!(advertising.start(&link, &example::PHASES[0]), Err(Error::Link(link::Error::Invalid)));
     assert_ok!(advertising.configure(&link, &identity(0)));
-    shared.set_connected(true);
+    testing::set_connected(&shared, true);
     assert_eq!(advertising.start(&link, &example::PHASES[0]), Err(Error::Link(link::Error::Disallowed)));
-    assert!(shared.advertising().is_none());
+    assert!(testing::advertising(&shared).is_none());
 }
 
 #[cfg(feature = "extended-advertising")]
@@ -627,10 +628,10 @@ fn the_link_layer_takes_a_directed_phase() {
     // come from our key of the central's entry, the same as for the
     // undirected phases.
     assert_ok!(link.advertise(&params.private(false), advertising.data().as_bytes(), advertising.scan().as_bytes()));
-    let settings = assert_some!(shared.advertising());
+    let settings = assert_some!(testing::advertising(&shared));
     assert!(settings.kind == DIRECTED && settings.peer == CENTRAL);
     assert!(settings.filter_policy == 0x03 && settings.own == identity.peer());
-    assert_eq!(settings.resolving.local_key(Some(CENTRAL)), Some(identity.irk()));
+    assert_eq!(settings.resolving.local_key(CENTRAL, true), Some(identity.irk()));
     // ADV_DIRECT_IND, or with extended advertising an AUX_ADV_IND with
     // AdvA and TargetA after its extended header length and flags.
     #[cfg(not(feature = "extended-advertising"))]
@@ -652,10 +653,10 @@ fn the_link_layer_takes_a_directed_phase() {
     let keyed = super::tests::bond(true);
     let keyed_advertising = assert_ok!(example::advertising(Mode::Reconnect(&keyed), None));
     assert_ok!(keyed_advertising.configure(&link, &identity));
-    assert!(shared.advertising().is_none());
+    assert!(testing::advertising(&shared).is_none());
     let keyed_params = keyed_advertising.mode().params(&Phase::directed(DIRECTED_MAX));
     assert_ok!(link.advertise(&keyed_params.private(false), keyed_advertising.data().as_bytes(), &[]));
-    let keyed_settings = assert_some!(shared.advertising());
+    let keyed_settings = assert_some!(testing::advertising(&shared));
     assert_eq!(keyed_settings.resolving.peer_key(CENTRAL), Some(CENTRAL_IRK));
     assert!(keyed_settings.target == CENTRAL && keyed_settings.peer == CENTRAL);
 }

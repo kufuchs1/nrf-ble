@@ -75,7 +75,7 @@
 //! call here takes a hook it calls right before its multiplication, for the
 //! firmware to feed its watchdog.
 
-use crate::crypto::wipe;
+use crate::host::util::wipe;
 use nrf_ble_p256::{PublicKey, SecretKey};
 
 /// Octets of a private key, of one coordinate and of the Diffie-Hellman key.

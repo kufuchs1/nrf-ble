@@ -201,7 +201,7 @@ impl Air {
             let size = if self.rng.one_in(3) { ACL_MAX } else { self.rng.below(ACL_MAX).saturating_add(1) };
             let (chunk, tail) = rest.split_at(size.min(rest.len()));
             let start = if self.rng.one_in(16) { !first } else { first };
-            self.engine.on_acl(&mut self.device, &App, &AclIn::for_test(start, encrypted, chunk), self.now);
+            self.engine.on_acl(&mut self.device, &App, &AclIn::for_test(start, u32::from(encrypted), chunk), self.now);
             first = false;
             rest = tail;
             if rest.is_empty() || self.rng.one_in(64) {

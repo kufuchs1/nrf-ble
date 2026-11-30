@@ -5,7 +5,7 @@
 mod kframes;
 
 use super::*;
-use crate::{link::Shared, pdu::Llid};
+use crate::link::AclIn;
 
 /// An ATT Read Request for handle 3, as L2CAP carries it.
 const READ_FRAME: [u8; 7] = [3, 0, 4, 0, 0x0A, 0x03, 0x00];
@@ -174,17 +174,15 @@ fn a_pdu_is_encrypted_only_if_every_fragment_was() {
     assert!(assert_some!(reassembly.push(true, true, &READ_FRAME)).encrypted);
 }
 
+/// A fragment from the link layer says whether it starts a PDU and under
+/// which key generation it was received; the reassembly takes both.
 #[test]
 fn fragments_from_the_link_layer_carry_their_flags() {
-    let shared = Shared::new();
     let frame = public_key_frame();
     let mut reassembly = Reassembly::new();
-    assert!(shared.push_acl_in(Llid::Start, &frame[..27], true));
-    assert!(shared.push_acl_in(Llid::Continuation, &frame[27..54], true));
-    assert_eq!(reassembly.push_acl(&assert_some!(shared.take_acl_in())), None);
-    assert_eq!(reassembly.push_acl(&assert_some!(shared.take_acl_in())), None);
-    assert!(shared.push_acl_in(Llid::Continuation, &frame[54..], true));
-    let pdu = assert_some!(reassembly.push_acl(&assert_some!(shared.take_acl_in())));
+    assert_eq!(reassembly.push_acl(&AclIn::for_test(true, 1, &frame[..27])), None);
+    assert_eq!(reassembly.push_acl(&AclIn::for_test(false, 1, &frame[27..54])), None);
+    let pdu = assert_some!(reassembly.push_acl(&AclIn::for_test(false, 1, &frame[54..])));
     assert!(pdu.encrypted);
     assert_eq!(pdu.payload, &frame[4..]);
 }

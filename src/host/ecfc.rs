@@ -109,24 +109,22 @@
 //!   with its identifier, frees the bearer; so does [`CLOSE_TIMEOUT`] (30 s)
 //!   after the last one we sent.
 
-use crate::{
-    host::{
-        att::ATT_MAX,
-        l2cap::{Channel, SduRx, Segmenter},
-        signal::{
-            COMMAND_REJECT,
-            CREDIT_BASED_CONNECTION_REQUEST,
-            CREDIT_BASED_CONNECTION_RESPONSE,
-            CREDIT_BASED_RECONFIGURE_REQUEST,
-            Command,
-            DISCONNECTION_REQUEST,
-            DISCONNECTION_RESPONSE,
-            FLOW_CONTROL_CREDIT_IND,
-            HEADER_LEN,
-            Signalling,
-        },
+use crate::host::{
+    att::ATT_MAX,
+    l2cap::{Channel, SduRx, Segmenter},
+    signal::{
+        COMMAND_REJECT,
+        CREDIT_BASED_CONNECTION_REQUEST,
+        CREDIT_BASED_CONNECTION_RESPONSE,
+        CREDIT_BASED_RECONFIGURE_REQUEST,
+        Command,
+        DISCONNECTION_REQUEST,
+        DISCONNECTION_RESPONSE,
+        FLOW_CONTROL_CREDIT_IND,
+        HEADER_LEN,
+        Signalling,
     },
-    pdu::concat_into,
+    util::concat_into,
 };
 use embassy_time::{Duration, Instant};
 

@@ -8,24 +8,25 @@ readme = "readme.md"
 
 [features]
 default = ["nrf52832"]
-nrf52832 = ["embassy-nrf/nrf52832", "_nrf52"]
-nrf52833 = ["embassy-nrf/nrf52833", "_nrf52"]
-nrf51 = ["embassy-nrf/nrf51"]
-# What the nRF52832 and the nRF52833 share; set by their chip features, not
-# meant to be enabled on its own.
-_nrf52 = []
-# LE Coded (long range, S=8 and S=2) on the nRF52833: connections, the PHY
-# update procedure and extended advertising. It needs the chip feature
+# The chip, one of three. Each selects the link layer's (nrf-ll) and
+# Embassy's chip.
+nrf52832 = ["embassy-nrf/nrf52832", "nrf-ll/nrf52832"]
+nrf52833 = ["embassy-nrf/nrf52833", "nrf-ll/nrf52833"]
+nrf51 = ["embassy-nrf/nrf51", "nrf-ll/nrf51"]
+# The link layer's features, passed on to nrf-ll, whose readme describes
+# them. LE Coded (long range, S=8 and S=2) on the nRF52833: connections, the
+# PHY update procedure and extended advertising. It needs the chip feature
 # nrf52833.
-coded-phy = []
-defmt = ["dep:defmt", "embassy-time/defmt"]
-data-length = []
+coded-phy = ["nrf-ll/coded-phy"]
+defmt = ["dep:defmt", "embassy-time/defmt", "nrf-ll/defmt"]
+data-length = ["nrf-ll/data-length"]
+event-timing = ["nrf-ll/event-timing"]
+directed-advertising = ["nrf-ll/directed-advertising"]
+extended-advertising = ["nrf-ll/extended-advertising"]
+# The host's own features.
 param-requests = []
 key-missing = []
 passkey = []
-event-timing = []
-directed-advertising = []
-extended-advertising = []
 att-mtu = []
 eatt = ["att-mtu"]
 eatt-bearers-2 = ["eatt"]
@@ -43,11 +44,15 @@ embassy-time = { git = "https://github.com/embassy-rs/embassy", branch = "main" 
 cipher = { git = "https://github.com/RustCrypto/traits", branch = "master" }
 cmac = { git = "https://github.com/RustCrypto/MACs", branch = "master", features = ["zeroize"] }
 nrf-ble-p256 = { path = "p256" }
+# The link layer, without its HCI transport (a feature of its default).
+nrf-ll = { git = "https://github.com/kufuchs1/nrf-ll", branch = "claude/sharp-turing-lz307v", default-features = false }
 
 [dev-dependencies]
 aes = { git = "https://github.com/RustCrypto/block-ciphers", branch = "master" }
 embassy-nrf = { git = "https://github.com/embassy-rs/embassy", branch = "main", features = ["time", "time-driver-rtc1", "unstable-pac"] }
 embassy-time = { git = "https://github.com/embassy-rs/embassy", branch = "main", features = ["tick-hz-32_768"] }
+# The link layer's constructors and seams for the host's tests.
+nrf-ll = { git = "https://github.com/kufuchs1/nrf-ll", branch = "claude/sharp-turing-lz307v", default-features = false, features = ["testing"] }
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 critical-section = { git = "https://github.com/rust-embedded/critical-section", branch = "main", features = ["std"] }

@@ -39,7 +39,10 @@ use crate::host::{
     att::ATT_MAX,
     ecfc::{BEARERS, BearerId, MPS},
 };
-use crate::{crypto::wipe, link::AclIn, pdu::concat_into};
+use crate::{
+    host::util::{concat_into, wipe},
+    link::AclIn,
+};
 
 /// Length of the basic L2CAP header: payload length and channel identifier.
 pub const HEADER_LEN: usize = 4;

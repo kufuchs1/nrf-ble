@@ -46,7 +46,10 @@
 //! [`crate::link::Link::add_peer`] takes it in. It is the AES output as it
 //! comes, as the MX firmwares hand it to the controller.
 
-use crate::{crypto::wipe, host::Aes, pdu::Peer};
+use crate::{
+    host::{Aes, util::wipe},
+    pdu::Peer,
+};
 
 /// Octets of a stored [`Variant`] ([`Variant::to_bytes`]).
 pub const VARIANT_LEN: usize = 5;

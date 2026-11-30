@@ -237,14 +237,16 @@ pub mod ecc;
 pub mod toolbox;
 
 #[cfg(feature = "passkey")]
-use crate::crypto::forget;
-#[cfg(feature = "passkey")]
 use crate::host::PasskeyError;
+#[cfg(feature = "passkey")]
+use crate::host::util::forget;
 use crate::{
-    crypto::wipe,
-    host::Aes,
+    host::{
+        Aes,
+        util::{concat_into, wipe},
+    },
     link::Info,
-    pdu::{IdentityAddress, Peer, concat_into},
+    pdu::{IdentityAddress, Peer},
 };
 use attempts::Attempts;
 use core::{array::TryFromSliceError, fmt, mem};

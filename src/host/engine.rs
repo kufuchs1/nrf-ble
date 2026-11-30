@@ -68,11 +68,13 @@
 //!   resolved identity or its identity address on the air, or because a pairing
 //!   on the link made the bond, so a key refresh on that link gets its key also
 //!   from a central on a resolvable private address. Any other request gets the
-//!   negative reply. Only an encryption with the pairing's key completes a
-//!   pairing: one with the bond's, asked for before our `DHKey` check of a
-//!   pairing on the bonded link, leaves the pairing waiting until its timer
-//!   ends it, so no bond and no authenticated level is ever given to a link
-//!   encrypted with an older key.
+//!   negative reply, which leaves an unencrypted link unencrypted: the link
+//!   layer reports no encryption change for it, and the engine takes it as a
+//!   failed encryption itself. Only an encryption with the pairing's key
+//!   completes a pairing: one with the bond's, asked for before our `DHKey`
+//!   check of a pairing on the bonded link, leaves the pairing waiting until
+//!   its timer ends it, so no bond and no authenticated level is ever given to
+//!   a link encrypted with an older key.
 //! - It gives the ATT server, for each request, the security the request was
 //!   received with: encrypted only if each of its fragments was received
 //!   encrypted ([`crate::link::AclIn::encrypted`]) on a link whose key the
@@ -193,18 +195,17 @@
 //! and, without the feature `att-mtu`, an ATT MTU above 23.
 
 #[cfg(feature = "passkey")]
-use crate::crypto::forget;
-#[cfg(feature = "passkey")]
 use crate::host::PasskeyError;
 #[cfg(feature = "param-requests")]
 use crate::host::RequestError;
+#[cfg(feature = "passkey")]
+use crate::host::util::forget;
 #[cfg(feature = "eatt")]
 use crate::host::{
     att::{Bearer, EXECUTE_WRITE_REQUEST, EXECUTE_WRITE_RESPONSE},
     ecfc::{BEARERS, BearerId, Ecfc, Signal},
 };
 use crate::{
-    crypto::wipe,
     host::{
         Aes,
         ConnEvent,
@@ -225,6 +226,7 @@ use crate::{
         l2cap::{Channel, Fragment, HEADER_LEN, RX_MAX, Reassembly, Segmenter},
         signal::{self, Action, Signalling},
         smp::{self, Job, JobResult, Outcome, Random, Reason, Responder},
+        util::wipe,
     },
     link::{AclIn, ConnectionParams, Epoch, Event, Info, ParamRange},
     pdu::IdentityAddress,
@@ -1359,8 +1361,16 @@ impl Engine {
         if ediv == 0 && rand == [0; 8] { link.pairing_key } else { None }
     }
 
-    /// Answers the link layer's long term key request.
-    fn ltk_request(&mut self, ediv: u16, rand: [u8; 8]) {
+    /// Answers the link layer's long term key request at `now`.
+    ///
+    /// Without a key, the link layer rejects the encryption start with PIN
+    /// or Key Missing and the link stays unencrypted, and like Zephyr's it
+    /// reports no Encryption Change for that rejection, which is the host's
+    /// own answer: the host takes the failed start itself, as an
+    /// encryption that did not come on. A key refresh without a key has the
+    /// link layer end the link with PIN or Key Missing instead, which the
+    /// host learns from its end.
+    fn ltk_request(&mut self, ediv: u16, rand: [u8; 8], now: Instant) {
         #[cfg(not(feature = "passkey"))]
         let pairing = self.smp.ltk_request(ediv, rand).map(|key| (key, Key::Pairing));
         // Passkey Entry or not, as it is now: a later Pairing Request on the
@@ -1378,6 +1388,9 @@ impl Engine {
             warn!("no key for the central's request");
         }
         self.commands.ltk = Some((link.info.epoch, answer.map(|(key, _)| key)));
+        if answer.is_none() && !link.encrypted {
+            self.encryption(false, false, now);
+        }
     }
 
     /// An engine over the table `db`, with no link, no bond and no
@@ -1593,6 +1606,10 @@ impl Engine {
     /// [`Event::Connected`], which comes with the link's information to
     /// [`Self::connected`].
     #[inline]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "the link layer's events are not exhaustive: the host takes the four it needs"
+    )]
     pub fn on_event(&mut self, event: &Event, now: Instant) {
         match *event {
             Event::Disconnected(reason) => {
@@ -1601,7 +1618,7 @@ impl Engine {
                 }
             },
             Event::Encryption { on, refresh, status: _ } => self.encryption(on, refresh, now),
-            Event::LtkRequest { ediv, rand } => self.ltk_request(ediv, rand),
+            Event::LtkRequest { ediv, rand } => self.ltk_request(ediv, rand, now),
             Event::ParamsUpdated { params, status } => {
                 if let Some(link) = self.link.as_mut()
                     && status == 0
@@ -1612,14 +1629,10 @@ impl Engine {
                     self.events.changed = true;
                 }
             },
-            Event::AdvertisingTimeout
-            | Event::Connected(_)
-            | Event::DataLength(_)
-            | Event::ParamsRequested(_)
-            | Event::PayloadTimeout
-            | Event::PhyUpdated { rx: _, status: _, tx: _ }
-            | Event::RemoteFeatures { features: _, status: _ }
-            | Event::RemoteVersion(_) => {},
+            // The advertising's end, which the advertising call learns
+            // from its own deadline, Connected, which comes to
+            // Self::connected, and the reports the host does not act on.
+            _ => {},
         }
     }
 

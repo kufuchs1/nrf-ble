@@ -153,14 +153,14 @@
 //! call's future was dropped is kept for the next call or disconnected with
 //! reason 0x13, as [`crate::host::engine::Unclaimed`] says.
 
+#[cfg(feature = "extended-advertising")]
+use crate::radio::{PHY_2M, Phy};
 use crate::{
     advertiser::{self, Kind},
     host::{bond::Bond, identity},
     link::{self, AdvParams, Link},
     pdu::Peer,
 };
-#[cfg(feature = "extended-advertising")]
-use crate::{chip, radio::Phy};
 use embassy_time::Duration;
 
 /// Largest advertising or scan response data.
@@ -565,7 +565,7 @@ impl<'bond> Advertising<'bond> {
     #[inline]
     #[must_use = "the advertising is only built"]
     pub const fn with_secondary_phy(self, phy: Phy) -> Self {
-        Self { secondary_phy: if chip::PHY_2M { phy } else { Phy::M1 }, ..self }
+        Self { secondary_phy: if PHY_2M { phy } else { Phy::M1 }, ..self }
     }
 }
 
@@ -858,17 +858,16 @@ impl Mode<'_> {
             Self::Pairing => 0,
             Self::Reconnect(_) => FILTER_BONDED,
         };
-        let undirected = AdvParams::new(Kind::ConnectableUndirected)
-            .interval(phase.interval)
-            .filter_policy(filter_policy)
-            .private(true);
-        #[cfg(feature = "directed-advertising")]
-        if let Self::Reconnect(bond) = *self
-            && self.directs(phase)
-        {
-            return AdvParams { kind: DIRECTED, peer: bond.peer.peer(), ..undirected };
+        let (kind, peer) = match *self {
+            #[cfg(feature = "directed-advertising")]
+            Self::Reconnect(bond) if self.directs(phase) => (DIRECTED, Some(bond.peer.peer())),
+            Self::Pairing | Self::Reconnect(_) => (Kind::ConnectableUndirected, None),
+        };
+        let params = AdvParams::new(kind).interval(phase.interval).filter_policy(filter_policy).private(true);
+        match peer {
+            Some(target) => params.peer(target),
+            None => params,
         }
-        undirected
     }
 
     /// Whether [`crate::host::Host::advertise`] skips `phase`: a directed

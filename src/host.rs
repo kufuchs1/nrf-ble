@@ -372,9 +372,11 @@ pub mod l2cap;
 pub mod signal;
 /// The security manager: LE Secure Connections pairing as responder.
 pub mod smp;
+/// Overwriting secrets, and joining octets.
+mod util;
 
 use crate::{
-    crypto::{encrypt_block, forget, wipe},
+    crypto::encrypt_block,
     host::{
         adv::{Advertising, Call, Control, Mode},
         att::NotifyError as AttNotifyError,
@@ -383,6 +385,7 @@ use crate::{
         gatt::{AttError, Char, Db, Handler, Sec},
         l2cap::Fragment,
         smp::{Random, Reason},
+        util::{forget, wipe},
     },
     link::{self, AclIn, ConnectionParams, Epoch, Event, Info, Link, Rx},
     rng,
@@ -1273,6 +1276,7 @@ where
                 state.engine.on_event(&event, now);
                 matches!(event, Event::Disconnected(_))
             },
+            _ => false,
         });
         forget(acl, AclIn::EMPTY);
         if arrived {
@@ -1297,6 +1301,8 @@ where
     where
         C: Aes + Random + Send,
     {
+        // The host's commit in the boot log, beside the link layer's.
+        info!("nrf-ble {=str}", env!("NRF_BLE_COMMIT"));
         // Where the link layer puts a received fragment.
         let mut acl = AclIn::EMPTY;
         loop {
@@ -1356,13 +1362,13 @@ where
                 if self.port.queue_room() < 2 || self.port.fragments_in_flight(epoch) >= state.engine.notify_depth() {
                     return Err(NotifyError::Busy);
                 }
+                #[expect(
+                    clippy::wildcard_enum_match_arm,
+                    reason = "the link layer's errors are not exhaustive: any but Full means the link is gone"
+                )]
                 self.port.send_fragment(epoch, fragment.start(), fragment.bytes()).map_err(|error| match error {
                     link::Error::Full => NotifyError::Busy,
-                    link::Error::Disallowed
-                    | link::Error::Gone
-                    | link::Error::Invalid
-                    | link::Error::Unsupported
-                    | link::Error::UnsupportedRemote => NotifyError::Disconnected,
+                    _ => NotifyError::Disconnected,
                 })
             });
             if result == Err(NotifyError::Busy) {

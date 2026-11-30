@@ -10,11 +10,11 @@ mod fuzz;
 
 use super::*;
 use crate::{
-    crypto::resolvable_address_with,
     host::{smp::toolbox::tests::hex, test_aes::Software},
     link::{ConnectionParams, Epoch},
 };
 use core::cell::Cell;
+use nrf_ll::testing::resolvable_address_with;
 
 /// The private key of the reference central: device A of P-256 data set 2.
 pub const CENTRAL_SECRET: &str = "06a51669 3c9aa31a 6084545d 0c5db641 b48572b9 7203ddff b7ac73f7 d0457663";
@@ -273,15 +273,7 @@ fn at(millis: u64) -> Instant { Instant::from_millis(millis) }
 
 /// The link information of a link from `peer` to our address `local`.
 fn info(peer: Peer, local: Peer) -> Info {
-    Info {
-        central_accuracy: 0,
-        directed: false,
-        epoch: Epoch::for_test(1),
-        identity: None,
-        local,
-        params: ConnectionParams::new(24, 0, 72),
-        peer,
-    }
+    Info::for_test(Epoch::for_test(1), peer, None, local, ConnectionParams::new(24, 0, 72))
 }
 
 /// A resolvable private address of our identity resolving key, as the link
@@ -1042,7 +1034,11 @@ fn a_resolved_central_waits_under_its_identity() {
     let refused = Some(Outcome::Refused(Reason::REPEATED_ATTEMPTS));
     assert!(responder.receive(&mut device, &[PAIRING_FAILED, 0x04], false, at(0)).is_some());
     let identity = Peer::new(CENTRAL_IDENTITY, false);
-    let resolved = |address, claimed| Info { identity: Some(claimed), ..other_central(address) };
+    let resolved = |address, claimed| {
+        let mut info = other_central(address);
+        info.identity = Some(claimed);
+        info
+    };
     assert_eq!(attempt_from(&mut responder, &mut device, &central, &resolved(1, identity), 0), Some(Outcome::Started));
     assert_eq!(attempt_from(&mut responder, &mut device, &central, &resolved(2, identity), 1_999), refused);
     assert_eq!(

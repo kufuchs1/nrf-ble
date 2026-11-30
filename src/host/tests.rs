@@ -34,23 +34,21 @@ use super::{
     test_aes::Software,
 };
 #[cfg(feature = "directed-advertising")]
-use crate::{
-    advertiser::{self, Settings},
-    crypto::{resolvable_address_with, resolves_with},
-};
+use crate::advertiser::{self, Settings};
 use crate::{
     link::{self, AclIn, ConnectionParams, Epoch, Event, Info, Rx},
     pdu::{IdentityAddress, Peer},
 };
 use alloc::{boxed::Box, collections::VecDeque, vec, vec::Vec};
 use core::{
-    fmt,
     future::{Future, poll_fn},
     mem,
     pin::{Pin, pin},
     task::{Context, Poll, Waker},
 };
 use embassy_time::Instant;
+#[cfg(feature = "directed-advertising")]
+use nrf_ll::testing::{self, resolvable_address_with, resolves_with};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Sets up the host's tasks as `$tasks`, with a watchdog hook counting its
@@ -188,11 +186,6 @@ enum Seen {
     StopAdvertising,
 }
 
-impl fmt::Debug for Peer {
-    #[inline]
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{:02X?}/{}", self.address, self.random) }
-}
-
 /// The link layer and the time, as the host's tasks see them: what the
 /// central sends waits in `rx`, what the host queues in `queue` until the
 /// test takes it for the air.
@@ -277,15 +270,9 @@ impl MockLink {
         let epoch = Epoch::for_test(self.epoch.get().strict_add(1));
         self.epoch.set(self.epoch.get().strict_add(1));
         self.connected.set(true);
-        self.info.set(Some(Info {
-            central_accuracy: 0,
-            directed: self.directing.get(),
-            epoch,
-            identity,
-            local,
-            params: ConnectionParams::new(24, 0, 72),
-            peer,
-        }));
+        let mut info = Info::for_test(epoch, peer, identity, local, ConnectionParams::new(24, 0, 72));
+        info.directed = self.directing.get();
+        self.info.set(Some(info));
         self.event(Event::Connected(epoch));
         epoch
     }
@@ -374,7 +361,11 @@ impl MockLink {
         pdu.extend_from_slice(&cid.to_le_bytes());
         pdu.extend_from_slice(payload);
         for (index, chunk) in pdu.chunks(27).enumerate() {
-            self.rx.borrow_mut().push_back(Queued::Acl(Box::new(AclIn::for_test(index == 0, encrypted, chunk))));
+            self.rx.borrow_mut().push_back(Queued::Acl(Box::new(AclIn::for_test(
+                index == 0,
+                u32::from(encrypted),
+                chunk,
+            ))));
         }
     }
 
@@ -895,13 +886,16 @@ fn a_reconnection_encrypts_with_the_bond_and_restores_its_subscriptions() {
     assert!(conn.try_notify(example::KEYBOARD, &[0; 8]).is_err());
     assert_eq!(link.deliver(), []);
 
-    // Only EDIV 0 and Rand 0 get the bond's key.
-    link.event(Event::LtkRequest { ediv: 0x1234, rand: [0; 8] });
-    tasks.step();
-    assert_eq!(link.calls(), [Seen::Ltk(None)]);
-    link.event(Event::LtkRequest { ediv: 0, rand: [0, 0, 0, 0, 0, 0, 0, 1] });
-    tasks.step();
-    assert_eq!(link.calls(), [Seen::Ltk(None)]);
+    // Only EDIV 0 and Rand 0 get the bond's key. Another request gets
+    // none, which with the feature `key-missing` ends the link instead
+    // (a_reconnection_without_the_bond_s_key_ends_at_once).
+    #[cfg(not(feature = "key-missing"))]
+    for rand in [[0; 8], [0, 0, 0, 0, 0, 0, 0, 1]] {
+        let ediv = if rand == [0; 8] { 0x1234 } else { 0 };
+        link.event(Event::LtkRequest { ediv, rand });
+        tasks.step();
+        assert_eq!(link.calls(), [Seen::Ltk(None)]);
+    }
     link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
     tasks.step();
     assert_eq!(link.calls(), [Seen::Ltk(Some(bond.ltk))]);
@@ -945,7 +939,12 @@ fn only_the_bonded_central_gets_the_bond_s_key() {
     let conn = assert_ok!(ready!(advertise.as_mut()));
     link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
     tasks.step();
+    #[cfg(not(feature = "key-missing"))]
     assert_eq!(link.calls(), [Seen::Hold(true), Seen::Ltk(None)]);
+    #[cfg(feature = "key-missing")]
+    assert_eq!(link.calls(), [Seen::Hold(true), Seen::Ltk(None), Seen::Disconnect(0x05)]);
+    #[cfg(feature = "key-missing")]
+    assert_eq!(next!(conn), ConnEvent::KeyMissing);
     // Its encrypted requests are not served as encrypted, as no key of
     // ours made them.
     let keyboard = example::KEYBOARD.handle().to_le_bytes();
@@ -1075,7 +1074,7 @@ fn a_received_fragment_is_overwritten_once_taken() {
     // A Pairing Request, whole in one fragment.
     let mut fragment = vec![7, 0, 6, 0, 0x01];
     fragment.extend_from_slice(&linux_request(true, true));
-    let mut acl = AclIn::for_test(true, true, &fragment);
+    let mut acl = AclIn::for_test(true, 1, &fragment);
     host.receive(Rx::Acl, &mut acl, &App, &mut device);
     assert_eq!(acl.payload(), &[0_u8; 0]);
     assert!(!acl.start());
@@ -1093,7 +1092,7 @@ fn a_handler_that_calls_into_the_host_panics_rather_than_borrowing_the_state_twi
     let mut acl = AclIn::EMPTY;
     host.receive(Rx::Event(Event::Connected(epoch)), &mut acl, &app, &mut device);
     let [handle0, handle1] = example::BATTERY_LEVEL.handle().to_le_bytes();
-    let mut request = AclIn::for_test(true, false, &[3, 0, 4, 0, 0x0A, handle0, handle1]);
+    let mut request = AclIn::for_test(true, 0, &[3, 0, 4, 0, 0x0A, handle0, handle1]);
     host.receive(Rx::Acl, &mut request, &app, &mut device);
 }
 
@@ -1972,7 +1971,12 @@ fn an_unanswered_directed_phase_needs_the_bond_s_key_to_count() {
     let conn = assert_ok!(ready!(advertise.as_mut()));
     link.event(Event::LtkRequest { ediv: 0, rand: [1; 8] });
     tasks.step();
+    #[cfg(not(feature = "key-missing"))]
     assert_eq!(link.calls(), [Seen::Hold(true), Seen::Ltk(None)]);
+    #[cfg(feature = "key-missing")]
+    assert_eq!(link.calls(), [Seen::Hold(true), Seen::Ltk(None), Seen::Disconnect(0x05)]);
+    #[cfg(feature = "key-missing")]
+    assert_eq!(next!(conn), ConnEvent::KeyMissing);
     assert!(poll(pin!(conn.next())).is_pending());
     assert!(host.with(|state| state.engine.bond().is_some_and(|kept| kept.directed_works)));
     assert_eq!(multiplications.get(), 0);
@@ -2036,12 +2040,12 @@ fn accepts(settings: &Settings, central: Peer) -> bool {
     request[30..35].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x1F]);
     request[35] = 5;
     #[cfg(feature = "extended-advertising")]
-    let accepted = advertiser::extended::accepted_request_with(settings, &request, |candidate| {
-        settings.accepts_connection_with(candidate, resolves)
+    let accepted = testing::accepted_request_with(settings, &request, |candidate| {
+        testing::accepts_connection_with(settings, candidate, resolves)
     });
     #[cfg(not(feature = "extended-advertising"))]
     let accepted = ConnectInd::parse(&request, settings.own)
-        .filter(|parsed| settings.accepts_connection_with(parsed.central(), resolves));
+        .filter(|parsed| testing::accepts_connection_with(settings, parsed.central(), resolves));
     accepted.is_some_and(|parsed| parsed.central() == central)
 }
 
@@ -2068,6 +2072,16 @@ fn directed_pdu(settings: &Settings) -> Option<(u8, [u8; 6], [u8; 6])> {
     Some((*bytes.first()?, field(ext_header)?, field(ext_header.strict_add(6))?))
 }
 
+/// The advertising of `air` once the link layer task renewed it before an
+/// event, from random octets that are the same each renewal; the renewal
+/// must not wait.
+#[cfg(all(feature = "directed-advertising", feature = "extended-advertising"))]
+fn renewed(air: &link::Shared) -> Option<Settings> {
+    let renewal = ready_output(pin!(testing::renewed_advertising_with(air, async |bytes: &mut [u8]| bytes.fill(0x5A))));
+    assert!(renewal.is_some(), "the renewal waits");
+    renewal.flatten()
+}
+
 /// A reconnection of a bond whose central sent its key: the directed phase
 /// puts a directed `AUX_ADV_IND` on air every 20 ms, to a new resolvable
 /// private address of the central's key, which only the central answers;
@@ -2090,7 +2104,7 @@ fn a_reconnection_targets_a_private_address_of_the_central_s_key_until_it_goes_u
     assert!(poll(advertise.as_mut()).is_pending());
     tasks.step();
     assert_eq!(link.calls().last(), Some(&Seen::Directed(bond.peer.peer())));
-    let directed = assert_some!(link.air.advertising());
+    let directed = assert_some!(testing::advertising(&link.air));
     assert!(directed.kind.is_directed() && directed.peer == bond.peer.peer());
     // Low duty cycle at the phase's 20 ms with extended advertising; the
     // link layer's 3.75 ms of high duty cycle without.
@@ -2118,9 +2132,9 @@ fn a_reconnection_targets_a_private_address_of_the_central_s_key_until_it_goes_u
     // event, from random octets that are the same each renewal here.
     #[cfg(feature = "extended-advertising")]
     let directed_adi = {
-        let renewed = ready!(pin!(link.air.renewed_advertising_with(async |bytes: &mut [u8]| bytes.fill(0x5A))));
-        assert!(renewed.is_some_and(|fresh| !fresh.stale) && !assert_some!(link.air.advertising()).stale);
-        assert_some!(link.air.advertising()).adi
+        let renewed = renewed(&link.air);
+        assert!(renewed.is_some_and(|fresh| !fresh.stale) && !assert_some!(testing::advertising(&link.air)).stale);
+        assert_some!(testing::advertising(&link.air)).adi
     };
     // Only the central connects: from another private address of its key,
     // as Linux initiates, or from its identity (device privacy mode); not
@@ -2140,7 +2154,7 @@ fn a_reconnection_targets_a_private_address_of_the_central_s_key_until_it_goes_u
     tasks.step();
     assert!(poll(advertise.as_mut()).is_pending());
     assert_eq!(link.calls(), [Seen::Advertise(32, 3)]);
-    let undirected = assert_some!(link.air.advertising());
+    let undirected = assert_some!(testing::advertising(&link.air));
     assert!(!undirected.kind.is_directed() && undirected.interval == 20_000 && undirected.filter_policy == 0x03);
     assert!(undirected.own.random && resolves(identity.irk(), undirected.own.address));
     // AdvA and the ADI, no TargetA; the set waits for its renewal, which
@@ -2155,7 +2169,7 @@ fn a_reconnection_targets_a_private_address_of_the_central_s_key_until_it_goes_u
     #[cfg(feature = "extended-advertising")]
     assert!(undirected.stale);
     #[cfg(feature = "extended-advertising")]
-    let undirected_renewed = ready!(pin!(link.air.renewed_advertising_with(async |bytes: &mut [u8]| bytes.fill(0x5A))));
+    let undirected_renewed = renewed(&link.air);
     #[cfg(feature = "extended-advertising")]
     assert!(undirected_renewed.is_some_and(|renewed| !renewed.stale && renewed.adi.did() != directed_adi.did()));
     assert!(accepts(&undirected, rpa(CENTRAL_IRK, [0x12, 0x34, 0x56])));
@@ -2197,7 +2211,7 @@ fn a_reconnection_targets_a_private_address_of_the_central_s_key_until_it_goes_u
     let calls = next_link.calls();
     assert!(!calls.iter().any(|call| matches!(call, Seen::Directed(_))), "{calls:?}");
     assert_eq!(calls.last(), Some(&Seen::Advertise(32, 3)));
-    let skipped = assert_some!(next_link.air.advertising());
+    let skipped = assert_some!(testing::advertising(&next_link.air));
     assert!(!skipped.kind.is_directed() && skipped.filter_policy == 0x03);
     assert_eq!(multiplications.get(), 0);
 }
@@ -2220,7 +2234,7 @@ fn a_reconnection_targets_the_identity_of_a_central_without_a_key() {
     assert!(poll(advertise.as_mut()).is_pending());
     tasks.step();
     assert_eq!(link.calls().last(), Some(&Seen::Directed(bond.peer.peer())));
-    let directed = assert_some!(link.air.advertising());
+    let directed = assert_some!(testing::advertising(&link.air));
     let (header, adv_a, target_a) = assert_some!(directed_pdu(&directed));
     // TxAdd for our private address, no RxAdd: the public identity.
     assert_eq!(header & 0xC0, 0x40);
@@ -2531,14 +2545,11 @@ fn a_reconnection_without_the_bond_s_key_ends_at_once() {
     let conn = assert_ok!(ready!(advertise.as_mut()));
     link.calls();
     // The central asks for a key of another pairing: the negative reply,
-    // which the link layer reports as a failed encryption, and the link
-    // ends at once instead of 20 s later.
+    // which leaves the link unencrypted without an encryption event of the
+    // link layer, and the link ends at once instead of 20 s later.
     link.event(Event::LtkRequest { ediv: 0x1234, rand: [7; 8] });
     tasks.step();
-    assert_eq!(link.calls(), [Seen::Ltk(None)]);
-    link.event(Event::Encryption { on: false, refresh: false, status: 0x06 });
-    tasks.step();
-    assert_eq!(link.calls(), [Seen::Disconnect(0x05)]);
+    assert_eq!(link.calls(), [Seen::Ltk(None), Seen::Disconnect(0x05)]);
     assert_eq!(next!(conn), ConnEvent::KeyMissing);
     assert!(poll(pin!(conn.next())).is_pending());
     // Once only, and the end of the link follows.
@@ -2570,7 +2581,6 @@ fn a_pairable_link_without_a_key_waits_for_a_pairing() {
     // A central with a stale key of ours: in pairing mode it may still pair,
     // so the link goes on.
     link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
-    link.event(Event::Encryption { on: false, refresh: false, status: 0x06 });
     tasks.step();
     assert_eq!(link.calls(), [Seen::Ltk(None)]);
     assert!(poll(pin!(conn.next())).is_pending());

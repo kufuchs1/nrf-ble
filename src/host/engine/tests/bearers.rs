@@ -600,7 +600,7 @@ fn a_kframe_too_long_in_one_fragment_closes_the_bearer() {
     let mut pdu = vec![80, 0, 0x40, 0];
     pdu.resize(84, 0);
     let now = sim.at();
-    sim.engine.on_acl(&mut sim.device, &App, &AclIn::for_test(true, true, &pdu), now);
+    sim.engine.on_acl(&mut sim.device, &App, &AclIn::for_test(true, 1, &pdu), now);
     assert!(!sim.engine.ecfc.is_open(BearerId::FIRST));
     sim.pump();
     let close = assert_some!(sim.kernel.signals.last());
@@ -713,16 +713,17 @@ fn client_features_written_on_a_bearer_reach_the_bond() {
     assert_eq!(assert_some!(sim.kernel.responses.last()).2, [0x01, 0x02, 0x00, 0x00, 0x06]);
 }
 
-/// The encryption failing refuses the held requests for security.
+/// The encryption failing refuses the held requests for security: the
+/// central asks for a key the host does not have, and the link stays
+/// unencrypted.
 #[test]
 fn a_failed_encryption_refuses_the_held_requests() {
     let mut sim = Sim::reconnection(bond_with_features(0x07), Kernel::linux());
     sim.kernel.connect_eatt(3);
     sim.pump();
     let now = sim.at();
-    sim.engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, now);
+    sim.engine.on_event(&Event::LtkRequest { ediv: 0x1234, rand: [7; 8] }, now);
     assert!(sim.engine.take_command(0, now).is_some());
-    sim.engine.on_event(&Event::Encryption { on: false, refresh: false, status: 0x06 }, now);
     sim.pump();
     assert_eq!(answers(&sim), [(0x0008, vec![0, 0])]);
     assert!(sim.kernel.escalated);
