@@ -1215,6 +1215,77 @@ fn a_phy_request_without_a_phy_of_ours_gets_our_preferences() {
     }
 }
 
+/// The central's rejection of our `LL_PHY_REQ` that crossed its own ends
+/// only ours (Core, Vol 6, Part B, 5.3): the host learns of it, while the
+/// central's procedure keeps its response timeout and, with LE Coded, the
+/// PHY ahead until its `LL_PHY_UPDATE_IND`.
+#[cfg(feature = "_nrf52")]
+#[test]
+fn a_rejection_of_our_crossed_phy_request_ends_only_ours() {
+    let shared = Shared::with_all_events();
+    let mut link = connection();
+    link.host_phy = Some([2, 2]);
+    #[cfg(not(feature = "coded-phy"))]
+    link.set_preferred_phys([2, 2]);
+    #[cfg(feature = "coded-phy")]
+    link.set_preferred_phys([6, 6]);
+    link.start_procedures(At(0), &shared);
+    assert_eq!(link.queue.front().copied().map(|queued| queued.data[0]), Some(OP_PHY_REQ));
+    link.queue.clear();
+    // The central's request crosses ours and takes its place.
+    link.handle_control(&[OP_PHY_REQ, 7, 7], false);
+    assert_eq!(link.queue.front().copied().map(|queued| queued.data[0]), Some(OP_PHY_RSP));
+    link.queue.clear();
+    #[cfg(feature = "coded-phy")]
+    let ahead = link.phy_ahead;
+    #[cfg(feature = "coded-phy")]
+    assert!(ahead.is_some());
+    link.handle_control(&[OP_REJECT_EXT_IND, OP_PHY_REQ, 0x23], false);
+    assert_eq!(link.abort, None);
+    assert!(matches!(link.phy_request, Request::Requested(_)));
+    assert_eq!(link.phy_status, Some(0x23));
+    #[cfg(feature = "coded-phy")]
+    assert!(link.phy_ahead == ahead);
+    link.service_queries(At(1), &shared);
+    assert!(matches!(shared.take_event(), Some(Event::PhyUpdated { rx: _, status: 0x23, tx: _ })));
+    // A central that never sends its update ends the link 40 s after its
+    // request.
+    let Request::Requested(deadline) = link.phy_request else { return };
+    assert_eq!(deadline, link.last_valid.after(PROCEDURE_TIMEOUT_US));
+    link.start_procedures(At(deadline.0.wrapping_sub(1)), &shared);
+    assert_eq!(link.abort, None);
+    link.start_procedures(deadline, &shared);
+    assert_eq!(link.abort, Some(ERROR_RESPONSE_TIMEOUT));
+}
+
+/// A central that sent its own `LL_PHY_REQ` knows the procedure: an
+/// `LL_UNKNOWN_RSP` naming it answers nothing of ours. It changes nothing, and
+/// while encryption starts it is as unexpected as any other PDU there.
+#[cfg(feature = "_nrf52")]
+#[test]
+fn an_unknown_response_never_ends_the_centrals_phy_procedure() {
+    let mut link = encrypted();
+    link.host_phy = Some([2, 2]);
+    #[cfg(feature = "coded-phy")]
+    link.set_preferred_phys([6, 6]);
+    link.handle_control(&[OP_PHY_REQ, 7, 7], true);
+    assert!(matches!(link.phy_request, Request::Requested(_)));
+    link.queue.clear();
+    #[cfg(feature = "coded-phy")]
+    let ahead = link.phy_ahead;
+    link.handle_control(&[OP_UNKNOWN_RSP, OP_PHY_REQ], true);
+    assert_eq!(link.abort, None);
+    assert!(link.queue.is_empty());
+    assert!(matches!(link.phy_request, Request::Requested(_)));
+    assert_eq!(link.phy_status, None);
+    assert_eq!(link.central_lacks & LACKS_PHY_UPDATE, 0);
+    #[cfg(feature = "coded-phy")]
+    assert!(link.phy_ahead == ahead);
+    link.encryption.phase = Phase::Starting;
+    link.handle_control(&[OP_UNKNOWN_RSP, OP_PHY_REQ], true);
+    assert_eq!(link.abort, Some(ERROR_MIC_FAILURE));
+}
+
 #[cfg(feature = "coded-phy")]
 #[test]
 fn le_coded_is_a_feature_and_a_phy_the_peripheral_offers_and_takes() {

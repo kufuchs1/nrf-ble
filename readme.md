@@ -345,7 +345,10 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   alone and completes when the central's procedure ends, with the update or with the reason it ended. Every packet
   from the central gets an answer, also one with a CRC error, and sets the anchor; a control PDU of the wrong length
   is answered as unknown, except while encryption starts or pauses (see below), when it ends the link. A central's
-  `LL_PHY_REQ` is answered with `LL_PHY_RSP` and our preferences also when it names no PHY this side has. A central
+  `LL_PHY_REQ` is answered with `LL_PHY_RSP` and our preferences also when it names no PHY this side has, and its
+  procedure takes the place of ours: the central's `LL_REJECT_EXT_IND` of our crossed `LL_PHY_REQ` ends only ours, so
+  the host learns of the rejection while the central's procedure keeps its 40 s response timeout until its
+  `LL_PHY_UPDATE_IND`, and an `LL_UNKNOWN_RSP` naming `LL_PHY_REQ` from that central answers nothing of ours. A central
   that answers a procedure of ours with `LL_UNKNOWN_RSP` ends it with Unsupported Remote Feature (0x1A), reported
   where the procedure reports, and is not asked for it again on the link: a later `Link::set_phy` or
   `Link::read_remote_features` completes at once with 0x1A, `Link::request_params` returns `Error::UnsupportedRemote`,

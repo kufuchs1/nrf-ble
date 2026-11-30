@@ -435,6 +435,15 @@ enum Request {
     Requested(At),
 }
 
+/// The side that started a procedure.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Side {
+    /// The central, with its `LL_PHY_REQ`.
+    Central,
+    /// This side, with its `LL_PHY_REQ`.
+    Peripheral,
+}
+
 /// How far the termination the host asked for got.
 #[derive(Clone, Copy, Eq)]
 #[derive_const(PartialEq)]
@@ -937,6 +946,11 @@ pub struct Connection {
     phy_ahead:              Option<Phy> = None,
     /// The PHY update this side asks for.
     phy_request:            Request = Request::NotStarted,
+    /// The side that started the running PHY procedure: the central's
+    /// `LL_PHY_REQ` takes the place of ours, and an `LL_REJECT_EXT_IND`
+    /// naming `LL_PHY_REQ` then ends nothing of the central's procedure, nor
+    /// does an `LL_UNKNOWN_RSP` naming it ([`Self::handle_rejection`]).
+    phy_started_by:         Side = Side::Peripheral,
     /// PHY procedure completion awaiting notification.
     phy_status:             Option<u8> = None,
     /// PHY change and its instant.
@@ -2330,6 +2344,7 @@ impl Connection {
             // `rp_pu_send_phy_rsp`). The central's procedure takes the place
             // of ours.
             self.phy_request = Request::Requested(self.last_valid.after(PROCEDURE_TIMEOUT_US));
+            self.phy_started_by = Side::Central;
             let [tx, rx] = self.preferred_phys;
             // The central may send to us on LE Coded if both name it.
             #[cfg(feature = "coded-phy")]
@@ -2452,11 +2467,24 @@ impl Connection {
         };
         let unknown = code == OP_UNKNOWN_RSP;
         match opcode {
-            OP_PHY_REQ if matches!(self.phy_request, Request::Requested(_)) => {
-                self.phy_request = Request::Done;
-                // No PHY is ahead once our request ended.
-                #[cfg(feature = "coded-phy")]
-                self.expect_tx_phys(0);
+            // A rejection of our request that crossed the central's
+            // `LL_PHY_REQ` ends only ours (Core, Vol 6, Part B, 5.3): the
+            // central's procedure keeps its response timeout and the PHY
+            // ahead until its `LL_PHY_UPDATE_IND`, as Zephyr completes only
+            // the local procedure on `LP_PU_EVT_REJECT` (`ull_llcp_phy.c`)
+            // and the remote one keeps waiting. A central that sent its own
+            // `LL_PHY_REQ` knows the procedure: an unknown response naming it
+            // then answers nothing of ours.
+            OP_PHY_REQ
+                if matches!(self.phy_request, Request::Requested(_))
+                    && (!unknown || matches!(self.phy_started_by, Side::Peripheral)) =>
+            {
+                if matches!(self.phy_started_by, Side::Peripheral) {
+                    self.phy_request = Request::Done;
+                    // No PHY is ahead once our request ended.
+                    #[cfg(feature = "coded-phy")]
+                    self.expect_tx_phys(0);
+                }
                 if self.host_phy.is_some() {
                     self.phy_status = Some(error);
                 }
@@ -3067,7 +3095,12 @@ impl Connection {
             OP_CONNECTION_PARAM_REQ => self.param_request.is_some(),
             OP_LENGTH_REQ => matches!(self.length_request, Request::Requested(_)),
             OP_PERIPHERAL_FEATURE_REQ => matches!(self.features_request, Request::Requested(_)),
-            OP_PHY_REQ => matches!(self.phy_request, Request::Requested(_)),
+            // A central that sent its own `LL_PHY_REQ` knows the procedure:
+            // an unknown response naming it refuses nothing of ours.
+            OP_PHY_REQ => {
+                matches!(self.phy_request, Request::Requested(_))
+                    && (code != OP_UNKNOWN_RSP || matches!(self.phy_started_by, Side::Peripheral))
+            },
             OP_PING_REQ => self.ping_request.is_some(),
             OP_VERSION_IND => code == OP_UNKNOWN_RSP && matches!(self.version_request, Request::Requested(_)),
             _ => false,
@@ -3576,6 +3609,7 @@ impl Connection {
                 self.expect_tx_phys(tx);
                 self.enqueue(Llid::Control, &[OP_PHY_REQ, tx, rx]);
                 self.phy_request = Request::Requested(deadline);
+                self.phy_started_by = Side::Peripheral;
             } else {
                 // With LE 1M alone there is no PHY update procedure: the
                 // host's request completes at once, on LE 1M.
