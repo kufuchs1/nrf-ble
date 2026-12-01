@@ -20,7 +20,8 @@
 //!    output (0x03), no out of band data, `AuthReq` 0x09 (bonding and Secure
 //!    Connections, never protection against a man in the middle, on which
 //!    `BlueZ` would fail Just Works), a key size of 16 octets, and of each key
-//!    distribution only the identity keys (0x02) the central offered.
+//!    distribution only the identity keys (0x02): ours always, the central's if
+//!    it offered them.
 //! 2. The central's public key, checked with [`ecc::check_public_key`],
 //!    answered with ours and the confirm value Cb = f4(PKbx, PKax, Nb, 0).
 //! 3. The central's nonce Na, answered with ours, Nb.
@@ -45,12 +46,16 @@
 //! 7. [`Outcome::Bonded`] with the long term key and the central's identity.
 //!
 //! A request without Secure Connections or without bonding is refused with
-//! Authentication Requirements (0x03), and so is a Just Works pairing on a
-//! link whose pairing bonded: Zephyr's `update_keys_check` refuses to
-//! overwrite keys with an unauthenticated pairing, and a second key would
-//! differ from the bond the firmware stored, or refused to store, while the
-//! central kept it (with the feature `passkey`, Passkey Entry may replace
-//! the link's keys). A key size under 16 octets is refused with
+//! Authentication Requirements (0x03), and so is one that does not ask for
+//! our identity keys: its bond could never reconnect, as reconnection
+//! advertises from a resolvable private address that only our identity
+//! resolving key resolves, and `BlueZ` keeps no bond without our identity
+//! address. So is a Just Works pairing on a link whose pairing bonded:
+//! Zephyr's `update_keys_check` refuses to overwrite keys with an
+//! unauthenticated pairing, and a second key would differ from the bond the
+//! firmware stored, or refused to store, while the central kept it (with the
+//! feature `passkey`, Passkey Entry may replace the link's keys). A key size
+//! under 16 octets is refused with
 //! Encryption Key Size (0x06), out of band data from the central with OOB Not
 //! Available (0x02), a value out of its range with Invalid Parameters (0x0A),
 //! and any request while pairing is not allowed with Pairing Not Supported
@@ -614,8 +619,6 @@ pub struct Responder {
     /// The central's identity keys received: [`ID_INFO`] and
     /// [`ID_ADDRESS`].
     received:       u8 = 0,
-    /// Our identity keys the pairing distributes: 0 or [`KEY_DIST_ID`].
-    resp_dist:      u8 = 0,
     /// The job being run, with its number.
     running:        Option<(Task, u8)> = None,
     /// What our side of pairing protects against.
@@ -949,9 +952,7 @@ impl Responder {
             return None;
         }
         self.state = State::Keys;
-        if self.resp_dist != 0 {
-            self.pending |= ID_INFO | ID_ADDRESS;
-        }
+        self.pending |= ID_INFO | ID_ADDRESS;
         self.finish()
     }
 
@@ -1220,7 +1221,7 @@ impl Responder {
                 self.security.auth_req(),
                 KEY_SIZE,
                 self.init_dist,
-                self.resp_dist,
+                KEY_DIST_ID,
             ]])),
             OUT_PUBLIC_KEY => Some(Output::new(PAIRING_PUBLIC_KEY, &[&flip_coordinates(&self.own_key)])),
             OUT_CONFIRM => Some(Output::new(PAIRING_CONFIRM, &[&reversed(&self.confirm)])),
@@ -1304,7 +1305,9 @@ impl Responder {
         if io > IO_CAPABILITY_MAX || oob > 1 || !(KEY_SIZE_MIN..=KEY_SIZE).contains(&key_size) {
             return Err(Reason::INVALID_PARAMETERS);
         }
-        if auth & AUTH_SECURE_CONNECTIONS == 0 || auth & AUTH_BONDING == 0 {
+        // Without our identity keys, the central could never resolve the
+        // address a reconnection advertises from.
+        if auth & AUTH_SECURE_CONNECTIONS == 0 || auth & AUTH_BONDING == 0 || resp_dist & KEY_DIST_ID == 0 {
             return Err(Reason::AUTHENTICATION_REQUIREMENTS);
         }
         if key_size < KEY_SIZE {
@@ -1345,11 +1348,6 @@ impl Responder {
         self.pending &= self.latched;
         self.io_cap = [auth, oob, io];
         self.init_dist = init_dist & KEY_DIST_ID;
-        self.resp_dist = resp_dist & KEY_DIST_ID;
-        if self.resp_dist == 0 {
-            // BlueZ keeps no bond without our identity address.
-            info!("smp: the central asks for no identity keys");
-        }
         self.pending |= OUT_RESPONSE;
         self.state = State::PublicKey;
         self.deadline = Some(now.checked_add(TIMEOUT).unwrap_or(Instant::MAX));

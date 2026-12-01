@@ -56,7 +56,9 @@ What it holds:
   refused with Authentication Requirements (0x03), so a central that knows only legacy pairing cannot pair: Android
   before 6.0, Windows 8.x and early Windows 10, iOS and macOS from before LE Secure Connections, Linux before 3.19. Such
   a device pairs with a current system. Legacy pairing is left out because its Just Works and Passkey keys can be
-  computed from a recorded pairing, and the link carries input.
+  computed from a recorded pairing, and the link carries input. A request that does not ask for our identity keys is
+  refused the same way: the bond could never reconnect, as a reconnection advertises from a resolvable private address
+  that only our identity resolving key resolves.
 - L2CAP (`host::l2cap`: the fixed channels, reassembly into one 72 octet buffer that is overwritten after each PDU, a dropped one
   too, as   are the engine's copy of the PDU and the run task's received fragment, fragmenting on demand), LE signalling
   (`host::signal`: the connection parameter update request and command rejects), with the feature `eatt` the credit

@@ -238,17 +238,15 @@ fn random_actions_after_every_stage_keep_the_security_manager_sound() {
     for seed in 1..=STAGE_SEEDS {
         let mut rng = Rng::seeded(seed.wrapping_add(0x5EED));
         for central_id in [false, true] {
-            for our_id in [false, true] {
-                for check in [CheckAt::AfterDhKey, CheckAt::BeforeDhKey] {
-                    for key_pair in [KeyPairAt::BeforePairing, KeyPairAt::OnDemand] {
-                        let variant = Variant { central_id, check, key_pair, our_id };
-                        let (responder, device, central, _) = start_pairing(variant);
-                        chaos(&mut rng, responder, device, central, (false, 1));
-                        let (paired, keyed, sending) = pair_up_to_encryption(variant);
-                        chaos(&mut rng, paired, keyed, sending, (true, 4));
-                        if let Some((bonded, bonding, bonder, _)) = pair(variant) {
-                            chaos(&mut rng, bonded, bonding, bonder, (true, 0));
-                        }
+            for check in [CheckAt::AfterDhKey, CheckAt::BeforeDhKey] {
+                for key_pair in [KeyPairAt::BeforePairing, KeyPairAt::OnDemand] {
+                    let variant = Variant { central_id, check, key_pair };
+                    let (responder, device, central, _) = start_pairing(variant);
+                    chaos(&mut rng, responder, device, central, (false, 1));
+                    let (paired, keyed, sending) = pair_up_to_encryption(variant);
+                    chaos(&mut rng, paired, keyed, sending, (true, 4));
+                    if let Some((bonded, bonding, bonder, _)) = pair(variant) {
+                        chaos(&mut rng, bonded, bonding, bonder, (true, 0));
                     }
                 }
             }
