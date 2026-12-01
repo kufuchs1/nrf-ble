@@ -676,7 +676,8 @@ where
     #[cfg(not(feature = "att-mtu"))]
     assert_eq!(report_map.get(1..), Some(&example::REPORT_MAP[..22]));
     // With `att-mtu` the Read Response holds 64 octets of the Report Map:
-    // with the L2CAP header, three fragments of 27, 27 and 15 octets.
+    // with the L2CAP header, three fragments of 27, 27 and 15 octets, or with
+    // `data-length` one of 69.
     #[cfg(feature = "att-mtu")]
     let pdu: Vec<u8> = {
         link.send(CID_ATT, &read(22 + shift), true);
@@ -684,7 +685,9 @@ where
         let fragments = link.transmit();
         link.ack();
         let lengths: Vec<_> = fragments.iter().map(|entry| (entry.0, entry.1.len())).collect();
-        assert_eq!(lengths, [(true, 27), (false, 27), (false, 15)]);
+        let split: &[(bool, usize)] =
+            if cfg!(feature = "data-length") { &[(true, 69)] } else { &[(true, 27), (false, 27), (false, 15)] };
+        assert_eq!(lengths, split);
         fragments.into_iter().flat_map(|(_, fragment)| fragment).collect()
     };
     #[cfg(feature = "att-mtu")]
@@ -1114,17 +1117,19 @@ fn output_waiting_for_room_goes_out_when_the_link_layer_takes_a_fragment() {
     let mut central = Central::new(linux_request(true, true), local);
     smp(link, &mut tasks, &central.request, false);
 
-    // Our public key and confirm value take four fragments; two fit.
-    link.capacity.set(2);
+    // Our public key and confirm value take four fragments, or with
+    // `data-length` two; half of them fit.
+    let half = if cfg!(feature = "data-length") { 1 } else { 2 };
+    link.capacity.set(half);
     link.send(CID_SECURITY_MANAGER, &central.public_key(), false);
     tasks.step();
-    assert_eq!(link.queue.borrow().len(), 2);
+    assert_eq!(link.queue.borrow().len(), half);
     // Nothing arrives from the central: only the room the link layer
     // returns wakes the run task, which queues the rest.
     let first = link.transmit();
     tasks.step();
     let second = link.transmit();
-    assert_eq!((first.len(), second.len()), (2, 2));
+    assert_eq!((first.len(), second.len()), (half, half));
     link.ack();
     let mut reassembly = Reassembly::new();
     let pdus: Vec<Vec<u8>> = first

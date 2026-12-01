@@ -26,6 +26,7 @@ use crate::{
     pdu::Peer,
 };
 use alloc::{vec, vec::Vec};
+use core::iter::once;
 
 /// The application's side of the table: a battery level of 90 %.
 struct App;
@@ -95,6 +96,24 @@ fn drain(engine: &mut Engine, room: usize, now: Instant) -> Vec<Fragment> {
     fragments
 }
 
+/// Queues every further fragment of the PDU part sent, checking before each
+/// that a notification on the link `epoch` waits for it, then every fragment
+/// after it; returns them all.
+fn drain_after(engine: &mut Engine, epoch: Epoch, now: Instant) -> Vec<Fragment> {
+    let mut fragments = Vec::new();
+    while let Some(fragment) = engine.next_fragment(4) {
+        if !fragment.start() {
+            assert_eq!(engine.notification(epoch, example::BATTERY_LEVEL, &[50]), Err(NotifyError::Busy));
+        }
+        fragments.push(fragment);
+        engine.fragment_sent(now);
+    }
+    fragments
+}
+
+/// Without `data-length` our public key takes three fragments, and a
+/// notification waits for the last; with it the key is one fragment and a
+/// notification may follow at once.
 #[test]
 fn a_notification_never_interleaves_with_the_fragments_of_a_public_key() {
     let mut engine = Engine::new(&example::DB, example::CONFIG);
@@ -119,13 +138,16 @@ fn a_notification_never_interleaves_with_the_fragments_of_a_public_key() {
     let first = assert_some!(engine.next_fragment(4));
     assert!(first.start());
     engine.fragment_sent(at(2));
-    assert_eq!(engine.notification(epoch, example::BATTERY_LEVEL, &[50]), Err(NotifyError::Busy));
-    let rest = drain(&mut engine, 4, at(2));
-    assert_eq!(rest.iter().map(|fragment| (fragment.start(), fragment.bytes().len())).collect::<Vec<_>>(), [
-        (false, 27),
-        (false, 15),
-        (true, 21)
-    ]);
+    let rest = drain_after(&mut engine, epoch, at(2));
+    let lengths: &[(bool, usize)] = if cfg!(feature = "data-length") {
+        &[(true, 69), (true, 21)]
+    } else {
+        &[(true, 27), (false, 27), (false, 15), (true, 21)]
+    };
+    assert_eq!(
+        once(&first).chain(&rest).map(|fragment| (fragment.start(), fragment.bytes().len())).collect::<Vec<_>>(),
+        lengths
+    );
     let fragment = assert_ok!(engine.notification(epoch, example::BATTERY_LEVEL, &[50]));
     assert_eq!(fragment.bytes(), battery_50());
     // The input reports need the encryption the link lacks.
@@ -133,8 +155,9 @@ fn a_notification_never_interleaves_with_the_fragments_of_a_public_key() {
 }
 
 /// With `att-mtu` an ATT response of more than 23 octets takes several
-/// fragments, and a notification waits for the last of them as it does for
-/// a public key.
+/// fragments without `data-length`, and a notification waits for the last
+/// of them as it does for a public key; with `data-length` the response is
+/// one fragment.
 #[cfg(feature = "att-mtu")]
 #[test]
 fn a_notification_never_interleaves_with_the_fragments_of_a_long_response() {
@@ -148,24 +171,18 @@ fn a_notification_never_interleaves_with_the_fragments_of_a_long_response() {
     let answer = drain(&mut engine, 4, at(1));
     assert_eq!(answer.iter().map(Fragment::bytes).collect::<Vec<_>>(), [[3, 0, 4, 0, 0x03, 0x41, 0x00]]);
     // Find Information over the whole table: 15 entries, 62 octets, in
-    // three fragments.
+    // three fragments, or one with `data-length`.
     receive(&mut engine, &mut device, 4, &[0x04, 0x01, 0x00, 0xFF, 0xFF], at(2));
     let first = assert_some!(engine.next_fragment(4));
     assert!(first.start());
     assert_eq!(first.bytes().get(..6), Some(&[62, 0, 4, 0, 0x05, 0x01][..]));
     engine.fragment_sent(at(2));
-    assert_eq!(engine.notification(epoch, example::BATTERY_LEVEL, &[50]), Err(NotifyError::Busy));
-    let second = assert_some!(engine.next_fragment(4));
-    engine.fragment_sent(at(2));
-    assert_eq!(engine.notification(epoch, example::BATTERY_LEVEL, &[50]), Err(NotifyError::Busy));
-    let rest = drain(&mut engine, 4, at(2));
+    let rest = drain_after(&mut engine, epoch, at(2));
+    let lengths: &[(bool, usize)] =
+        if cfg!(feature = "data-length") { &[(true, 66)] } else { &[(true, 27), (false, 27), (false, 12)] };
     assert_eq!(
-        [&first, &second]
-            .into_iter()
-            .chain(&rest)
-            .map(|fragment| (fragment.start(), fragment.bytes().len()))
-            .collect::<Vec<_>>(),
-        [(true, 27), (false, 27), (false, 12)]
+        once(&first).chain(&rest).map(|fragment| (fragment.start(), fragment.bytes().len())).collect::<Vec<_>>(),
+        lengths
     );
     let fragment = assert_ok!(engine.notification(epoch, example::BATTERY_LEVEL, &[50]));
     assert_eq!(fragment.bytes(), battery_50());

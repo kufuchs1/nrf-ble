@@ -187,6 +187,7 @@ fn fragments_from_the_link_layer_carry_their_flags() {
     assert_eq!(pdu.payload, &frame[4..]);
 }
 
+#[cfg(not(feature = "data-length"))]
 #[test]
 fn a_public_key_goes_out_as_27_27_and_15_octets_and_joins_again() {
     let frame = public_key_frame();
@@ -221,6 +222,25 @@ fn a_public_key_goes_out_as_27_27_and_15_octets_and_joins_again() {
     assert_eq!(assert_some!(first.fragment(payload)).bytes(), &frame[27..54]);
     first.advance();
     assert_eq!(assert_some!(first.fragment(payload)).bytes(), &frame[54..]);
+}
+
+/// With `data-length` the link layer takes fragments of up to 251 octets, so
+/// a public key of 4 + 65 octets is one fragment.
+#[cfg(feature = "data-length")]
+#[test]
+fn with_data_length_a_public_key_goes_out_as_one_fragment_of_69_octets() {
+    let frame = public_key_frame();
+    let payload = &frame[4..];
+    let mut segmenter = assert_some!(Segmenter::new(Channel::SecurityManager, payload.len()));
+    let fragment = assert_some!(segmenter.fragment(payload));
+    assert!(fragment.start());
+    assert_eq!(fragment.bytes(), frame);
+    segmenter.advance();
+    assert!(segmenter.is_done());
+    assert!(!segmenter.is_mid_pdu());
+    assert_eq!(segmenter.fragment(payload), None);
+    let pdu = assert_some!(Reassembly::new().push(true, false, fragment.bytes()).map(|pdu| pdu.payload.to_vec()));
+    assert_eq!(pdu, payload);
 }
 
 #[test]

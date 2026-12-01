@@ -732,7 +732,8 @@ fn an_sdu_goes_out_in_k_frames_of_the_peer_s_mps_one_credit_each() {
                 joined.extend_from_slice(frame.get(4..).unwrap_or_default());
             }
             if len == 67 {
-                assert_eq!(fragments, [27, 27, 17]);
+                let split: &[usize] = if cfg!(feature = "data-length") { &[71] } else { &[27, 27, 17] };
+                assert_eq!(fragments, split);
             }
             assert_eq!(fixture.ecfc.kframe(BearerId::FIRST, sdu.len()), None, "one credit, one K-frame");
             fixture.command(0x16, 2, &[0x50, 0x00, 0x01, 0x00], true);

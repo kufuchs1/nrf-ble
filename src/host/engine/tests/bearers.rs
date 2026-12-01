@@ -13,6 +13,7 @@ use super::{
 };
 use crate::host::ecfc::{CLOSE_TIMEOUT, HOLD_MAX, RX_CREDITS, TOP_UP};
 use alloc::{vec, vec::Vec};
+#[cfg(not(feature = "data-length"))]
 use core::iter::once;
 
 /// A Read Request of the Client Supported Features, whose response is
@@ -471,7 +472,8 @@ fn the_bearers_take_turns() {
 
 /// With the peer's MPS of 64 a response of 65 octets goes in two K-frames,
 /// 2 + 62 and 3 octets, each taking a credit; a notification may go between
-/// them, but not inside the first, which takes three fragments.
+/// them, but not inside the first, which takes three fragments (one with
+/// `data-length`).
 #[test]
 fn an_mps_of_64_splits_a_response_with_a_notification_between() {
     let mut sim = Sim::paired(Kernel::linux());
@@ -483,15 +485,16 @@ fn an_mps_of_64_splits_a_response_with_a_notification_between() {
     sim.kernel.request_on(On::Chan(0x0040), &read_report_map());
     sim.deliver();
     let now = sim.at();
+    let split: &[usize] = if cfg!(feature = "data-length") { &[68] } else { &[27, 27, 14] };
     let mut first = Vec::new();
-    for _ in 0_i32..3_i32 {
+    for _ in split {
         first.push(assert_some!(sim.engine.next_fragment(4)));
         sim.engine.fragment_sent(now);
-        if first.len() < 3 {
+        if first.len() < split.len() {
             assert_eq!(sim.engine.notification(sim.epoch, example::BATTERY_LEVEL, &[50]), Err(NotifyError::Busy));
         }
     }
-    assert_eq!(first.iter().map(|fragment| fragment.bytes().len()).collect::<Vec<_>>(), [27, 27, 14]);
+    assert_eq!(first.iter().map(|fragment| fragment.bytes().len()).collect::<Vec<_>>(), split);
     assert_eq!(first.first().and_then(|fragment| fragment.bytes().get(..6)), Some(&[64, 0, 0x40, 0x00, 65, 0][..]));
     let notification = assert_ok!(sim.engine.notification(sim.epoch, example::BATTERY_LEVEL, &[50]));
     assert_eq!(notification.bytes().get(2..4), Some(&[4, 0][..]));
@@ -534,7 +537,9 @@ fn without_credits_a_response_waits_and_cid_4_goes_on() {
 
 /// The central closes a bearer while the first K-frame of its response is
 /// part sent: the K-frame ends, the rest of the response is dropped, and the
-/// Disconnection Response follows.
+/// Disconnection Response follows. With `data-length` a K-frame is one
+/// fragment and never part sent.
+#[cfg(not(feature = "data-length"))]
 #[test]
 fn a_close_in_the_middle_of_a_kframe_finishes_it() {
     let mut sim = Sim::paired(Kernel::linux());

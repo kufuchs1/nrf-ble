@@ -26,10 +26,14 @@
 //! SDUs may come interleaved.
 //!
 //! [`Segmenter`] renders an outgoing PDU fragment by fragment into link layer
-//! payloads of up to [`FRAGMENT_MAX`] (27) octets, from the PDU's payload as
-//! its owner renders it again for each fragment, so no transmit buffer holds
-//! a whole PDU. A fragment is taken from it only once the link layer queued
-//! it, and the engine starts no other PDU while one is part sent
+//! payloads of up to [`FRAGMENT_MAX`] octets, as long as the link layer takes
+//! (27, or 251 with the feature `data-length`), from the PDU's payload as its
+//! owner renders it again for each fragment, so no transmit buffer holds a
+//! whole PDU. The link layer cuts a fragment longer than the link's data
+//! length into data PDUs of that length, so with `data-length` a PDU of up to
+//! 251 octets is one fragment, and goes in one data PDU to a central that
+//! takes that length. A fragment is taken from it only once the link layer
+//! queued it, and the engine starts no other PDU while one is part sent
 //! ([`Segmenter::is_mid_pdu`]), so the fragments of two PDUs never
 //! interleave. With `eatt` it also renders the K-frames of an SDU
 //! (`Segmenter::kframe`), each a PDU of its own to the peer's CID.
@@ -41,7 +45,7 @@ use crate::host::{
 };
 use crate::{
     host::util::{concat_into, wipe},
-    link::AclIn,
+    link::{ACL_MAX, AclIn},
 };
 
 /// Length of the basic L2CAP header: payload length and channel identifier.
@@ -49,9 +53,10 @@ pub const HEADER_LEN: usize = 4;
 /// Largest PDU the host receives, header included: an SMP Pairing Public
 /// Key is 4 + 65 octets.
 pub const RX_MAX: usize = 72;
-/// Largest link layer payload an outgoing fragment fills: the default data
-/// length.
-pub const FRAGMENT_MAX: usize = 27;
+/// Largest link layer payload an outgoing fragment fills: as much as the link
+/// layer takes ([`ACL_MAX`]), 27 octets, or 251 with the feature
+/// `data-length`.
+pub const FRAGMENT_MAX: usize = ACL_MAX;
 /// Channel identifier of the attribute protocol.
 pub const CID_ATT: u16 = 0x0004;
 /// Channel identifier of the LE signalling channel.

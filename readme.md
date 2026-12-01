@@ -192,14 +192,14 @@ without the feature. The host's own:
   for; those of a central are ignored. It is tested against the reference central with known passkeys, end to end
   through the host, with every failure, the timer and the toolbox's sample data of f4, f5 and f6.
 - **`att-mtu`**: the ATT server answers an Exchange MTU Request with 65 instead of 23 (`att::ATT_MAX`), and the fixed
-  channel's ATT MTU becomes the smaller of the client's and 65, at least 23, from the next request on. BlueZ offers
-  517, so in its first discovery after pairing a Read or Read Blob Response carries up to 64 octets of a value, a Find
+  channel's ATT MTU becomes the smaller of the client's and 65, at least 23, from the next request on. BlueZ offers 517,
+  so in its first discovery after pairing a Read or Read Blob Response carries up to 64 octets of a value, a Find
   Information Response up to 15 entries of 16-bit UUIDs and a Read By Type Response up to 9 characteristic declarations,
-  each in up to three link layer fragments: a Report Map of 167 octets takes 3 reads instead of 8. A reconnection with
-  a cached table reads little and gains little. Notifications stay within 20 octets and one fragment, and a dynamic
-  value within 22 octets (`gatt::DYNAMIC_MAX`). The engine's response slot grows from 23 to 65 octets.
-  `att::Server::handle` then takes a slot of `att::ATT_MAX` octets. Runs on the mouse: BlueZ's Exchange MTU of 517
-  gets 65.
+  each in up to three link layer fragments, or with `data-length` in one: a Report Map of 167 octets takes 3 reads
+  instead of 8. A reconnection with a cached table reads little and gains little. Notifications stay within 20 octets
+  and one fragment, and a dynamic value within 22 octets (`gatt::DYNAMIC_MAX`). The engine's response slot grows from 23
+  to 65 octets. `att::Server::handle` then takes a slot of `att::ATT_MAX` octets. Runs on the mouse: BlueZ's Exchange
+  MTU of 517 gets 65.
 - **`eatt`** (implies `att-mtu`): Enhanced ATT as responder. A central opens enhanced bearers with L2CAP's Enhanced
   Credit Based Flow Control mode on SPSM 0x0027 (`host::ecfc`): our CIDs from 0x0040, MTU 65, MPS 67 and 256 credits,
   topped up once 128 are used. A link has 1 enhanced bearer, or up to 2 to 5 with `eatt-bearers-2` to
@@ -253,7 +253,9 @@ what they change in the host:
   directed; 242 and 236 on the nRF51) and no scan response, so `Content::data` puts the TX power level and the
   complete name in the advertising data. The secondary channel runs on LE 1M, or on the nRF52 chips on LE 2M with
   `Advertising::with_secondary_phy(Phy::M2)`, half the airtime for a central that takes it; the nRF51 stays on LE 1M.
-- **`data-length`** (nRF52 chips only): payloads of up to 251 octets each way, about 1.5 KB more static RAM.
+- **`data-length`** (nRF52 chips only): payloads of up to 251 octets each way, about 1.5 KB more static RAM. The host
+  then hands the link layer each outgoing PDU of up to 251 octets as one fragment, which the link layer cuts to the
+  link's data length: a 65-octet ATT response or the SMP public key goes in one packet to a central that takes it.
 - **`event-timing`**: `Link::next_connection_event(epoch)` tells when the link layer listens next and until when a
   fragment queued then still goes out at that event, for a firmware that takes its input just before an event, such as
   a mouse that reads its sensor in time for the report to ride the coming event. A firmware reaches it through
