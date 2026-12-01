@@ -141,6 +141,14 @@ fn the_example_values_are_as_given() {
     assert_eq!(bytes, ppcp_value);
 }
 
+#[test]
+#[should_panic(expected = "preferred connection parameters outside the specification's ranges")]
+fn a_ppcp_with_a_timeout_too_short_for_the_latency_panics() { _ = ppcp(ParamRange::new(6, 6, 30, 10)); }
+
+#[test]
+#[should_panic(expected = "preferred connection parameters outside the specification's ranges")]
+fn a_ppcp_with_a_minimum_interval_above_the_maximum_panics() { _ = ppcp(ParamRange::new(12, 6, 0, 400)); }
+
 /// Checks that the collections of `map` are balanced and returns the
 /// report IDs it declares with the bits of input each report carries.
 fn input_reports(map: &[u8]) -> [(u8, u32); 3] {

@@ -1469,9 +1469,19 @@ const fn input_reports(attrs: &[Attr]) -> u16 {
 /// The Peripheral Preferred Connection Parameters value of `range`:
 /// shortest and longest interval, latency and timeout, each least
 /// significant octet first.
+///
+/// The range has to be within the specification's ranges
+/// ([`ParamRange::is_valid`]); 0xFFFF, which the characteristic allows for
+/// "no specific value", is not one of them.
+///
+/// # Panics
+///
+/// If `range` is outside the specification's ranges; in a `const` item the
+/// build stops instead.
 #[inline]
 #[must_use = "the value is only built"]
 pub const fn ppcp(range: ParamRange) -> [u8; 8] {
+    assert!(range.is_valid(), "preferred connection parameters outside the specification's ranges");
     let [min0, min1] = range.interval_min.to_le_bytes();
     let [max0, max1] = range.interval_max.to_le_bytes();
     let [latency0, latency1] = range.latency.to_le_bytes();

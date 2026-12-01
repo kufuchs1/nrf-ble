@@ -592,8 +592,8 @@ Everything that makes a device what it is lives in the device's own crate, typic
   scan response carries at most 29 octets of it.
 - **The connection parameters** (`link::ParamRange`): the Peripheral Preferred Connection Parameters characteristic
   takes their bytes with `host::gatt::ppcp`, and the host's `engine::Config::new` the same constant for its L2CAP
-  request. `Config::new` stops the build of a `const` configuration whose range is outside the specification's
-  (`ParamRange::is_valid`), which every central would reject.
+  request. `ppcp` and `Config::new` stop the build of a `const` value or configuration whose range is outside the
+  specification's (`ParamRange::is_valid`), which every central would reject.
 - **The advertising**: what it advertises (`host::adv::Content::new`: name, appearance, services, and optionally the
   TX power level with `Content::with_tx_power`) and on which schedules (`host::adv::Schedule::new` over its
   `host::adv::Phase`s, one for pairing and one for reconnecting), joined by `host::adv::Advertising::new` for each
