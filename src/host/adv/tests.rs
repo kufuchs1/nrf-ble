@@ -21,6 +21,11 @@ use nrf_ll::testing;
 const CENTRAL: Peer = Peer::new([1, 2, 3, 4, 5, 6], false);
 /// The central's identity resolving key.
 const CENTRAL_IRK: [u8; 16] = [0x33; 16];
+/// The flags (pairing), the services and the appearance of the example.
+const PAIRING_HEAD: [u8; 13] = [2, 0x01, 0x06, 5, 0x03, 0x12, 0x18, 0x0F, 0x18, 3, 0x19, 0xC1, 0x03];
+/// A Microsoft Swift Pair beacon: manufacturer specific data of company
+/// 0x0006, beacon 0x03, scenario 0x00, the reserved RSSI octet 0x80.
+const SWIFT_PAIR: [u8; 7] = [0x06, 0xFF, 0x06, 0x00, 0x03, 0x00, 0x80];
 
 /// A call as the stand-in records it, with the data copied.
 #[derive(Clone, PartialEq)]
@@ -231,6 +236,44 @@ fn a_name_too_long_for_the_advertising_data_is_complete_in_the_scan_response() {
     assert_eq!(too_long.data(true).err(), Some(Overflow::TooLong));
     // Without discoverability the name does not matter.
     assert_eq!(too_long.data(false).err(), None);
+}
+
+#[cfg(not(feature = "extended-advertising"))]
+#[test]
+fn pairing_data_carries_the_extra_structures_before_the_name() {
+    let content = example::CONTENT.with_extra(&SWIFT_PAIR);
+    let advertising = assert_ok!(Advertising::new(Mode::Pairing, &example::PAIRING, &content));
+    // 13 + 7 octets leave 11: two for the header, then "Example H".
+    let expected = [&PAIRING_HEAD[..], &SWIFT_PAIR, &[10, AD_SHORT_NAME], b"Example H"].concat();
+    assert_eq!(advertising.data().as_bytes(), expected);
+    assert_eq!(advertising.scan().as_bytes(), [&[19, AD_NAME][..], b"Example HID Remote"].concat());
+}
+
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn extended_pairing_data_carries_the_extra_structures_before_the_name() {
+    let content = example::CONTENT.with_extra(&SWIFT_PAIR);
+    let advertising = assert_ok!(Advertising::new(Mode::Pairing, &example::PAIRING, &content));
+    let expected = [&PAIRING_HEAD[..], &SWIFT_PAIR, &[19, AD_NAME], b"Example HID Remote"].concat();
+    assert_eq!(advertising.data().as_bytes(), expected);
+    assert!(advertising.scan().is_empty());
+}
+
+#[test]
+fn reconnection_data_is_without_the_extra_structures() {
+    let bond = bond(false);
+    let content = example::CONTENT.with_extra(&SWIFT_PAIR);
+    let advertising = assert_ok!(Advertising::new(Mode::Reconnect(&bond), &example::RECONNECT, &content));
+    assert_eq!(advertising.data().as_bytes(), &[2, 0x01, 0x04, 5, 0x03, 0x12, 0x18, 0x0F, 0x18, 3, 0x19, 0xC1, 0x03]);
+    assert!(advertising.scan().is_empty());
+}
+
+#[test]
+fn extra_structures_that_do_not_fit_are_refused() {
+    let extra = [0; DATA_MAX - 12];
+    let content = example::CONTENT.with_extra(&extra);
+    assert_eq!(content.data(true).err(), Some(Overflow::TooLong));
+    assert_eq!(content.data(false).err(), None);
 }
 
 #[cfg(feature = "extended-advertising")]

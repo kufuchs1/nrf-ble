@@ -8,7 +8,8 @@
 //! UUIDs and the TX power level. A structure that does not fit is refused with
 //! [`Overflow`] and leaves the data as it was. [`Content`] builds both sets of
 //! a device from its name, appearance and services, which the device defines
-//! ([`Content::new`]).
+//! ([`Content::new`]), and from further encoded structures for pairing mode,
+//! such as a Microsoft Swift Pair beacon ([`Content::with_extra`]).
 //!
 //! # Modes
 //!
@@ -249,12 +250,18 @@ pub struct Advertising<'bond> {
 }
 
 /// What a device advertises: its name, appearance, services and,
-/// optionally, its TX power level.
+/// optionally, its TX power level and further AD structures for pairing
+/// mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Content<'name> {
     /// The appearance (Assigned Numbers, 2.6).
     pub appearance: u16,
+    /// Further AD structures, encoded (length, type, data each), which only
+    /// the advertising data of [`Mode::Pairing`] carries, after the
+    /// appearance: manufacturer specific data such as a Microsoft Swift Pair
+    /// beacon, for instance. Empty by default.
+    pub extra:      &'name [u8],
     /// The complete local name, UTF-8.
     pub name:       &'name [u8],
     /// The 16-bit UUIDs of the services, in the order to list them.
@@ -574,28 +581,32 @@ impl<'name> Content<'name> {
     ///
     /// The advertising data holds the flags (LE General Discoverable only
     /// if `discoverable`, BR/EDR not supported), the services and the
-    /// appearance, and if `discoverable` the name: complete if it fits,
-    /// otherwise shortened at a character boundary to what fits, and then
-    /// complete in the scan response. Without `discoverable` neither holds the
-    /// name, so other devices do not list the device. The TX power level, if
-    /// any, goes in the scan response.
+    /// appearance, and if `discoverable` the [`Self::extra`] structures and
+    /// the name: complete if it fits, otherwise shortened at a character
+    /// boundary to what fits, and then complete in the scan response. Without
+    /// `discoverable` neither holds the name, so other devices do not list the
+    /// device. The TX power level, if any, goes in the scan response.
     ///
     /// With the feature `extended-advertising` there is no scan response: the
     /// advertising data, up to [`DATA_MAX`] octets, holds the TX power level
-    /// after the appearance, and then the name, which is shortened only if it
+    /// after the appearance (and the [`Self::extra`] structures if
+    /// `discoverable`), and then the name, which is shortened only if it
     /// does not fit there. Without `discoverable`, for a reconnection that
     /// may be directed, the data takes six octets less: 239 on the nRF52 chips,
     /// 236 on the nRF51.
     ///
     /// # Errors
     ///
-    /// [`Overflow`] if a structure does not fit, or not even one character
-    /// of the name.
+    /// [`Overflow`] if a structure (the [`Self::extra`] ones included) does
+    /// not fit, or not even one character of the name.
     #[inline]
     pub const fn data(&self, discoverable: bool) -> Result<(Data, Data), Overflow> {
         let flags = if discoverable { LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED } else { BR_EDR_NOT_SUPPORTED };
         let mut adv = Data::new();
         adv.flags(flags)?.services(self.services)?.appearance(self.appearance)?;
+        if discoverable {
+            adv.raw(self.extra)?;
+        }
         self.name_and_power(adv, discoverable)
     }
 
@@ -636,12 +647,19 @@ impl<'name> Content<'name> {
     /// The content of a device named `name` (its complete local name, UTF-8,
     /// as its Device Name characteristic holds it) with `appearance` (the
     /// value of its Appearance characteristic) and the 16-bit UUIDs of
-    /// `services` in the order to list them, without a TX power level.
+    /// `services` in the order to list them, without a TX power level or
+    /// further structures.
     #[inline]
     #[must_use = "the content is only built"]
     pub const fn new(name: &'name [u8], appearance: u16, services: &'name [u16]) -> Self {
-        Self { appearance, name, services, tx_power: None }
+        Self { appearance, extra: &[], name, services, tx_power: None }
     }
+
+    /// The same content with the encoded AD structures `extra` in the
+    /// advertising data of [`Mode::Pairing`] ([`Self::extra`]).
+    #[inline]
+    #[must_use = "the content is only built"]
+    pub const fn with_extra(self, extra: &'name [u8]) -> Self { Self { extra, ..self } }
 
     /// The same content with the TX power level `tx_power` in dBm, or
     /// without one.
@@ -735,6 +753,20 @@ impl Data {
         let (header, body) = target.split_at_mut(2);
         header.copy_from_slice(&[length, kind]);
         body.copy_from_slice(data);
+        self.len = end.saturating_cast();
+        Ok(self)
+    }
+
+    /// Adds `structures`, already encoded, as they are.
+    ///
+    /// # Errors
+    ///
+    /// [`Overflow`] if they do not fit; the data is then unchanged.
+    const fn raw(&mut self, structures: &[u8]) -> Result<&mut Self, Overflow> {
+        let start = self.len();
+        let end = start.saturating_add(structures.len());
+        let target = self.bytes.get_mut(start..end).ok_or(Overflow::TooLong)?;
+        target.copy_from_slice(structures);
         self.len = end.saturating_cast();
         Ok(self)
     }
