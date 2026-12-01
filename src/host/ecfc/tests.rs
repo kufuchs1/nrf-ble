@@ -271,6 +271,24 @@ fn invalid_parameters_are_refused_with_as_many_zeros_as_source_cids() {
 }
 
 #[test]
+fn an_mps_above_65533_is_refused_with_invalid_parameters() {
+    let mut fixture = Fixture::new();
+    let scids = [&0x0040_u16.to_le_bytes()[..], &0x0041_u16.to_le_bytes()[..]].concat();
+    let request = |mps: u16| [&[0x27, 0x00, 64, 0][..], &mps.to_le_bytes(), &[10, 0], &scids].concat();
+    for (identifier, mps) in [(1, 0xFFFE), (2, 0xFFFF)] {
+        // At once, also on a secure link.
+        assert_eq!(fixture.command(0x17, identifier, &request(mps), true), None);
+        assert_eq!(fixture.send_all(), [response(identifier, 0x0C, &[0, 0])], "MPS {mps}");
+        assert!(fixture.states().iter().all(|&state| state == State::Idle));
+        assert!(!fixture.ecfc.is_open(BearerId::FIRST));
+    }
+    // The greatest MPS is accepted.
+    assert_eq!(fixture.command(0x17, 3, &request(0xFFFD), true), None);
+    assert_eq!(fixture.send_all(), [response(3, if BEARERS >= 2 { 0x00 } else { 0x04 }, &expected_dcids(0, 2))]);
+    assert_eq!(fixture.ecfc.bearers[0].peer_mps, 0xFFFD);
+}
+
+#[test]
 fn another_spsm_is_refused_at_once() {
     let mut fixture = Fixture::new();
     let mut data = request_data(&[0x0040, 0x0041], 10);
@@ -489,6 +507,29 @@ fn reconfigure_checks_the_cids_then_the_values_then_the_reductions() {
         assert_some!(assert_some!(fixture.ecfc.kframe(BearerId::FIRST, 65)).fragment(&[0; 65])).bytes().get(..6),
         Some(&[64, 0, 0x60, 0, 65, 0][..])
     );
+}
+
+#[test]
+fn reconfigure_refuses_an_mps_above_65533_and_keeps_the_old_one() {
+    let mut fixture = Fixture::new();
+    fixture.open(1, &[0x0060]);
+    let reconfigure = |on: &mut Fixture, identifier: u8, mps: u16| {
+        let data = [&600_u16.to_le_bytes()[..], &mps.to_le_bytes(), &0x0060_u16.to_le_bytes()].concat();
+        on.command(0x19, identifier, &data, true)
+    };
+    assert_eq!(reconfigure(&mut fixture, 2, 64), Some(vec![0x1A, 2, 0x02, 0x00, 0x00, 0x00]));
+    for (identifier, mps) in [(3, 0xFFFE), (4, 0xFFFF)] {
+        assert_eq!(reconfigure(&mut fixture, identifier, mps), Some(vec![0x1A, identifier, 0x02, 0x00, 0x04, 0x00]));
+        assert_eq!(fixture.ecfc.bearers[0].peer_mps, 64, "MPS {mps}");
+    }
+    // The next K-frame still obeys the MPS of 64.
+    assert_eq!(
+        assert_some!(assert_some!(fixture.ecfc.kframe(BearerId::FIRST, 65)).fragment(&[0; 65])).bytes().get(..6),
+        Some(&[64, 0, 0x60, 0, 65, 0][..])
+    );
+    // The greatest MPS is taken.
+    assert_eq!(reconfigure(&mut fixture, 5, 0xFFFD), Some(vec![0x1A, 5, 0x02, 0x00, 0x00, 0x00]));
+    assert_eq!(fixture.ecfc.bearers[0].peer_mps, 0xFFFD);
 }
 
 #[test]
