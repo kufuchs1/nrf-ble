@@ -110,12 +110,13 @@
 //!   could not be told to be the same central's, and a bond would take the
 //!   place of one that can. It reports [`ConnEvent::Bonded`] only once the
 //!   central acknowledged every fragment sent so far, our Identity Address
-//!   Information among them: the kernel stores its bond only when that PDU
-//!   arrives, and a bond the firmware stored without it would make every
-//!   reconnection fail. The [`crate::host::smp::Bonded`] it gets is `Copy`, so
-//!   the engine overwrites its copy of the keys once the [`Bond`] holds them;
-//!   the security manager overwrites its own Diffie-Hellman key, `MacKey` and
-//!   long term key.
+//!   Information among them, on a link the link layer still runs: the kernel
+//!   stores its bond only when that PDU arrives, and a bond the firmware stored
+//!   without it would make every reconnection fail. A link that ended before
+//!   has nothing in flight and acknowledged nothing. The
+//!   [`crate::host::smp::Bonded`] it gets is `Copy`, so the engine overwrites
+//!   its copy of the keys once the [`Bond`] holds them; the security manager
+//!   overwrites its own Diffie-Hellman key, `MacKey` and long term key.
 //! - It ends the link: [`SECURITY_FAILURE`] when the link is not encrypted
 //!   within the advertising schedule's security deadline (with the feature
 //!   `key-missing`, at once when the central of a reconnection asks for a key
@@ -2030,12 +2031,15 @@ impl Engine {
     }
 
     /// The next call of the link layer to make, given the fragments of the
-    /// link `in_flight` and the time, `now`. With nothing in flight, what
+    /// link `in_flight`, `None` if the link layer has no such link any more,
+    /// and the time, `now`. With nothing in flight on a link that runs, what
     /// waited for the central's acknowledgement goes on: the end of
-    /// discovery counts from then, and [`ConnEvent::Bonded`] is reported.
+    /// discovery counts from then, and [`ConnEvent::Bonded`] is reported. A
+    /// link that is gone acknowledged nothing: its end, which the link layer
+    /// reports next, forgets what waited.
     #[inline]
-    pub fn take_command(&mut self, in_flight: usize, now: Instant) -> Option<Command> {
-        if in_flight == 0
+    pub fn take_command(&mut self, in_flight: Option<usize>, now: Instant) -> Option<Command> {
+        if in_flight == Some(0)
             && let Some(link) = self.link.as_mut()
         {
             if link.inputs == Inputs::Sent {
@@ -2058,7 +2062,7 @@ impl Engine {
         }
         let link = self.link.as_mut()?;
         let (reason, deadline) = link.ending?;
-        if in_flight != 0 && now < deadline {
+        if in_flight != Some(0) && now < deadline {
             return None;
         }
         link.ending = None;

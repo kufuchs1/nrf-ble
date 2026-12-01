@@ -47,6 +47,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use embassy_time::Instant;
+use nrf_ll::testing::set_connected;
 #[cfg(feature = "directed-advertising")]
 use nrf_ll::testing::{self, resolvable_address_with, resolves_with};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -443,7 +444,10 @@ impl Port for MockLink {
         Ok(())
     }
 
-    fn fragments_in_flight(&self, _epoch: Epoch) -> usize { self.queue.borrow().len().strict_add(self.unacked.get()) }
+    fn fragments_in_flight(&self, epoch: Epoch) -> Option<usize> {
+        (self.connected.get() && self.info.get().is_some_and(|info| info.epoch == epoch))
+            .then(|| self.queue.borrow().len().strict_add(self.unacked.get()))
+    }
 
     fn link_info(&self) -> Option<Info> { self.info.get() }
 
@@ -1006,7 +1010,7 @@ fn notifications_keep_two_in_flight_and_one_place_free() {
     link.capacity.set(2);
     link.queue.borrow_mut().push_back((true, vec![0; 4]));
     link.unacked.set(0);
-    assert_eq!(link.fragments_in_flight(conn.epoch()), 1);
+    assert_eq!(link.fragments_in_flight(conn.epoch()), Some(1));
     assert_eq!(conn.try_notify(example::KEYBOARD, &[4; 8]), Err(NotifyError::Busy));
     // An ATT response still takes that place.
     assert_eq!(request_queued(link, &mut tasks, &[0x0A, 0x0D, 0x00]), 2);
@@ -1390,7 +1394,9 @@ fn a_bond_is_reported_only_once_the_central_has_our_identity() {
     let identity = identity(1);
     let advertising = assert_ok!(example::advertising(Mode::Pairing, None));
     let local = local_rpa();
-    for acknowledged in [false, true] {
+    // Acknowledged, ended, or ended while a request of the central still
+    // waits for the host, which runs before the end comes.
+    for (acknowledged, waiting) in [(false, false), (false, true), (true, false)] {
         let mut advertise = pin!(host.advertise(&advertising, &identity));
         assert!(poll(advertise.as_mut()).is_pending());
         tasks.step();
@@ -1427,7 +1433,12 @@ fn a_bond_is_reported_only_once_the_central_has_our_identity() {
             assert_eq!(bond.peer.peer(), Peer::new(CENTRAL_ADDRESS, false));
         } else {
             // The link ends first: the central may never have learned our
-            // identity, and nothing is to be stored.
+            // identity, and nothing is to be stored. A link the link layer
+            // ended has nothing in flight, which acknowledges nothing, also
+            // while the engine still holds it.
+            if waiting {
+                link.send(CID_ATT, &read(example::BATTERY_LEVEL.handle()), true);
+            }
             link.disconnect_link(0x08);
             tasks.step();
             assert_eq!(next!(conn), ConnEvent::Disconnected(0x08));
@@ -1436,7 +1447,21 @@ fn a_bond_is_reported_only_once_the_central_has_our_identity() {
         tasks.step();
         link.calls();
     }
-    assert_eq!(multiplications.get(), 4);
+    assert_eq!(multiplications.get(), 6);
+}
+
+/// The link layer counts nothing in flight on a link that ended: its
+/// [`Port`] reports the link gone, which acknowledges nothing.
+#[test]
+fn the_link_layer_s_count_of_a_link_that_ended_is_none() {
+    let shared = link::Shared::new();
+    let air = link::Link::new(&shared);
+    set_connected(&shared, true);
+    let epoch = Epoch::for_test(1);
+    assert_eq!(Port::fragments_in_flight(&air, epoch), Some(0));
+    assert_eq!(Port::fragments_in_flight(&air, Epoch::for_test(2)), None);
+    set_connected(&shared, false);
+    assert_eq!(Port::fragments_in_flight(&air, epoch), None);
 }
 
 /// Runs a Just Works pairing of a Linux central that sends its identity,

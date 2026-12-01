@@ -68,8 +68,8 @@ fn reconnect(bond: Bond) -> (Engine, Epoch) {
     assert!(connected.is_some(), "connected");
     let epoch = connected.unwrap_or(Epoch::for_test(0));
     engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(0));
-    assert_eq!(engine.take_command(0, at(0)), Some(Command::HoldLatency(true)));
-    assert_eq!(engine.take_command(0, at(0)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
+    assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::HoldLatency(true)));
+    assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
     engine.on_event(&Event::Encryption { on: true, refresh: false, status: 0 }, at(10));
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: true }));
     (engine, epoch)
@@ -150,8 +150,8 @@ fn a_service_changed_subscription_written_before_the_encryption_survives_the_res
     engine.connected(&info(Peer::new([3; 6], true), Some(Peer::new(CENTRAL_IDENTITY, false))), at(0));
     let epoch = assert_some!(engine.epoch());
     engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(6));
-    assert_eq!(engine.take_command(0, at(6)), Some(Command::HoldLatency(true)));
-    assert_eq!(engine.take_command(0, at(6)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
+    assert_eq!(engine.take_command(Some(0), at(6)), Some(Command::HoldLatency(true)));
+    assert_eq!(engine.take_command(Some(0), at(6)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
     receive_as(&mut engine, &mut device, 4, &[0x12, 7, 0, 0x02, 0x00], false, at(7));
     assert_eq!(att_pdus(&drain(&mut engine, 4, at(7))), [[0x13]]);
     assert_eq!(engine.take_event(epoch), None, "nothing to store before the restore");
@@ -472,7 +472,7 @@ fn a_bond_from_a_table_without_service_changed_gets_no_indication_it_never_enabl
 /// in flight.
 fn commands(engine: &mut Engine, now: Instant) -> Vec<Command> {
     let mut taken = Vec::new();
-    while let Some(command) = engine.take_command(0, now) {
+    while let Some(command) = engine.take_command(Some(0), now) {
         taken.push(command);
     }
     taken

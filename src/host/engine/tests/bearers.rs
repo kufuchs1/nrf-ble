@@ -143,7 +143,7 @@ fn a_hold_waits_for_an_encryption_under_way() {
     sim.pump();
     let now = sim.at();
     sim.engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, now);
-    assert!(matches!(sim.engine.take_command(0, now), Some(Command::LtkReply { epoch: _, key: Some(_) })));
+    assert!(matches!(sim.engine.take_command(Some(0), now), Some(Command::LtkReply { epoch: _, key: Some(_) })));
     sim.advance(HOLD_MAX.as_millis() + 500);
     assert_eq!(answers(&sim), []);
     sim.engine.on_event(&Event::Encryption { on: true, refresh: false, status: 0 }, sim.at());
@@ -189,7 +189,10 @@ fn an_encrypted_request_with_the_host_s_key_is_not_held() {
         if key {
             let now = sim.at();
             sim.engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, now);
-            assert!(matches!(sim.engine.take_command(0, now), Some(Command::LtkReply { epoch: _, key: Some(_) })));
+            assert!(matches!(
+                sim.engine.take_command(Some(0), now),
+                Some(Command::LtkReply { epoch: _, key: Some(_) })
+            ));
         }
         sim.kernel.encrypted = true;
         sim.kernel.connect_eatt(2);
@@ -216,7 +219,7 @@ fn an_encrypted_att_pdu_answers_the_held_request() {
     assert_eq!(answers(&sim), []);
     let now = sim.at();
     sim.engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, now);
-    assert!(matches!(sim.engine.take_command(0, now), Some(Command::LtkReply { epoch: _, key: Some(_) })));
+    assert!(matches!(sim.engine.take_command(Some(0), now), Some(Command::LtkReply { epoch: _, key: Some(_) })));
     sim.kernel.encrypted();
     sim.kernel.request_on(On::Fixed, &read_features());
     sim.pump();
@@ -728,7 +731,7 @@ fn a_failed_encryption_refuses_the_held_requests() {
     sim.pump();
     let now = sim.at();
     sim.engine.on_event(&Event::LtkRequest { ediv: 0x1234, rand: [7; 8] }, now);
-    assert!(sim.engine.take_command(0, now).is_some());
+    assert!(sim.engine.take_command(Some(0), now).is_some());
     sim.pump();
     assert_eq!(answers(&sim), [(0x0008, vec![0, 0])]);
     assert!(sim.kernel.escalated);

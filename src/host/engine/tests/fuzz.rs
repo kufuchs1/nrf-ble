@@ -99,7 +99,8 @@ impl Air {
             }
         }
         taken = 0;
-        while self.engine.take_command(self.rng.below(4), now).is_some() {
+        // Up to three fragments in flight, or a link the link layer ended.
+        while self.engine.take_command(Some(self.rng.below(5)).filter(|&count| count < 4), now).is_some() {
             taken = taken.saturating_add(1);
             assert!(taken < DRAIN_MAX, "the engine's commands never end");
         }

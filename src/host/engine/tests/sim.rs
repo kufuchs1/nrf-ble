@@ -657,7 +657,7 @@ impl Sim {
         let now = self.at();
         self.engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, now);
         assert!(matches!(
-            self.engine.take_command(0, now),
+            self.engine.take_command(Some(0), now),
             Some(Command::LtkReply { epoch: _, key: Some([0x77, ..]) })
         ));
         self.engine.on_event(&Event::Encryption { on: true, refresh: false, status: 0 }, now);
@@ -691,7 +691,7 @@ impl Sim {
             self.deliver();
             let fragments = drain(&mut self.engine, 4, now);
             // The central acknowledges every fragment.
-            while self.engine.take_command(0, now).is_some() {}
+            while self.engine.take_command(Some(0), now).is_some() {}
             for fragment in &fragments {
                 self.kernel.receive(fragment);
             }
@@ -710,7 +710,7 @@ impl Sim {
         engine.connected(&info(Peer::new([3; 6], true), Some(Peer::new(CENTRAL_IDENTITY, false))), at(0));
         let connected = engine.epoch();
         assert!(connected.is_some(), "connected");
-        assert_eq!(engine.take_command(0, at(0)), Some(Command::HoldLatency(true)));
+        assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::HoldLatency(true)));
         Self { device: Device(9), engine, epoch: connected.unwrap_or(Epoch::for_test(0)), kernel, now: 0 }
     }
 

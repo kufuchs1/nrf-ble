@@ -590,8 +590,10 @@ pub trait Port: Control + Sync {
     /// As [`crate::link::Link::disconnect`].
     fn end_link(&self, epoch: Epoch, reason: u8) -> Result<(), link::Error>;
 
-    /// [`crate::link::Link::in_flight`].
-    fn fragments_in_flight(&self, epoch: Epoch) -> usize;
+    /// [`crate::link::Link::in_flight`], or `None` once the link `epoch` is
+    /// gone: a link that ended has nothing in flight, which acknowledges
+    /// nothing.
+    fn fragments_in_flight(&self, epoch: Epoch) -> Option<usize>;
 
     /// [`crate::link::Link::info`].
     fn link_info(&self) -> Option<Info>;
@@ -1143,7 +1145,7 @@ where
         let now = self.port.now();
         let engine = &mut state.engine;
         engine.on_time(now);
-        let in_flight = engine.epoch().map_or(0, |epoch| self.port.fragments_in_flight(epoch));
+        let in_flight = engine.epoch().and_then(|epoch| self.port.fragments_in_flight(epoch));
         while let Some(command) = engine.take_command(in_flight, now) {
             // A link that ended needs no answer: its event follows.
             let _gone: Result<(), link::Error> = match command {
@@ -1359,7 +1361,8 @@ where
     {
         self.with(|state| {
             let result = take(&state.engine).and_then(|fragment| {
-                if self.port.queue_room() < 2 || self.port.fragments_in_flight(epoch) >= state.engine.notify_depth() {
+                let in_flight = self.port.fragments_in_flight(epoch).ok_or(NotifyError::Disconnected)?;
+                if self.port.queue_room() < 2 || in_flight >= state.engine.notify_depth() {
                     return Err(NotifyError::Busy);
                 }
                 #[expect(
@@ -1392,7 +1395,14 @@ impl Port for Link<'_> {
     fn end_link(&self, epoch: Epoch, reason: u8) -> Result<(), link::Error> { self.disconnect(epoch, reason) }
 
     #[inline]
-    fn fragments_in_flight(&self, epoch: Epoch) -> usize { self.in_flight(epoch) }
+    fn fragments_in_flight(&self, epoch: Epoch) -> Option<usize> {
+        // The count first: it reads 0 once the link ended, and the epochs
+        // only grow, so a link that ends between the two reads is gone by
+        // the second. The payload timeout is read only for that: like every
+        // call for the link `epoch`, it fails once the link is gone.
+        let count = self.in_flight(epoch);
+        self.payload_timeout(epoch).ok().map(|_| count)
+    }
 
     #[inline]
     fn link_info(&self) -> Option<Info> { self.info() }

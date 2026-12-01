@@ -263,15 +263,15 @@ fn the_parameter_request_leaves_the_last_place_to_responses() {
     let epoch = assert_some!(engine.epoch());
     engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(0));
     // The latency hold, then the key.
-    assert_eq!(engine.take_command(0, at(0)), Some(Command::HoldLatency(true)));
-    assert_eq!(engine.take_command(0, at(0)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
-    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::HoldLatency(true)));
+    assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
+    assert_eq!(engine.take_command(Some(0), at(0)), None);
     engine.on_event(&Event::Encryption { on: true, refresh: false, status: 0 }, at(10));
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: true }));
     // No input report configuration was written: the fallback.
     assert_eq!(engine.next_deadline(), Some(at(1010)));
     engine.on_time(at(1010));
-    assert_eq!(engine.take_command(0, at(1010)), Some(Command::HoldLatency(false)));
+    assert_eq!(engine.take_command(Some(0), at(1010)), Some(Command::HoldLatency(false)));
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Ready));
     assert_eq!(engine.next_deadline(), Some(at(1510)));
     engine.on_time(at(1510));
@@ -287,7 +287,7 @@ fn the_parameter_request_leaves_the_last_place_to_responses() {
     // The engine never asks twice on a link, and the link layer's end
     // releases nothing more.
     engine.on_event(&Event::Disconnected(0x13), at(40_000));
-    assert_eq!(engine.take_command(0, at(40_000)), Some(Command::HoldLatency(false)));
+    assert_eq!(engine.take_command(Some(0), at(40_000)), Some(Command::HoldLatency(false)));
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Disconnected(0x13)));
     assert!(!engine.has_output());
 }
@@ -312,7 +312,7 @@ fn pair(
     engine.connected(&info(peer, None), at(0));
     let epoch = engine.epoch();
     assert!(epoch.is_some(), "connected");
-    assert_eq!(engine.take_command(0, at(0)), Some(Command::HoldLatency(true)));
+    assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::HoldLatency(true)));
     (epoch.unwrap_or(Epoch::for_test(0)), pair_link(engine, device, central_id, at(0)))
 }
 
@@ -354,7 +354,7 @@ fn pair_link(engine: &mut Engine, device: &mut Device, central_id: bool, now: In
     engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, now);
     let mut ltk = central.ltk;
     ltk.reverse();
-    assert_eq!(engine.take_command(0, now), Some(Command::LtkReply { epoch, key: Some(ltk) }));
+    assert_eq!(engine.take_command(Some(0), now), Some(Command::LtkReply { epoch, key: Some(ltk) }));
     engine.on_event(&Event::Encryption { on: true, refresh: false, status: 0 }, now);
     ltk
 }
@@ -373,9 +373,9 @@ fn the_bond_is_built_from_the_address_on_the_air_without_the_central_s_identity(
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
     assert_eq!(engine.take_event(epoch), None);
     assert!(engine.has_output(), "the glue waits for the acknowledgement");
-    assert_eq!(engine.take_command(2, at(0)), None);
+    assert_eq!(engine.take_command(Some(2), at(0)), None);
     assert_eq!(engine.take_event(epoch), None);
-    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_command(Some(0), at(0)), None);
     assert!(!engine.has_output());
     let Some(ConnEvent::Bonded(bond)) = ({
         let value = engine.take_event(epoch);
@@ -402,7 +402,7 @@ fn a_central_on_a_private_address_without_an_identity_gets_no_bond() {
     // Our identity keys go out, the central sends none.
     assert_eq!(drain(&mut engine, 4, at(0)).len(), 2);
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
-    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_command(Some(0), at(0)), None);
     assert_eq!(engine.take_event(epoch), None, "no bond is reported");
     assert!(engine.bond().is_none());
     // The link stays, encrypted with the pairing's key.
@@ -423,29 +423,29 @@ fn a_key_refresh_without_a_bond_gets_the_pairing_s_key_until_the_link_ends() {
     let (epoch, ltk) = pair(&mut engine, &mut device, &identity, rpa, false);
     assert_eq!(drain(&mut engine, 4, at(0)).len(), 2);
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
-    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_command(Some(0), at(0)), None);
     assert_eq!(engine.take_event(epoch), None, "no bond is reported");
     assert!(engine.bond().is_none());
     for millis in [5, 50] {
         engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(millis));
-        assert_eq!(engine.take_command(0, at(millis)), Some(Command::LtkReply { epoch, key: Some(ltk) }));
+        assert_eq!(engine.take_command(Some(0), at(millis)), Some(Command::LtkReply { epoch, key: Some(ltk) }));
         engine.on_event(&Event::Encryption { on: true, refresh: true, status: 0 }, at(millis.strict_add(1)));
         assert_eq!(engine.security(epoch), Some(Sec::Encrypted));
         assert_eq!(engine.take_event(epoch), None, "a refresh reports nothing");
     }
     // Only for EDIV 0 and Rand 0, as the bond's key.
     engine.on_event(&Event::LtkRequest { ediv: 1, rand: [0; 8] }, at(60));
-    assert_eq!(engine.take_command(0, at(60)), Some(Command::LtkReply { epoch, key: None }));
+    assert_eq!(engine.take_command(Some(0), at(60)), Some(Command::LtkReply { epoch, key: None }));
     // The key ends with the link: the next link from the same address finds
     // none.
     engine.on_event(&Event::Disconnected(0x13), at(70));
-    assert_eq!(engine.take_command(0, at(70)), Some(Command::HoldLatency(false)));
+    assert_eq!(engine.take_command(Some(0), at(70)), Some(Command::HoldLatency(false)));
     let mut next = info(rpa, None);
     next.epoch = Epoch::for_test(2);
     engine.connected(&next, at(80));
-    assert_eq!(engine.take_command(0, at(80)), Some(Command::HoldLatency(true)));
+    assert_eq!(engine.take_command(Some(0), at(80)), Some(Command::HoldLatency(true)));
     engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(80));
-    assert_eq!(engine.take_command(0, at(80)), Some(Command::LtkReply { epoch: next.epoch, key: None }));
+    assert_eq!(engine.take_command(Some(0), at(80)), Some(Command::LtkReply { epoch: next.epoch, key: None }));
 }
 
 #[test]
@@ -460,7 +460,7 @@ fn an_all_zero_identity_address_is_no_identity_address() {
     receive_as(&mut engine, &mut device, 6, &pdu::<17>(IDENTITY_INFORMATION, &[0x5A; 16]), true, at(0));
     receive_as(&mut engine, &mut device, 6, &[IDENTITY_ADDRESS_INFORMATION, 0x00, 0, 0, 0, 0, 0, 0], true, at(0));
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
-    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_command(Some(0), at(0)), None);
     assert_eq!(engine.take_event(epoch), None, "no bond is reported");
     assert!(engine.bond().is_none());
 }
@@ -483,7 +483,7 @@ fn an_all_zero_key_from_the_central_is_no_key() {
     address[2..].copy_from_slice(&CENTRAL_IDENTITY);
     receive_as(&mut engine, &mut device, 6, &address, true, at(0));
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
-    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_command(Some(0), at(0)), None);
     let Some(ConnEvent::Bonded(bond)) = ({
         let value = engine.take_event(epoch);
         assert!(matches!(value, Some(ConnEvent::Bonded(_))), "no bond");
@@ -518,11 +518,11 @@ fn a_key_refresh_on_the_link_that_bonded_gets_the_bond_s_key_from_a_private_addr
     address[2..].copy_from_slice(&CENTRAL_IDENTITY);
     receive_as(&mut engine, &mut device, 6, &address, true, at(0));
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
-    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_command(Some(0), at(0)), None);
     assert!(matches!(engine.take_event(epoch), Some(ConnEvent::Bonded(_))), "no bond");
     // The central pauses the encryption and starts it again: the bond's key.
     engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(5));
-    assert_eq!(engine.take_command(0, at(5)), Some(Command::LtkReply { epoch, key: Some(ltk) }));
+    assert_eq!(engine.take_command(Some(0), at(5)), Some(Command::LtkReply { epoch, key: Some(ltk) }));
     engine.on_event(&Event::Encryption { on: true, refresh: true, status: 0 }, at(6));
     assert_eq!(engine.security(epoch), Some(Sec::Encrypted));
 }
@@ -561,8 +561,8 @@ fn reconnect(bond: Bond) -> (Engine, Epoch) {
     assert!(connected.is_some(), "connected");
     let epoch = connected.unwrap_or(Epoch::for_test(0));
     engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(0));
-    assert_eq!(engine.take_command(0, at(0)), Some(Command::HoldLatency(true)));
-    assert_eq!(engine.take_command(0, at(0)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
+    assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::HoldLatency(true)));
+    assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
     (engine, epoch)
 }
 
@@ -603,7 +603,7 @@ fn the_bond_takes_the_client_features_written_while_pairing() {
         let all = [fragments, drain(&mut engine, 4, at(0))].concat();
         assert_eq!(att_pdus(&all), [[0x13]]);
         assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
-        assert_eq!(engine.take_command(0, at(0)), None);
+        assert_eq!(engine.take_command(Some(0), at(0)), None);
         let Some(ConnEvent::Bonded(bond)) = ({
             let value = engine.take_event(epoch);
             assert!(matches!(value, Some(ConnEvent::Bonded(_))), "no bond");

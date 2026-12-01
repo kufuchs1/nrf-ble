@@ -302,7 +302,9 @@ layer task (`controller::run`) and the host share:
   needs and ignores the rest.
 - **Sending:** `try_send` queues one fragment of up to 27 octets (251 with `data-length`), `tx_room` gives the free
   room, `tx_room_changed` waits until the link layer took a fragment or the central acknowledged some, and `in_flight`
-  counts the fragments the central has not acknowledged, which bounds the notifications in flight.
+  counts the fragments the central has not acknowledged, which bounds the notifications in flight. It reads 0 once the
+  link ended, so the host checks after it that the link still runs: the end of a link acknowledges nothing, and no
+  `ConnEvent::Bonded` comes for a link that ended before the central acknowledged our identity.
 - **Link information:** `Link::info` gives the central's address on the air with its type, its resolved identity
   separately, our own address on the air and the parameters: pairing uses the addresses on the air.
 - **Long term key:** `ltk_reply` takes the key least significant octet first. Answered without a key, the start of the
