@@ -704,3 +704,29 @@ fn every_signalling_request_of_a_burst_is_answered() {
         [1_u8, 2, 3].map(|identifier| { [6, 0, 5, 0, 0x01, identifier, 2, 0, 0, 0] })
     );
 }
+
+/// The mouse's and the keyboard's ranges, 7.5 ms with a latency of 30 and a
+/// 4 s timeout, and 15 ms with a latency of 60 and a 6 s timeout, pass the
+/// check while the build evaluates it.
+const _: [Config; 2] = [
+    Config::new(Some(ParamRange::new(6, 6, 30, 400)), Unclaimed::Keep),
+    Config::new(Some(ParamRange::new(12, 12, 60, 600)), Unclaimed::Keep),
+];
+
+#[test]
+#[should_panic(expected = "params outside the specification's ranges")]
+fn a_configuration_with_a_minimum_interval_above_the_maximum_panics() {
+    _ = Config::new(Some(ParamRange::new(12, 6, 0, 600)), Unclaimed::Keep);
+}
+
+#[test]
+#[should_panic(expected = "params outside the specification's ranges")]
+fn a_configuration_with_a_timeout_too_short_for_the_latency_panics() {
+    _ = Config::new(Some(ParamRange::new(12, 12, 30, 10)), Unclaimed::Keep);
+}
+
+#[test]
+fn a_configuration_without_params_or_with_valid_ones_is_built() {
+    assert_eq!(Config::new(None, Unclaimed::Keep).params, None);
+    assert_eq!(Config::new(Some(example::PARAMS), Unclaimed::Keep).params, Some(example::PARAMS));
+}

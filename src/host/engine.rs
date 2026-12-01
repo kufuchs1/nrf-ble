@@ -361,7 +361,8 @@ pub struct Config {
     /// [`NOTIFY_DEPTH`] unless [`Self::with_notify_depth`] changes it.
     pub notify_depth: u8,
     /// The connection parameters to ask for once ATT is idle, `None` to keep
-    /// the central's.
+    /// the central's. [`Self::new`] checks that they are in the
+    /// specification's ranges; the engine asks for them as they are.
     pub params:       Option<ParamRange>,
     /// What pairing protects against: Just Works by default, Passkey Entry
     /// as a keyboard with [`Self::with_security`].
@@ -649,9 +650,18 @@ pub enum Unclaimed {
 impl Config {
     /// A configuration asking for `params` and treating a link nobody waits
     /// for as `unclaimed` says.
+    ///
+    /// # Panics
+    ///
+    /// If `params` is outside the specification's ranges
+    /// ([`ParamRange::is_valid`]), which every central would reject; in a
+    /// `const` item the build stops instead.
     #[inline]
     #[must_use = "the configuration is only built"]
     pub const fn new(params: Option<ParamRange>, unclaimed: Unclaimed) -> Self {
+        if let Some(range) = params {
+            assert!(range.is_valid(), "params outside the specification's ranges");
+        }
         Self {
             notify_depth: NOTIFY_DEPTH,
             params,
