@@ -292,6 +292,61 @@ fn the_parameter_request_leaves_the_last_place_to_responses() {
     assert!(!engine.has_output());
 }
 
+/// A client that reads a value every 900 ms keeps ATT from ever being idle
+/// for [`READY_IDLE`]: discovery counts as over [`READY_MAX`] after the
+/// encryption all the same. Traffic that pauses before still ends discovery
+/// only after a second of idle.
+#[test]
+fn a_client_that_never_pauses_gets_ready_at_the_latest_ready_max_after_the_encryption() {
+    let identity = identity();
+    let encrypted_at: u64 = 10;
+    let cap = encrypted_at.strict_add(READY_MAX.as_millis());
+    // The reads stop after `reads`, or go on past the cap.
+    for reads in [3_u64, 100] {
+        let bond = Bond::new(
+            IdentityAddress::valid(Peer::new(CENTRAL_IDENTITY, false)),
+            None,
+            [0x77; 16],
+            identity.variant(),
+            &example::DB,
+        );
+        let mut engine = Engine::new(&example::DB, example::CONFIG);
+        let mut device = Device(9);
+        engine.advertise(false, &identity, Some(bond), Duration::from_secs(20));
+        engine.connected(&info(Peer::new([3; 6], true), Some(Peer::new(CENTRAL_IDENTITY, false))), at(0));
+        let epoch = assert_some!(engine.epoch());
+        engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(0));
+        assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::HoldLatency(true)));
+        assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
+        engine.on_event(&Event::Encryption { on: true, refresh: false, status: 0 }, at(encrypted_at));
+        assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: true }));
+        let [handle0, handle1] = example::BATTERY_LEVEL.handle().to_le_bytes();
+        let mut last = encrypted_at;
+        for read in 0..reads {
+            let now = encrypted_at.strict_add(500).strict_add(read.strict_mul(900));
+            if now >= cap {
+                break;
+            }
+            engine.on_time(at(now));
+            assert_eq!(engine.take_command(Some(0), at(now)), None, "the latency is held at {now}");
+            assert_eq!(engine.take_event(epoch), None, "no Ready at {now}");
+            receive_as(&mut engine, &mut device, 4, &[0x0A, handle0, handle1], true, at(now));
+            assert_eq!(att_pdus(&drain(&mut engine, 4, at(now))), [vec![0x0B, 90]]);
+            last = now;
+        }
+        let ready = last.strict_add(READY_IDLE.as_millis()).min(cap);
+        assert_eq!(engine.next_deadline(), Some(at(ready)));
+        engine.on_time(at(ready.strict_sub(1)));
+        assert_eq!(engine.take_event(epoch), None);
+        engine.on_time(at(ready));
+        assert_eq!(engine.take_command(Some(0), at(ready)), Some(Command::HoldLatency(false)));
+        assert_eq!(engine.take_event(epoch), Some(ConnEvent::Ready));
+        if reads == 3 {
+            assert!(ready < cap, "the idle second came first");
+        }
+    }
+}
+
 /// Pairs `engine` with a Linux central at `peer` that is to send its
 /// identity keys if `central_id`, up to the encryption; returns the link's
 /// epoch and the key.

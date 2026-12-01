@@ -107,6 +107,9 @@ configuration write, and drops reports before it, so discovery counts as over:
 
 - once the central acknowledged that Write Response and ATT has been idle for `INPUTS_IDLE` (100 ms) since;
 - without such a write, once ATT has been idle for `READY_IDLE` (1 s) on the encrypted link;
+- at the latest `READY_MAX` (10 s) after the encryption, for a client whose ATT traffic never pauses that long, such as
+  a tool that reads a value more often than once a second: chosen far longer than a discovery, which takes a few
+  seconds with the latency held.
 
 A bonded reconnection takes the first path too: BlueZ gives each connection a new GATT client, whose first
 notification registration of a characteristic writes its descriptor (`register_notify` in `shared/gatt-client.c`),

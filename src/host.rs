@@ -484,7 +484,8 @@ pub enum ConnEvent {
     /// Discovery is over: the link is encrypted, the central has our
     /// response to its last input report configuration write, and ATT has
     /// been idle for [`engine::INPUTS_IDLE`] since (or, without such a write,
-    /// for [`engine::READY_IDLE`]). `BlueZ` still needs a moment to create its
+    /// for [`engine::READY_IDLE`]), or at the latest [`engine::READY_MAX`]
+    /// after the encryption. `BlueZ` still needs a moment to create its
     /// input device: the application waits a settle time, measured on the
     /// hardware, before its first report.
     Ready,

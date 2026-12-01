@@ -52,7 +52,10 @@
 //!   for [`INPUTS_IDLE`] since: `BlueZ` creates its input device only once it
 //!   received that response, and drops the reports before it. Without such a
 //!   write, as with a table without input reports, ATT is to be idle for
-//!   [`READY_IDLE`] on the encrypted link.
+//!   [`READY_IDLE`] on the encrypted link. Either way discovery counts as over
+//!   at the latest [`READY_MAX`] after the encryption, so a client whose ATT
+//!   traffic never pauses that long still gets the link's input and its
+//!   latency.
 //! - Once ATT has been idle for [`PARAMS_IDLE`], it asks for the connection
 //!   parameters of its [`Config`] with the L2CAP request, once per link and
 //!   only if the link has others: the same constant as the Peripheral Preferred
@@ -248,6 +251,14 @@ pub const INPUTS_IDLE: Duration = Duration::from_millis(100);
 /// the gaps of `BlueZ`'s discovery, so a reconnection whose writes come late
 /// still waits for them.
 pub const READY_IDLE: Duration = Duration::from_millis(1000);
+/// The longest wait for the end of discovery after the encryption.
+///
+/// A client whose ATT traffic never pauses for [`INPUTS_IDLE`] or
+/// [`READY_IDLE`], a tool polling a value more often than once a second,
+/// gets [`ConnEvent::Ready`] and the latency then. It is chosen far longer
+/// than a discovery of a whole table by `BlueZ`, which takes a few seconds
+/// with the latency held.
+pub const READY_MAX: Duration = Duration::from_secs(10);
 /// The time ATT is to be idle before the connection parameters are asked
 /// for.
 pub const PARAMS_IDLE: Duration = Duration::from_millis(1500);
@@ -519,8 +530,9 @@ struct LinkState {
     bonded:          bool,
     /// Where the link is after the encryption.
     discovery:       Discovery,
-    /// Whether the link is encrypted with a key the host gave.
-    encrypted:       bool,
+    /// When the link became encrypted with a key the host gave, `None` while
+    /// it is not.
+    encrypted:       Option<Instant>,
     /// Ending once the link layer has no fragment in flight, or at the
     /// instant: the reason.
     ending:          Option<(u8, Instant)>,
@@ -735,7 +747,7 @@ impl Engine {
         let received = if encrypted && link.key.is_some() { Sec::Encrypted } else { Sec::Open };
         if received == Sec::Encrypted {
             // Proof of the encryption, which its event may follow later.
-            link.encrypted = true;
+            link.encrypted.get_or_insert(now);
             link.security = None;
             #[cfg(feature = "eatt")]
             self.ecfc.resolve_holds();
@@ -890,7 +902,7 @@ impl Engine {
             asking:          None,
             bonded:          false,
             discovery:       Discovery { .. },
-            encrypted:       false,
+            encrypted:       None,
             ending:          None,
             fate:            Fate { .. },
             info:            *info,
@@ -990,7 +1002,7 @@ impl Engine {
     fn ecfc_command(&mut self, code: u8, identifier: u8, pdu: &[u8], encrypted: bool, now: Instant) {
         let Some(link) = self.link.as_ref() else { return };
         let proof = encrypted && link.key.is_some();
-        let secure = proof || link.encrypted;
+        let secure = proof || link.encrypted.is_some();
         if proof {
             self.ecfc.resolve_holds();
         }
@@ -1014,7 +1026,7 @@ impl Engine {
             && let Some(key) = link.key
         {
             if on {
-                link.encrypted = true;
+                link.encrypted.get_or_insert(now);
                 link.security = None;
                 link.activity = now;
                 if !refresh {
@@ -1104,7 +1116,7 @@ impl Engine {
         let Some(link) = self.link.as_ref() else { return };
         if self.directed_unanswered != Some(link.info.epoch)
             || link.info.directed
-            || !link.encrypted
+            || link.encrypted.is_none()
             || link.key != Some(Key::Bond)
         {
             return;
@@ -1355,7 +1367,7 @@ impl Engine {
     /// The security of the link: encrypted once it is with a key the host
     /// gave, raised with the feature `passkey` ([`Self::security`]).
     const fn level(&self) -> Sec {
-        let encrypted = self.link.as_ref().is_some_and(const |link| link.encrypted);
+        let encrypted = self.link.as_ref().is_some_and(const |link| link.encrypted.is_some());
         let encryption = if encrypted { Sec::Encrypted } else { Sec::Open };
         #[cfg(feature = "passkey")]
         let level = self.raised(encryption);
@@ -1399,7 +1411,7 @@ impl Engine {
             warn!("no key for the central's request");
         }
         self.commands.ltk = Some((link.info.epoch, answer.map(|(key, _)| key)));
-        if answer.is_none() && !link.encrypted {
+        if answer.is_none() && link.encrypted.is_none() {
             self.encryption(false, false, now);
         }
     }
@@ -1434,7 +1446,7 @@ impl Engine {
     #[must_use = "the deadline is only read"]
     pub fn next_deadline(&self) -> Option<Instant> {
         let link = self.link.as_ref()?;
-        let ready = (link.encrypted && !link.discovery.ready).then(|| link.activity.checked_add(link.ready_idle()));
+        let ready = link.ready_at().filter(|_| !link.discovery.ready);
         let params = (link.discovery.ready && !link.asked && self.config.params.is_some())
             .then(|| link.activity.checked_add(PARAMS_IDLE));
         let confirmation = match link.transaction {
@@ -1444,7 +1456,7 @@ impl Engine {
         [
             self.smp.deadline(),
             link.security,
-            ready.flatten(),
+            ready,
             params.flatten(),
             link.asking,
             confirmation,
@@ -1673,7 +1685,7 @@ impl Engine {
         }
         let timed_out = matches!(link.transaction, Transaction::Waiting(deadline) if now >= deadline);
         let idle = now.checked_duration_since(link.activity).unwrap_or(Duration::MIN);
-        if link.encrypted && !link.discovery.ready && idle >= link.ready_idle() {
+        if !link.discovery.ready && link.ready_at().is_some_and(|at| now >= at) {
             link.discovery.ready = true;
             self.events.flags |= EV_READY;
             self.events.changed = true;
@@ -1776,7 +1788,7 @@ impl Engine {
                 self.events.flags |= EV_PASSKEY;
             },
             Outcome::Refused(reason) => {
-                if link.encrypted {
+                if link.encrypted.is_some() {
                     // The link keeps the key it is encrypted with, and our
                     // Pairing Failed tells the central: nothing changes, as
                     // with Zephyr's smp_error, which keeps the link.
@@ -2179,6 +2191,15 @@ impl Engine {
 }
 
 impl LinkState {
+    /// When discovery counts as over on the encrypted link, `None` while it
+    /// is not encrypted: once ATT has been idle for [`Self::ready_idle`], or
+    /// [`READY_MAX`] after the encryption, whichever comes first.
+    fn ready_at(&self) -> Option<Instant> {
+        let encrypted = self.encrypted?;
+        let idle = self.activity.checked_add(self.ready_idle()).unwrap_or(Instant::MAX);
+        Some(idle.min(encrypted.checked_add(READY_MAX).unwrap_or(Instant::MAX)))
+    }
+
     /// The time ATT is to be idle before discovery counts as over.
     const fn ready_idle(&self) -> Duration {
         match self.inputs {
