@@ -205,14 +205,15 @@ fn chaos(rng: &mut Rng, responder: Responder, device: Device, central: Central, 
 }
 
 /// Random actions against a new security manager, its key pair made ahead
-/// now and then, and a central of random identity keys.
+/// now and then, and a central of random identity keys: one in eight does not
+/// ask for ours, which is refused, so that most seeds go on to pair.
 #[test]
 fn random_actions_from_scratch_keep_the_security_manager_sound() {
     for seed in 1..=SEEDS {
         let mut rng = Rng::seeded(seed);
         let local = local_rpa();
         let mut responder = responder(local);
-        let central = Central::new(linux_request(rng.one_in(2), rng.one_in(2)), local);
+        let central = Central::new(linux_request(rng.one_in(2), !rng.one_in(8)), local);
         if rng.one_in(3) {
             responder.prepare_key_pair();
         }
