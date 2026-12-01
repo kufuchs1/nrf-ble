@@ -53,9 +53,11 @@
 //! address. So is a Just Works pairing on a link whose pairing bonded:
 //! Zephyr's `update_keys_check` refuses to overwrite keys with an
 //! unauthenticated pairing, and a second key would differ from the bond the
-//! firmware stored, or refused to store, while the central kept it (with the
-//! feature `passkey`, Passkey Entry may replace the link's keys). A key size
-//! under 16 octets is refused with
+//! firmware stored, or refused to store, while the central kept it. With the
+//! feature `passkey` and without `Security::require_mitm`, Passkey Entry
+//! may replace the link's keys, to upgrade a Just Works key; with it, every
+//! key of the link is authenticated, and a second pairing on it is refused
+//! too. A key size under 16 octets is refused with
 //! Encryption Key Size (0x06), out of band data from the central with OOB Not
 //! Available (0x02), a value out of its range with Invalid Parameters (0x0A),
 //! and any request while pairing is not allowed with Pairing Not Supported
@@ -641,7 +643,8 @@ pub struct Security {
     pub io_capability: IoCapability,
     /// Whether a pairing without protection against a man in the middle is
     /// refused: a central without input or output then gets Authentication
-    /// Requirements (0x03) at its Pairing Request.
+    /// Requirements (0x03) at its Pairing Request, as does any pairing on a
+    /// link whose pairing bonded, whose key is then already authenticated.
     pub require_mitm:  bool,
 }
 
@@ -1336,9 +1339,12 @@ impl Responder {
         if self.keys == LinkKeys::Bonded {
             return Err(Reason::AUTHENTICATION_REQUIREMENTS);
         }
-        // Passkey Entry may replace them, a Just Works key included.
+        // Passkey Entry may replace them, to upgrade a Just Works key. With
+        // protection required, every key of the link is already
+        // authenticated: a second one would only diverge from the bond the
+        // firmware stored, or refused to store, as Just Works would.
         #[cfg(feature = "passkey")]
-        if self.keys == LinkKeys::Bonded && !authenticating {
+        if self.keys == LinkKeys::Bonded && (!authenticating || self.security.require_mitm) {
             return Err(Reason::AUTHENTICATION_REQUIREMENTS);
         }
         self.end();

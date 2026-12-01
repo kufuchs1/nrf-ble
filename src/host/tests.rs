@@ -3156,6 +3156,79 @@ fn passkey_entry_without_identity_keys_on_the_link_that_bonded_replaces_its_bond
     assert_eq!(multiplications.get(), 4, "a key pair and a Diffie-Hellman key per pairing");
 }
 
+/// With `require_mitm`, a second Passkey Entry pairing on the link that
+/// bonded is refused before the Pairing Response: the link's key is already
+/// authenticated, so the new one would only replace it, and the central's
+/// key would differ from the bond the firmware stored, or refused to store.
+/// The link keeps its key and level.
+#[cfg(feature = "passkey")]
+#[test]
+fn a_second_passkey_entry_on_the_link_that_bonded_is_refused_with_mitm_required() {
+    use super::{gatt::Sec, smp::tests::request_with_io};
+    let host = keyboard_host();
+    let link = host.port();
+    tasks!(host, tasks, multiplications);
+    let identity = identity(1);
+    let advertising = assert_ok!(example::advertising(Mode::Pairing, None));
+    let mut advertise = pin!(host.advertise(&advertising, &identity));
+    assert!(poll(advertise.as_mut()).is_pending());
+    tasks.step();
+    assert!(poll(advertise.as_mut()).is_pending());
+    let local = local_rpa();
+    link.connect(Peer::new(CENTRAL_ADDRESS, false), None, local);
+    tasks.step();
+    let conn = assert_ok!(ready!(advertise.as_mut()));
+    link.calls();
+
+    let passkey = 314_159;
+    let mut central = Central::new(request_with_io(0x04), local).with_passkey(passkey);
+    assert_eq!(smp(link, &mut tasks, &central.request, false).len(), 1, "the Pairing Response");
+    let key = smp(link, &mut tasks, &central.public_key(), false);
+    central.take_public_key(assert_some!(key.first()));
+    assert_eq!(next!(conn), ConnEvent::PasskeyRequested);
+    assert_eq!(conn.enter_passkey(Some(passkey)), Ok(()));
+    passkey_rounds(link, &mut tasks, &mut central, passkey);
+    assert_eq!(smp(link, &mut tasks, &central.check(), false), [central.expected_check().to_vec()]);
+    let mut ltk = central.ltk;
+    ltk.reverse();
+    link.event(Event::LtkRequest { ediv: 0, rand: [0; 8] });
+    link.event(Event::Encryption { on: true, refresh: false, status: 0 });
+    tasks.step();
+    assert_eq!(link.calls(), [Seen::Ltk(Some(ltk))]);
+    exchange_identities(link, &mut tasks, &identity);
+    assert_eq!(next!(conn), ConnEvent::Encrypted { bonded: false });
+    let ConnEvent::Bonded(bond) = ({
+        let value = next!(conn);
+        assert!(matches!(value, ConnEvent::Bonded(_)), "no bond");
+        value
+    }) else {
+        return;
+    };
+    assert!(bond.authenticated);
+    assert_eq!(multiplications.get(), 2);
+
+    // The same central pairs again on that link, with a passkey again.
+    let second = Central::new(request_with_io(0x04), local).with_passkey(passkey);
+    assert_eq!(smp(link, &mut tasks, &second.request, true), [vec![0x05, 0x03]]);
+    tasks.step();
+    assert_eq!(link.calls(), [], "no new key and no disconnection");
+    while let Poll::Ready(event) = poll(pin!(conn.next())) {
+        assert!(
+            !matches!(
+                event,
+                ConnEvent::Bonded(_)
+                    | ConnEvent::BondUpdated(_)
+                    | ConnEvent::PasskeyRequested
+                    | ConnEvent::PairingFailed(_)
+            ),
+            "the refusal reports nothing"
+        );
+    }
+    assert_eq!(conn.security(), Some(Sec::Authenticated));
+    // No key pair was used for it.
+    assert_eq!(multiplications.get(), 2);
+}
+
 #[cfg(feature = "passkey")]
 #[test]
 #[should_panic(expected = "authenticated attributes")]
