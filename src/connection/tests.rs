@@ -14,9 +14,14 @@ use crate::{
     channel::Hopping,
     link::{self, Epoch, Link, ParamRange},
     pdu::BUFFER_LEN,
+    radio::tests::{EMPTY_US, Exchange as _, Shortcuts, T_IFS_US},
 };
 use alloc::{vec, vec::Vec};
-use core::{iter::from_fn, ops::RangeInclusive};
+use core::{
+    iter::from_fn,
+    ops::RangeInclusive,
+    pin::{Pin, pin},
+};
 
 /// The connection request of the tests' connections: `CONNECT_IND`
 /// parameters, window offset 0 and size 1.
@@ -252,6 +257,69 @@ fn before_the_first_packet_only_the_establishment_deadline_ends_the_link() {
     assert!(matches!(link.ended(first.after(link.timeout)), Some(Ended::Lost)));
 }
 
+/// A central that sends nothing is listened for at six transmit windows,
+/// events 0 to 5, as Zephyr counts them down: the miss of the sixth ends the
+/// link rather than opening a seventh window at the establishment deadline.
+#[test]
+fn a_link_that_hears_nothing_in_six_transmit_windows_fails_to_establish() {
+    let mut link = connection();
+    let deadline = assert_some!(link.establishment_deadline);
+    for event in 0_u16..6_u16 {
+        assert_eq!(link.abort, None, "event {event}");
+        let window = link.window();
+        let channel = link.hopping.channel(&link.map, link.counter);
+        link.note_miss(channel, window);
+        link.counter = link.counter.wrapping_add(1);
+    }
+    assert_eq!(link.abort, Some(ERROR_FAILED_TO_ESTABLISH));
+    // The window that would come next starts at the deadline.
+    assert!(matches!(link.expect, Expect::Window { start, size: _ } if start == deadline));
+    assert!(
+        link.ended(deadline.before(link.interval))
+            .is_some_and(|ended| matches!(ended, Ended::Error(ERROR_FAILED_TO_ESTABLISH)))
+    );
+}
+
+/// An event skipped because the crystal ran too late for its radio start
+/// moves the transmit window still expected with the counter: the window of
+/// the next event lies one interval later, on that event's channel, and a
+/// skipped window counts among the six before the link fails to establish.
+/// A window left behind would be listened at on the next event's channel,
+/// one interval early, for every event after.
+#[test]
+fn a_skipped_event_moves_the_transmit_window_with_the_counter() {
+    let mut link = connection();
+    let deadline = assert_some!(link.establishment_deadline);
+    let start = match link.expect {
+        Expect::Window { start, size: _ } => start,
+        Expect::Anchor => At(0),
+    };
+    assert_ne!(start, At(0), "a new link expects its transmit window");
+    link.skip_event();
+    assert_eq!((link.counter, link.stats.skipped), (1, 1));
+    assert!(matches!(link.expect, Expect::Window { start: next, size: _ } if next == start.after(link.interval)));
+    // Skipped or missed, events 0 to 5 are the six windows.
+    for event in 1_u16..6_u16 {
+        assert_eq!(link.abort, None, "event {event}");
+        if event & 1 == 0 {
+            link.skip_event();
+        } else {
+            let window = link.window();
+            let channel = link.hopping.channel(&link.map, link.counter);
+            link.note_miss(channel, window);
+            link.counter = link.counter.wrapping_add(1);
+        }
+    }
+    assert_eq!(link.abort, Some(ERROR_FAILED_TO_ESTABLISH));
+    assert!(matches!(link.expect, Expect::Window { start: next, size: _ } if next == deadline));
+    // Once the anchor is known, a skip moves only the counter.
+    let mut anchored = latent(false);
+    let expect = anchored.window_at(anchored.counter.wrapping_add(1));
+    anchored.skip_event();
+    assert!(matches!(anchored.expect, Expect::Anchor));
+    assert_eq!(anchored.window().enable, expect.enable);
+}
+
 #[test]
 fn encryption_deadline_is_not_refreshed_by_received_traffic() {
     let mut link = connection();
@@ -290,6 +358,64 @@ fn security_notification_survives_host_queue_pressure() {
     assert_eq!(queued(&available), 0);
 }
 
+/// Polls `future` once: its output, `None` if it blocks.
+fn poll_once<F>(future: Pin<&mut F>) -> Option<F::Output>
+where
+    F: Future,
+{
+    use core::task::{Context, Poll, Waker};
+    match future.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+#[test]
+fn held_outcomes_reach_the_host_before_the_end_of_the_link() {
+    let lengths = Event::DataLength([27, 328, 27, 328]);
+    let encrypted = Event::Encryption { on: true, refresh: false, status: 0 };
+    let empty = Shared::new();
+    let mut link = connection();
+    link.encryption_change = Some((0, true, Procedure::First));
+    link.notifications[0] = Some(lengths);
+    assert_eq!(poll_once(pin!(link.flush_after_disconnect(&empty))), Some(true));
+    assert!(link.encryption_change.is_none());
+    assert_eq!(empty.take_event(), Some(lengths));
+    assert_eq!(empty.take_event(), Some(encrypted));
+    assert_eq!(empty.take_event(), None);
+
+    // So does the outcome of the host's own parameter request that waited
+    // for room, after the parameter updates owed to it.
+    let mut asked = connection();
+    asked.param_status = Some(ERROR_UNSUPPORTED_FEATURE);
+    asked.updates_owed = (1, STATUS_SUCCESS, asked.current_params());
+    assert_eq!(poll_once(pin!(asked.flush_after_disconnect(&empty))), Some(true));
+    assert!(asked.param_status.is_none());
+    let params = asked.current_params();
+    assert_eq!(empty.take_event(), Some(Event::ParamsUpdated { params, status: STATUS_SUCCESS }));
+    assert_eq!(empty.take_event(), Some(Event::ParamsUpdated { params, status: ERROR_UNSUPPORTED_FEATURE }));
+    assert_eq!(empty.take_event(), None);
+
+    // With the queue full the flush waits for room, and the change still
+    // comes before the flush ends, after the retained notification.
+    let full = Shared::new();
+    fill(&full);
+    let mut refreshed = connection();
+    refreshed.encryption_change = Some((0, true, Procedure::Refresh));
+    refreshed.notifications[0] = Some(lengths);
+    let mut flush = pin!(refreshed.flush_after_disconnect(&full));
+    assert_eq!(poll_once(flush.as_mut()), None);
+    assert_eq!(full.take_event(), Some(Event::PayloadTimeout));
+    assert_eq!(poll_once(flush.as_mut()), None);
+    assert_eq!(full.take_event(), Some(Event::PayloadTimeout));
+    assert_eq!(poll_once(flush.as_mut()), Some(true));
+    let rest: Vec<Event> = from_fn(|| full.take_event()).collect();
+    assert_eq!(
+        rest.get(rest.len().saturating_sub(2)..),
+        Some(&[lengths, Event::Encryption { on: true, refresh: true, status: 0 }][..])
+    );
+}
+
 /// The host learns of a first start as such also when its event waited for
 /// room while the central paused and asked to start again, and the waiting
 /// event leaves the kind of the start that runs alone, which decides whether
@@ -318,16 +444,57 @@ fn a_waiting_encryption_event_keeps_its_kind_across_a_refresh() {
     link.handle_control(&[OP_START_ENC_RSP], true);
     link.process(&available);
     assert_eq!(available.take_event(), Some(Event::Encryption { on: true, refresh: true, status: 0 }));
-    // Two starts the host had no room for come as the first.
-    let mut both = connection();
-    both.encryption.phase = Phase::AwaitingStartResponse;
-    both.handle_control(&[OP_START_ENC_RSP], true);
-    both.encryption.procedure = Procedure::Refresh;
-    both.encryption.phase = Phase::AwaitingStartResponse;
-    both.handle_control(&[OP_START_ENC_RSP], true);
-    both.process(&available);
-    assert_eq!(available.take_event(), Some(Event::Encryption { on: true, refresh: false, status: 0 }));
     assert_eq!(queued(&available), 0);
+}
+
+/// The outcome of a start the host had no room for reaches it before the
+/// key request of the next start, which cannot replace it either: each
+/// start is reported on its own, in order.
+#[test]
+fn a_retained_encryption_change_goes_out_before_the_next_key_request() {
+    let shared = Shared::with_all_events();
+    shared.set_connected(true);
+    let prefetch = Prefetch::new();
+    fill(&shared);
+    // The first start completes while the host reads no events.
+    let mut link = connection();
+    link.encryption.phase = Phase::AwaitingStartResponse;
+    link.handle_control(&[OP_START_ENC_RSP], true);
+    link.process(&shared);
+    assert!(link.encryption_change == Some((0, true, Procedure::First)));
+    // The central pauses and refreshes the key.
+    link.encryption.phase = Phase::Paused;
+    let mut request = [0x11; 23];
+    request[0] = OP_ENC_REQ;
+    link.handle_control(&request, false);
+    assert!(link.encryption.procedure == Procedure::Refresh);
+    let lookup = KeyLookup { ediv: [0x11; 2], rand: [0x11; 8] };
+    link.encryption.phase = Phase::AwaitingKey(lookup, false);
+    // Without room nothing goes out.
+    link.drive_encryption(At(0), &shared, &prefetch);
+    assert!(link.encryption.phase == Phase::AwaitingKey(lookup, false));
+    // Room for one event: the first start's, not the key request.
+    assert_eq!(shared.take_event(), Some(Event::PayloadTimeout));
+    link.drive_encryption(At(1), &shared, &prefetch);
+    assert!(link.encryption.phase == Phase::AwaitingKey(lookup, false));
+    assert!(link.encryption_change.is_none());
+    assert!(link.encryption.procedure == Procedure::Refresh);
+    // Room for the next: the key request.
+    assert_eq!(shared.take_event(), Some(Event::PayloadTimeout));
+    link.drive_encryption(At(2), &shared, &prefetch);
+    assert!(link.encryption.phase == Phase::AwaitingKey(lookup, true));
+    // The host's key, as `drive_encryption` takes it, without the ECB.
+    link.encryption.phase = Phase::AwaitingStartResponse;
+    link.handle_control(&[OP_START_ENC_RSP], true);
+    assert!(link.encryption_change == Some((0, true, Procedure::Refresh)));
+    let events: Vec<Event> = from_fn(|| shared.take_event()).filter(|event| *event != Event::PayloadTimeout).collect();
+    link.process(&shared);
+    let last: Vec<Event> = from_fn(|| shared.take_event()).filter(|event| *event != Event::PayloadTimeout).collect();
+    assert_eq!(events, vec![Event::Encryption { on: true, refresh: false, status: 0 }, Event::LtkRequest {
+        ediv: 0x1111,
+        rand: [0x11; 8],
+    },]);
+    assert_eq!(last, vec![Event::Encryption { on: true, refresh: true, status: 0 }]);
 }
 
 #[test]
@@ -1158,8 +1325,9 @@ fn the_peripheral_asks_for_2m_once_encrypted_and_answers_a_central_request() {
     link.central_features = Some([0x1F, 0, 0, 0, 0, 0, 0, 0]);
     link.start_procedures(At(0), &shared);
     assert!(link.queue.is_empty());
+    // Once encrypted, a central with LE 2M gets our request.
     link = encrypted();
-    link.central_features = Some([0x1F, 0, 0, 0, 0, 0, 0, 0]);
+    link.central_features = Some([0x1F, 0x01, 0, 0, 0, 0, 0, 0]);
     link.start_procedures(At(0), &shared);
     assert_eq!(link.queue.front().copied().map(|queued| queued.data[..3] == [OP_PHY_REQ, 2, 2]), Some(true));
     link.handle_control(&[OP_UNKNOWN_RSP, OP_PHY_REQ], true);
@@ -1189,6 +1357,149 @@ fn a_phy_request_without_a_phy_of_ours_gets_our_preferences() {
         } else {
             assert_eq!(answer[..2], [OP_UNKNOWN_RSP, OP_PHY_REQ]);
         }
+    }
+}
+
+/// The central's rejection of our `LL_PHY_REQ` that crossed its own ends
+/// only ours (Core, Vol 6, Part B, 5.3): the host learns of it, while the
+/// central's procedure keeps its response timeout and, with LE Coded, the
+/// PHY ahead until its `LL_PHY_UPDATE_IND`.
+#[cfg(feature = "_nrf52")]
+#[test]
+fn a_rejection_of_our_crossed_phy_request_ends_only_ours() {
+    let shared = Shared::with_all_events();
+    let mut link = connection();
+    link.host_phy = Some([2, 2]);
+    #[cfg(not(feature = "coded-phy"))]
+    link.set_preferred_phys([2, 2]);
+    #[cfg(feature = "coded-phy")]
+    link.set_preferred_phys([6, 6]);
+    link.start_procedures(At(0), &shared);
+    assert_eq!(link.queue.front().copied().map(|queued| queued.data[0]), Some(OP_PHY_REQ));
+    link.queue.clear();
+    // The central's request crosses ours and takes its place.
+    link.handle_control(&[OP_PHY_REQ, 7, 7], false);
+    assert_eq!(link.queue.front().copied().map(|queued| queued.data[0]), Some(OP_PHY_RSP));
+    link.queue.clear();
+    let ahead = link.phys_ahead;
+    let payload = link.tx_payload_max();
+    #[cfg(feature = "coded-phy")]
+    assert_ne!(ahead, 0);
+    link.handle_control(&[OP_REJECT_EXT_IND, OP_PHY_REQ, 0x23], false);
+    assert_eq!(link.abort, None);
+    assert!(matches!(link.phy_request, Request::Requested(_)));
+    assert_eq!(link.phy_status, Some(0x23));
+    assert_eq!(link.phys_ahead, ahead);
+    assert_eq!(link.tx_payload_max(), payload);
+    link.service_queries(At(1), &shared);
+    assert!(matches!(shared.take_event(), Some(Event::PhyUpdated { rx: _, status: 0x23, tx: _ })));
+    // A central that never sends its update ends the link 40 s after its
+    // request.
+    let Request::Requested(deadline) = link.phy_request else { return };
+    assert_eq!(deadline, link.last_valid.after(PROCEDURE_TIMEOUT_US));
+    link.start_procedures(At(deadline.0.wrapping_sub(1)), &shared);
+    assert_eq!(link.abort, None);
+    link.start_procedures(deadline, &shared);
+    assert_eq!(link.abort, Some(ERROR_RESPONSE_TIMEOUT));
+}
+
+/// A central whose features name neither LE 2M nor LE Coded, of those this
+/// side has, does not support the PHY update procedure: it gets no
+/// `LL_PHY_REQ`, and the host's request fails at once with Unsupported
+/// Remote Feature, as in Zephyr's `ll_phy_req_send`. Unknown features count
+/// as supported.
+#[cfg(feature = "_nrf52")]
+#[test]
+fn a_central_without_le_2m_or_le_coded_gets_no_phy_request() {
+    let shared = Shared::with_all_events();
+    shared.set_connected(true);
+    let mut link = encrypted();
+    link.features_request = Request::Done;
+    // LE Coded alone counts only where this side has it too.
+    for (second, supported) in [(0x00, false), (0x01, true), (0x08, cfg!(feature = "coded-phy")), (0x09, true)] {
+        link.central_features = Some([0x1F, second, 0, 0, 0, 0, 0, 0]);
+        link.phy_request = Request::NotStarted;
+        link.queue.clear();
+        link.start_procedures(At(0), &shared);
+        let requested = link.queue.front().is_some_and(|queued| queued.data[0] == OP_PHY_REQ);
+        assert_eq!(requested, supported);
+        assert_eq!(matches!(link.phy_request, Request::Requested(_)), supported);
+    }
+    link.central_features = Some([0x1F, 0, 0, 0, 0, 0, 0, 0]);
+    link.phy_request = Request::NotStarted;
+    link.queue.clear();
+    link.host_phy = Some([2, 2]);
+    link.preferred_phys = [2, 2];
+    link.start_procedures(At(0), &shared);
+    assert!(link.queue.is_empty());
+    assert!(matches!(link.phy_request, Request::Done));
+    assert_eq!(link.phy_status, Some(ERROR_UNSUPPORTED_FEATURE));
+    link.service_queries(At(1), &shared);
+    assert!(matches!(shared.take_event(), Some(Event::PhyUpdated { rx: 1, status: ERROR_UNSUPPORTED_FEATURE, tx: 1 })));
+    assert!(link.host_phy.is_none());
+    // Unknown features count as supported.
+    link.central_features = None;
+    link.features_request = Request::Done;
+    link.phy_request = Request::NotStarted;
+    link.start_procedures(At(2), &shared);
+    assert!(matches!(link.phy_request, Request::Requested(_)));
+}
+
+/// A central that sent its own `LL_PHY_REQ` knows the procedure: an
+/// `LL_UNKNOWN_RSP` naming it answers nothing of ours. It changes nothing, the
+/// central's update then completes the host's request once, and while
+/// encryption starts it is as unexpected as any other PDU there.
+#[cfg(feature = "_nrf52")]
+#[test]
+fn an_unknown_response_never_ends_the_centrals_phy_procedure() {
+    let shared = Shared::with_all_events();
+    let mut link = encrypted();
+    link.host_phy = Some([2, 2]);
+    #[cfg(feature = "coded-phy")]
+    link.set_preferred_phys([6, 6]);
+    link.handle_control(&[OP_PHY_REQ, 7, 7], true);
+    assert!(matches!(link.phy_request, Request::Requested(_)));
+    link.queue.clear();
+    let ahead = link.phys_ahead;
+    link.handle_control(&[OP_UNKNOWN_RSP, OP_PHY_REQ], true);
+    assert_eq!(link.abort, None);
+    assert!(link.queue.is_empty());
+    assert!(matches!(link.phy_request, Request::Requested(_)));
+    assert_eq!(link.phy_status, None);
+    assert_eq!(link.central_lacks & LACKS_PHY_UPDATE, 0);
+    assert_eq!(link.phys_ahead, ahead);
+    link.service_queries(At(1), &shared);
+    assert_eq!(queued(&shared), 0);
+    // The central's update ends its procedure, and the host learns of it
+    // once.
+    link.handle_control(&[OP_PHY_UPDATE_IND, 0, 0, 10, 0], true);
+    assert!(link.phy_request == Request::Done);
+    link.service_queries(At(2), &shared);
+    let events: Vec<Event> = from_fn(|| shared.take_event()).collect();
+    assert_eq!(events, vec![Event::PhyUpdated {
+        rx:     link.phy.hci(),
+        status: STATUS_SUCCESS,
+        tx:     link.tx_phy.hci(),
+    }]);
+    // Once our `LL_ENC_RSP` is queued, where an unknown response may end a
+    // procedure of ours, this one is unexpected and ends the link.
+    for phase in [
+        Phase::AwaitingKey(KeyLookup { ediv: [0; 2], rand: [0; 8] }, true),
+        Phase::Starting,
+        Phase::AwaitingStartResponse,
+    ] {
+        let mut starting = connection();
+        starting.handle_control(&[OP_PHY_REQ, 2, 2], false);
+        assert!(matches!(starting.phy_request, Request::Requested(_)));
+        starting.queue.clear();
+        // A host that asked for a PHY would learn of an end of the procedure.
+        starting.host_phy = Some([2, 2]);
+        starting.encryption.phase = phase;
+        starting.handle_control(&[OP_UNKNOWN_RSP, OP_PHY_REQ], phase.rx_on());
+        assert_eq!(starting.abort, Some(ERROR_MIC_FAILURE));
+        assert!(matches!(starting.phy_request, Request::Requested(_)));
+        assert_eq!(starting.phy_status, None);
+        assert_eq!(starting.central_lacks & LACKS_PHY_UPDATE, 0);
     }
 }
 
@@ -1245,6 +1556,37 @@ fn a_phy_update_to_le_coded_moves_the_anchor_and_the_least_time() {
         assert_eq!(link.anchor, At(10_000));
         assert_eq!(link.length.effective(), [27, 328, 27, 328]);
     }
+}
+
+/// At the instant of a change between LE 1M and LE 2M the anchor moves by
+/// the 16 us the access address event comes earlier after the packet's
+/// start on LE 2M, in every build, so that the next window still opens
+/// where the central's packet starts. The nRF51 has no LE 2M.
+#[cfg(feature = "_nrf52")]
+#[test]
+fn a_phy_update_between_le_1m_and_le_2m_moves_the_anchor() {
+    let shared = Shared::with_all_events();
+    let mut link = connection();
+    link.establishment_deadline = None;
+    link.expect = Expect::Anchor;
+    link.anchor = At(10_000);
+    link.handle_control(&[OP_PHY_UPDATE_IND, 2, 2, 10, 0], false);
+    assert_eq!(link.abort, None);
+    link.counter = 10;
+    let before = link.window();
+    link.apply_instants(&shared);
+    assert!(link.phy == Phy::M2);
+    assert_eq!(link.anchor, At(9_984));
+    // The receiver is ready where it was on LE 1M: the radio starts later by
+    // as much as it ramps up faster on LE 2M, and no later.
+    let after = link.window();
+    assert_eq!(after.enable, before.enable.after(ramp_up(Phy::M1)).before(ramp_up(Phy::M2)));
+    // Back to LE 1M, the anchor returns.
+    link.handle_control(&[OP_PHY_UPDATE_IND, 1, 1, 20, 0], false);
+    link.counter = 20;
+    link.apply_instants(&shared);
+    assert!(link.phy == Phy::M1);
+    assert_eq!(link.anchor, At(10_000));
 }
 
 /// A central that keeps the transmit PHY on LE Coded keeps this side's
@@ -1335,6 +1677,19 @@ fn parameter_request(code: u8) -> [u8; 24] {
 }
 
 #[test]
+fn a_parameter_response_from_the_central_is_unknown() {
+    // Only a peripheral sends it: the central learns it is unknown, and the
+    // link goes on.
+    let mut link = encrypted();
+    link.handle_control(&parameter_request(OP_CONNECTION_PARAM_RSP), true);
+    assert_eq!(link.abort, None);
+    assert_eq!(
+        link.queue.front().copied().map(|queued| queued.data[..2] == [OP_UNKNOWN_RSP, OP_CONNECTION_PARAM_RSP]),
+        Some(true)
+    );
+}
+
+#[test]
 fn a_central_parameter_request_is_accepted_or_rejected_when_invalid() {
     let mut link = encrypted();
     link.handle_control(&parameter_request(OP_CONNECTION_PARAM_REQ), true);
@@ -1350,6 +1705,27 @@ fn a_central_parameter_request_is_accepted_or_rejected_when_invalid() {
     invalid[1] = 30;
     link = encrypted();
     link.handle_control(&invalid, true);
+    assert_eq!(
+        link.queue
+            .front()
+            .copied()
+            .map(|queued| queued.data[..3] == [OP_REJECT_EXT_IND, OP_CONNECTION_PARAM_REQ, ERROR_INVALID_PARAMETERS]),
+        Some(true)
+    );
+}
+
+#[test]
+fn a_central_parameter_request_with_a_periodicity_beyond_its_range_is_rejected() {
+    // Interval_Max is 24: a periodicity of 24 is allowed, 25 is not.
+    let mut request = parameter_request(OP_CONNECTION_PARAM_REQ);
+    request[9] = 24;
+    let mut link = encrypted();
+    link.handle_control(&request, true);
+    assert!(link.remote_request.is_some());
+    request[9] = 25;
+    link = encrypted();
+    link.handle_control(&request, true);
+    assert!(link.remote_request.is_none());
     assert_eq!(
         link.queue
             .front()
@@ -1821,6 +2197,30 @@ fn power_requests_for_2m_are_refused_and_round_up_without_3_dbm() {
     assert_eq!(tx_power(link.power[0].level()), 4);
 }
 
+/// A request with Delta 0 asks for no change (Core, Vol 6, Part B, 5.1.17):
+/// it reports the level in use and sets no floor, so the own control still
+/// steps down for a central close by.
+#[test]
+fn a_power_request_without_change_leaves_the_own_control_free() {
+    let mut link = connection();
+    link.handle_control(&[OP_POWER_CONTROL_REQ, 1, 0, 0], false);
+    let response = *assert_some!(link.queue.front());
+    assert_eq!(response.data[..4], [OP_POWER_CONTROL_RSP, 0, 0, LEVELS_DBM[DEFAULT_LEVEL].cast_unsigned()]);
+    assert_eq!(link.power[0].level(), DEFAULT_LEVEL);
+    // A central heard at -20 dBm: the first decision steps down.
+    for _ in 0_u8..16 {
+        link.power[0].on_packet(20);
+    }
+    assert_eq!(link.power[0].level(), DEFAULT_LEVEL - 1);
+    // A request for a change still holds the level it moves to.
+    link.handle_control(&[OP_POWER_CONTROL_REQ, 1, 0x7F, 0], false);
+    let held = link.power[0].level();
+    for _ in 0_u8..16 {
+        link.power[0].on_packet(20);
+    }
+    assert_eq!(link.power[0].level(), held);
+}
+
 #[cfg(feature = "_nrf52")]
 #[test]
 fn power_requests_validate_phy_round_up_and_keep_independent_levels() {
@@ -1933,7 +2333,7 @@ fn encryption_waits_without_rng_work_and_builds_the_prefetched_response() {
     link.handle_control(&request, false);
     assert!(matches!(link.encryption.phase, Phase::AwaitingEntropy(_)));
     for _ in 0_i32..5_i32 {
-        link.drive_encryption(&shared, &prefetch);
+        link.drive_encryption(At(0), &shared, &prefetch);
         assert!(link.queue.is_empty());
         assert_eq!(link.abort, None);
     }
@@ -1941,7 +2341,7 @@ fn encryption_waits_without_rng_work_and_builds_the_prefetched_response() {
     assert_eq!(link.receive(Llid::Continuation.bits(), 0, true, 200, &shared), Some(true));
     let mut worker = pin!(prefetch.run_with(async |bytes: &mut [u8]| bytes.fill(0x22)));
     assert!(worker.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
-    link.drive_encryption(&shared, &prefetch);
+    link.drive_encryption(At(0), &shared, &prefetch);
     assert!(
         matches!(link.encryption.phase, Phase::AwaitingKey(lookup, _) if lookup == KeyLookup { ediv: [0x11; 2], rand: [0x11; 8] })
     );
@@ -1970,10 +2370,10 @@ fn the_key_request_follows_a_retained_link_start() {
     let lookup = KeyLookup { ediv: [3; 2], rand: [4; 8] };
     link.encryption.phase = Phase::AwaitingKey(lookup, false);
     // Still full: neither goes out yet.
-    link.drive_encryption(&shared, &prefetch);
+    link.drive_encryption(At(0), &shared, &prefetch);
     assert!(link.encryption.phase == Phase::AwaitingKey(lookup, false));
     assert_eq!(queued(&shared), 6);
-    link.drive_encryption(&shared, &prefetch);
+    link.drive_encryption(At(0), &shared, &prefetch);
     assert_eq!(shared.take_event(), Some(Event::Connected(Epoch::for_test(1))));
     assert_eq!(shared.take_event(), Some(Event::LtkRequest { ediv: 0x0303, rand: [4; 8] }));
     assert!(link.encryption.phase == Phase::AwaitingKey(lookup, true));
@@ -2000,7 +2400,7 @@ fn encryption_refresh_consumes_a_different_prefetched_block() {
     request[0] = OP_ENC_REQ;
     assert!(worker.as_mut().poll(&mut context).is_pending());
     link.handle_control(&request, false);
-    link.drive_encryption(&shared, &prefetch);
+    link.drive_encryption(At(0), &shared, &prefetch);
     assert_eq!(&assert_some!(link.queue.front()).data[1..13], &[1; 12]);
     assert!(worker.as_mut().poll(&mut context).is_pending());
     // Model the encrypted link after its pause handshake completed.
@@ -2008,7 +2408,7 @@ fn encryption_refresh_consumes_a_different_prefetched_block() {
     link.queue.clear();
     link.handle_control(&request, false);
     assert!(link.encryption.procedure == Procedure::Refresh);
-    link.drive_encryption(&shared, &prefetch);
+    link.drive_encryption(At(0), &shared, &prefetch);
     assert_eq!(&assert_some!(link.queue.front()).data[1..13], &[2; 12]);
     assert_eq!(&link.encryption.iv[4..], &[2; 4]);
     assert!(prefetch.take().is_none());
@@ -2028,6 +2428,60 @@ fn entropy_wait_preserves_response_deadline_and_accepts_termination() {
     link.handle_control(&[OP_TERMINATE_IND, 0x13], false);
     assert!(matches!(link.ended(At(101)), Some(Ended::Terminated(0x13))));
     assert!(link.queue.is_empty());
+}
+
+/// A key refresh the host has no key for ends the link by the ACL
+/// Termination procedure with PIN or Key Missing (Core, Vol 6, Part B,
+/// 5.1.3.1): the termination goes out plain on the paused link, once, and
+/// the host learns of it by its error code, also once the encryption
+/// procedure's deadline passed.
+#[test]
+fn a_key_refresh_without_a_key_ends_the_link_with_its_termination() {
+    let lookup = KeyLookup { ediv: [0x34, 0x12], rand: [3; 8] };
+    for acknowledged in [false, true] {
+        let shared = Shared::with_all_events();
+        shared.set_connected(true);
+        let prefetch = Prefetch::new();
+        let mut link = connection();
+        link.establishment_deadline = None;
+        assert!(link.notifications[0].is_none());
+        link.encryption.procedure = Procedure::Refresh;
+        link.encryption.phase = Phase::AwaitingKey(lookup, false);
+        link.drive_host(At(10), &shared, &prefetch);
+        assert_eq!(shared.take_event(), Some(Event::LtkRequest { ediv: 0x1234, rand: [3; 8] }));
+        assert_eq!(Link::new(&shared).ltk_reply(Epoch::for_test(1), None), Ok(()));
+        // The central's LL_ENC_REQ started the procedure's 40 s, which
+        // would run out before the termination's deadline after a slow
+        // host.
+        link.procedure_deadline = Some(At(25));
+        link.drive_host(At(20), &shared, &prefetch);
+        // Not a silent end: the link stays paused, and the termination
+        // waits for the central, the procedure's deadline no longer.
+        assert_eq!(link.abort, None);
+        assert!(link.procedure_deadline.is_none());
+        assert!(link.encryption.phase == Phase::AwaitingKey(lookup, true));
+        assert!(link.terminate == Some((ERROR_KEY_MISSING, Termination::Queued)));
+        assert!(link.ended(At(30)).is_none());
+        // A disconnection the host asks for now changes nothing.
+        assert_eq!(Link::new(&shared).disconnect(Epoch::for_test(1), 0x13), Ok(()));
+        link.drive_host(At(30), &shared, &prefetch);
+        assert!(link.terminate == Some((ERROR_KEY_MISSING, Termination::Queued)));
+        assert_eq!(send_queue(&mut link, &shared), vec![(OP_TERMINATE_IND, false)]);
+        assert_eq!(link.current().plain.0.get(DATA_HEADER_LEN.strict_add(1)), Some(&ERROR_KEY_MISSING));
+        assert!(link.tx_kind == TxKind::Terminate);
+        assert_eq!(queued(&shared), 0);
+        // Acknowledged or not, the host learns of it by its error code, not
+        // as terminated by the local host.
+        let deadline = assert_some!(link.terminate_deadline);
+        let end = if acknowledged {
+            link.acknowledge(NESN, &shared);
+            At(40)
+        } else {
+            assert!(link.ended(deadline.before(Micros(1))).is_none());
+            deadline
+        };
+        assert!(matches!(link.ended(end), Some(Ended::Error(ERROR_KEY_MISSING))));
+    }
 }
 
 #[test]
@@ -2314,6 +2768,32 @@ fn the_data_length_on_le_coded_follows_the_coded_time_on_the_air() {
     assert_eq!(link.tx_payload_max(), 251);
 }
 
+/// A link that starts on LE Coded starts with its initial effective times,
+/// 2704 us each way (Core, Vol 6, Part B, 4.5.10): no change the host
+/// learns of, as with Zephyr's `ull_dle_init`.
+#[test]
+#[cfg(feature = "coded-phy")]
+fn a_link_started_on_le_coded_reports_no_data_length_change() {
+    let shared = Shared::with_all_events();
+    shared.set_connected(true);
+    let setup = Setup { phy: Phy::CodedS8, window_delay_us: 3750 };
+    let mut link = critical_section::with(|_| Connection::new(&REQUEST, 100, setup));
+    assert_eq!(link.length.effective(), [27, 2704, 27, 2704]);
+    link.drive_length(&shared);
+    assert!(link.notifications.iter().all(Option::is_none));
+    assert_eq!(queued(&shared), 0);
+    // So with the host's suggested length, as the controller sets it.
+    link.set_suggested_length(LENGTH_MAX);
+    link.drive_length(&shared);
+    assert!(link.notifications.iter().all(Option::is_none));
+    assert_eq!(queued(&shared), 0);
+    // A later change is reported: with the data length extension the
+    // central may send longer, beyond 27 octets in 2704 us.
+    link.length.take_peer(&[251, 0, 0x90, 0x42, 251, 0, 0x90, 0x42]);
+    link.drive_length(&shared);
+    assert_eq!(queued(&shared), usize::from(cfg!(feature = "data-length")));
+}
+
 /// While a PHY procedure may move this side's transmissions to LE Coded,
 /// the PDUs it prepares fit the effective time there as well, 2704 us, 27
 /// octets with a MIC with S=8: one still unacknowledged at the instant goes
@@ -2335,14 +2815,14 @@ fn the_pdus_before_a_move_to_le_coded_fit_its_time() {
     // A central that receives on LE 1M and LE 2M alone cannot move us to LE
     // Coded.
     link.handle_control(&[OP_PHY_REQ, 7, 3], true);
-    assert!(link.phy_ahead.is_none());
+    assert_eq!(link.phys_ahead, 0);
     assert_eq!(link.tx_payload_max(), 251);
     link.handle_control(&[OP_PHY_UPDATE_IND, 0, 0, 10, 0], true);
     send_queue(&mut link, &shared);
     // A central that receives LE Coded may: from our answer on, the host's
     // data goes out in fragments of 27 octets.
     link.handle_control(&[OP_PHY_REQ, 4, 4], true);
-    assert!(link.phy_ahead == Some(Phy::CodedS8));
+    assert_eq!(link.phys_ahead, Phy::CodedS8.bit());
     assert_eq!(link.tx_payload_max(), 27);
     assert_eq!(send_queue(&mut link, &shared).first().map(|&(opcode, _)| opcode), Some(OP_PHY_RSP));
     let data = [0x5A; 100];
@@ -2354,16 +2834,17 @@ fn the_pdus_before_a_move_to_le_coded_fit_its_time() {
     // the instant, and after it the effective time of LE Coded bounds the
     // PDUs.
     link.handle_control(&[OP_PHY_UPDATE_IND, 0, 4, 10, 0], true);
-    assert!(link.phy_ahead == Some(Phy::CodedS8));
+    assert_eq!(link.phys_ahead, Phy::CodedS8.bit());
     assert_eq!(link.tx_payload_max(), 27);
     link.counter = 10;
     link.apply_instants(&shared);
-    assert!(link.tx_phy == Phy::CodedS8 && link.phy_ahead.is_none());
+    assert!(link.tx_phy == Phy::CodedS8 && link.phys_ahead == 0);
     assert_eq!(link.tx_payload_max(), 27);
     // Back on LE 1M, our own request that names LE Coded restricts the
     // PDUs until the central rejects it.
     link.handle_control(&[OP_PHY_UPDATE_IND, 0, 1, 20, 0], true);
-    assert!(link.phy_ahead.is_none());
+    assert_eq!(link.phys_ahead, Phy::M1.bit());
+    assert_eq!(link.tx_payload_max(), 27);
     link.counter = 20;
     link.apply_instants(&shared);
     assert_eq!(link.tx_payload_max(), 251);
@@ -2376,8 +2857,133 @@ fn the_pdus_before_a_move_to_le_coded_fit_its_time() {
     assert_eq!(link.queue.front().copied().map(|queued| queued.data[..3] == [OP_PHY_REQ, 5, 5]), Some(true));
     assert_eq!(link.tx_payload_max(), 27);
     link.handle_control(&[OP_REJECT_EXT_IND, OP_PHY_REQ, ERROR_UNSUPPORTED_VALUE], true);
-    assert!(link.phy_ahead.is_none());
+    assert_eq!(link.phys_ahead, 0);
     assert_eq!(link.tx_payload_max(), 251);
+}
+
+/// With S=2, LE Coded's least effective time, 2704 us, takes 136 octets
+/// with a MIC, more than LE 1M takes in an effective time below about 1200
+/// us: a central that receives 1064 us takes 119 there. A procedure that
+/// offers both from LE 2M holds the PDUs to LE 1M's time as well, and one
+/// that offers LE 1M or LE 2M while this side sends with S=2 holds them to
+/// theirs: one still unacknowledged at the instant goes out again on the
+/// PHY the update names (Core, Vol 6, Part B, 4.5.10).
+#[test]
+#[cfg(all(feature = "data-length", feature = "coded-phy"))]
+fn the_pdus_before_a_move_from_or_to_le_coded_with_s2_fit_every_phy_ahead() {
+    let shared = Shared::with_all_events();
+    shared.set_connected(true);
+    let mut link = encrypted();
+    link.set_coding(Coding::S2);
+    link.phy = Phy::M2;
+    link.tx_phy = Phy::M2;
+    link.length.local_tx = LENGTH_MAX;
+    link.length.announced_tx = LENGTH_MAX;
+    link.length.take_peer(&[251, 0, 0x28, 0x04, 251, 0, 0x28, 0x04]);
+    link.preferred_phys = [7, 7];
+    let on_1m = 1064_usize.strict_div(8) - 10 - 4;
+    assert_eq!(on_1m, 119);
+    assert_eq!(payload_within(Phy::CodedS2, CODED_TIME_MIN, 251, true), 136);
+    assert_eq!(link.tx_payload_max(), 251);
+    // From LE 2M, a central that receives LE 1M and LE Coded may move us to
+    // either.
+    link.handle_control(&[OP_PHY_REQ, 5, 5], true);
+    assert_eq!(link.phys_ahead, Phy::M1.bit() | Phy::CodedS2.bit());
+    assert_eq!(link.tx_payload_max(), on_1m);
+    link.handle_control(&[OP_PHY_UPDATE_IND, 0, 4, 10, 0], true);
+    assert_eq!(link.phys_ahead, Phy::CodedS2.bit());
+    assert_eq!(link.tx_payload_max(), 136);
+    link.counter = 10;
+    link.apply_instants(&shared);
+    assert!(link.tx_phy == Phy::CodedS2 && link.phys_ahead == 0);
+    assert_eq!(link.tx_payload_max(), 136);
+    // From LE Coded with S=2, LE 1M and LE 2M are ahead.
+    send_queue(&mut link, &shared);
+    link.handle_control(&[OP_PHY_REQ, 3, 3], true);
+    assert_eq!(link.phys_ahead, Phy::M1.bit() | Phy::M2.bit());
+    assert_eq!(link.tx_payload_max(), on_1m);
+    link.handle_control(&[OP_PHY_UPDATE_IND, 0, 2, 20, 0], true);
+    // LE 2M takes 251 octets in 1064 us.
+    assert_eq!(link.phys_ahead, Phy::M2.bit());
+    assert_eq!(link.tx_payload_max(), 136);
+    link.counter = 20;
+    link.apply_instants(&shared);
+    assert!(link.tx_phy == Phy::M2 && link.phys_ahead == 0);
+    assert_eq!(link.tx_payload_max(), 251);
+}
+
+/// While a PHY procedure may move this side's transmissions from LE 2M to
+/// LE 1M, the PDUs it prepares fit the effective time on LE 1M as well: one
+/// still unacknowledged at the instant goes out again there, and the
+/// effective time stays (Core, Vol 6, Part B, 4.5.10). A central that
+/// receives 1064 us takes 251 octets with a MIC on LE 2M and 119 on LE 1M.
+/// This holds from our `LL_PHY_RSP` or `LL_PHY_REQ` that offers LE 1M until
+/// the instant, and ends with an update that keeps us on LE 2M or a
+/// rejection of our request. Without the data length extension 27 octets
+/// fit either PHY.
+#[cfg(feature = "_nrf52")]
+#[test]
+fn the_pdus_before_a_move_from_le_2m_to_le_1m_fit_its_time() {
+    let shared = Shared::with_all_events();
+    shared.set_connected(true);
+    let mut link = encrypted();
+    link.phy = Phy::M2;
+    link.tx_phy = Phy::M2;
+    link.length.local_tx = LENGTH_MAX;
+    link.length.announced_tx = LENGTH_MAX;
+    link.length.take_peer(&[251, 0, 0x28, 0x04, 251, 0, 0x48, 0x08]);
+    link.preferred_phys = [3, 3];
+    let (on_2m, on_1m) =
+        if cfg!(feature = "data-length") { (251, 1064_usize.strict_div(8) - 10 - 4) } else { (27, 27) };
+    assert_eq!(on_1m, 119.min(ACL_MAX));
+    assert_eq!(link.tx_payload_max(), on_2m);
+    // A central that receives on LE 2M alone cannot move us to LE 1M.
+    link.handle_control(&[OP_PHY_REQ, 3, 2], true);
+    assert_eq!(link.phys_ahead, 0);
+    link.handle_control(&[OP_PHY_UPDATE_IND, 0, 0, 10, 0], true);
+    send_queue(&mut link, &shared);
+    // One that receives on LE 1M may: from our answer on, the PDUs fit LE
+    // 1M until the instant, and after it.
+    link.handle_control(&[OP_PHY_REQ, 1, 1], true);
+    assert_eq!(link.phys_ahead, Phy::M1.bit());
+    assert_eq!(link.tx_payload_max(), on_1m);
+    link.handle_control(&[OP_PHY_UPDATE_IND, 1, 1, 10, 0], true);
+    assert_eq!(link.phys_ahead, Phy::M1.bit());
+    assert_eq!(link.tx_payload_max(), on_1m);
+    link.counter = 10;
+    link.apply_instants(&shared);
+    assert!(link.tx_phy == Phy::M1 && link.phys_ahead == 0);
+    assert_eq!(link.tx_payload_max(), on_1m);
+    // A move to LE 2M is a move to a faster PHY: nothing is held.
+    send_queue(&mut link, &shared);
+    link.handle_control(&[OP_PHY_REQ, 2, 2], true);
+    assert_eq!(link.phys_ahead, 0);
+    link.handle_control(&[OP_PHY_UPDATE_IND, 2, 2, 20, 0], true);
+    link.counter = 20;
+    link.apply_instants(&shared);
+    assert_eq!(link.tx_payload_max(), on_2m);
+    // An update that keeps us on LE 2M ends the hold at once.
+    send_queue(&mut link, &shared);
+    link.handle_control(&[OP_PHY_REQ, 3, 3], true);
+    assert_eq!(link.phys_ahead, Phy::M1.bit());
+    link.handle_control(&[OP_PHY_UPDATE_IND, 1, 2, 30, 0], true);
+    assert_eq!(link.phys_ahead, 0);
+    assert_eq!(link.tx_payload_max(), on_2m);
+    link.counter = 30;
+    link.apply_instants(&shared);
+    // Our own request that offers LE 1M holds until the central rejects it.
+    send_queue(&mut link, &shared);
+    link.central_features = Some([0x1F, 0x01, 0, 0, 0, 0, 0, 0]);
+    link.phy_request = Request::NotStarted;
+    link.host_phy = Some([1, 1]);
+    link.preferred_phys = [1, 1];
+    link.start_procedures(At(0), &shared);
+    assert_eq!(link.queue.front().copied().map(|queued| queued.data[..3] == [OP_PHY_REQ, 1, 1]), Some(true));
+    assert_eq!(link.phys_ahead, Phy::M1.bit());
+    assert_eq!(link.tx_payload_max(), on_1m);
+    link.handle_control(&[OP_REJECT_EXT_IND, OP_PHY_REQ, ERROR_UNSUPPORTED_VALUE], true);
+    assert_eq!(link.phys_ahead, 0);
+    assert_eq!(link.tx_payload_max(), on_2m);
 }
 
 #[test]
@@ -3202,6 +3808,72 @@ fn the_host_gets_the_counters_of_the_link_with_the_largest_drift_and_how_it_ende
     assert_eq!((ended.drift_us, ended.widening_us, ended.late_crystal, ended.crystal_lead_us), (70_i32, 80, 3, 998));
     assert_eq!(ended.end, Some(End::Timeout));
     assert_eq!(ended.end.map(End::reason), Some(0x08));
+}
+
+/// An event whose receiver's start had passed once it was armed is missed as
+/// one not heard, and counted as a late start, which the host gets with the
+/// link's counters. The test plays the exchange's late branch itself, the
+/// count [`Connection::late_receiver_start`] makes and the miss the run loop
+/// notes: that branch and the helper stop the radio, the clock and the CCM,
+/// which a host build cannot drive, so the call sites rest on review.
+#[test]
+fn an_event_whose_radio_start_came_late_is_missed_like_one_not_heard() {
+    let shared = Shared::new();
+    let counters = Link::new(&shared);
+    let mut link = latent(false);
+    link.latency = 0;
+    let before = link.window();
+    // The receiver's start passed before it was armed: the exchange counts
+    // it and returns no anchor, as the run loop then takes it.
+    for _ in 0_i32..3_i32 {
+        let heard_before = link.listening();
+        link.count_late_start();
+        link.note_miss(5, link.window());
+        link.listened(heard_before);
+        link.counter = link.counter.wrapping_add(1);
+    }
+    // No anchor came: the anchor and the supervision timeout stay where the
+    // last packet put them, and each event counts as missed.
+    assert_eq!((link.anchor, link.anchor_counter, link.last_valid), (At(5_000_000), 1000, At(5_000_000)));
+    assert_eq!((link.stats.missed, link.stats.late_starts), (3, 3));
+    // The window of the next event widens for the time since that anchor.
+    let after = link.window();
+    let nominal = link.anchor.after(link.interval.wrapping_mul(3));
+    assert!(nominal.since(after.enable) > link.anchor.since(before.enable));
+    // Late starts until the supervision timeout end the link as lost, as
+    // events not heard do.
+    assert!(link.ended(link.last_valid.after(link.timeout).before(Micros(1))).is_none());
+    assert!(matches!(link.ended(link.last_valid.after(link.timeout)), Some(Ended::Lost)));
+    // An answer whose start had passed is not sent, and counts as one too.
+    #[cfg(feature = "_nrf52")]
+    link.unsent_answer();
+    let unsent = u32::from(cfg!(feature = "_nrf52"));
+    assert_eq!((link.stats.unsent, link.stats.late_starts), (unsent, unsent.strict_add(3)));
+    link.report(link.report_at, CrystalStats { late: 0, lead: Micros(900) }, &shared);
+    assert_eq!((counters.counters().late_starts, counters.counters().missed), (unsent.strict_add(3), 3));
+}
+
+/// A turnaround after our answer armed only once that answer ended stops the
+/// radio and ends the event, with more data or without, and counts as a
+/// late start; one armed in time counts nothing. On the nRF51's shortcuts
+/// the late one would otherwise send our answer a second time.
+#[test]
+fn a_turnaround_after_our_answer_armed_late_counts_as_a_late_start() {
+    let mut link = connection();
+    let mut in_time = Shortcuts::new(&[]);
+    in_time.wait_end();
+    assert!(link.turn_after_answer(&mut in_time, true));
+    assert_eq!(link.stats.late_starts, 0);
+    let past_end = [(T_IFS_US.strict_add(EMPTY_US).strict_add(20), 0)];
+    for (count, more) in [(1_u32, true), (2, false)] {
+        let mut ended = Shortcuts::new(&past_end);
+        ended.wait_end();
+        assert!(!link.turn_after_answer(&mut ended, more));
+        ended.run_to(ended.now().strict_add(1000));
+        assert!(ended.stopped().is_some());
+        assert_eq!(ended.packets(), (1, 1), "our answer went out a second time");
+        assert_eq!(link.stats.late_starts, count);
+    }
 }
 
 #[test]

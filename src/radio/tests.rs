@@ -3,7 +3,7 @@
 
 #[cfg(feature = "coded-phy")]
 use super::{CODED_ADDRESS_US, Coding};
-use super::{Phy, Switching, Turnaround, turn_after_answer, turn_to_answer};
+use super::{Phy, Switching, Turnaround, arm_after_answer, turn_to_answer};
 use core::slice::Iter;
 
 /// When the stand-in's turnaround timer enables the radio after the END of
@@ -20,9 +20,9 @@ const RX_END_US: u32 = 150 + 80 - RXEN_US;
 const TX_END_US: u32 = 150 + 80 - TXEN_US;
 
 /// The interframe space, from a packet's END to the start of the next.
-const T_IFS_US: u32 = 150;
+pub const T_IFS_US: u32 = 150;
 /// An empty PDU on LE 1M on the air.
-const EMPTY_US: u32 = 80;
+pub const EMPTY_US: u32 = 80;
 
 /// A stand-in for the radio and the nRF52 chips' turnaround timer through a
 /// connection event of empty PDUs on LE 1M, in microseconds.
@@ -157,7 +157,7 @@ impl Switching for Air<'_> {
 }
 
 /// What the exchange does with a stand-in besides the turnarounds.
-trait Exchange: Switching {
+pub trait Exchange: Switching {
     /// Clears the END event, as the reception's preparation does.
     fn clear_end(&mut self);
     /// Whether a wait found nothing that would end it.
@@ -191,8 +191,9 @@ impl Exchange for Air<'_> {
 /// one interframe space later, or to receive, which hears the central's
 /// packet one interframe space after ours (the central sends only after
 /// ours). Stopping the radio cuts a ramp-up short. Each arming takes the CPU
-/// time of `delays`, before and after it.
-struct Shortcuts<'delays> {
+/// time of `delays`, before and after it. The advertisers' tests take it for
+/// a scanner or an initiator and its request.
+pub struct Shortcuts<'delays> {
     /// The CPU time before and after each arming.
     delays:   Iter<'delays, (u32, u32)>,
     /// The DISABLED event, until a wait took it.
@@ -217,7 +218,7 @@ struct Shortcuts<'delays> {
 impl<'delays> Shortcuts<'delays> {
     /// The radio receiving the central's first packet, which ends at 230 us,
     /// with the shortcut to answer it set.
-    fn new(delays: &'delays [(u32, u32)]) -> Self {
+    pub fn new(delays: &'delays [(u32, u32)]) -> Self {
         Self {
             delays:   delays.iter(),
             disabled: false,
@@ -231,9 +232,12 @@ impl<'delays> Shortcuts<'delays> {
         }
     }
 
+    /// The time.
+    pub const fn now(&self) -> u32 { self.now }
+
     /// The packets of the central received and our packets sent: those that
     /// started by now.
-    fn packets(&self) -> (u32, u32) {
+    pub fn packets(&self) -> (u32, u32) {
         match self.packet {
             Some((start, _, true)) if start > self.now => (self.ramped.0, self.ramped.1.strict_sub(1)),
             Some((start, _, false)) if start > self.now => (self.ramped.0.strict_sub(1), self.ramped.1),
@@ -242,7 +246,7 @@ impl<'delays> Shortcuts<'delays> {
     }
 
     /// Lets the time run to `until`, with the ENDs on the way.
-    fn run_to(&mut self, until: u32) {
+    pub fn run_to(&mut self, until: u32) {
         while let Some((_, end, ours)) = self.packet.filter(|&(_, end, _)| end <= until) {
             self.now = end;
             self.end = true;
@@ -276,6 +280,9 @@ impl<'delays> Shortcuts<'delays> {
             self.run_to(end);
         }
     }
+
+    /// When the radio was stopped.
+    pub const fn stopped(&self) -> Option<u32> { self.stopped }
 }
 
 impl Switching for Shortcuts<'_> {
@@ -401,7 +408,7 @@ where
 {
     air.wait_end();
     for _ in 0..exchanges {
-        if !turn_after_answer(air, true) {
+        if !arm_after_answer(air, Turnaround::Receive) {
             return false;
         }
         air.wait_end();
@@ -498,7 +505,7 @@ fn the_nrf51_s_last_answer_set_after_it_ended_sends_no_second_packet() {
     let delays = [(T_IFS_US.strict_add(EMPTY_US).strict_add(20), 0)];
     let mut air = Shortcuts::new(&delays);
     air.wait_end();
-    assert!(!turn_after_answer(&mut air, false));
+    assert!(!arm_after_answer(&mut air, Turnaround::None));
     air.run_to(air.now.strict_add(1000));
     assert!(air.stopped.is_some());
     assert_eq!(air.packets(), (1, 1), "a second packet of ours went out");

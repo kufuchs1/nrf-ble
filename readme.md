@@ -190,7 +190,10 @@ Each is off by default, so a device without it builds exactly as without the fea
 - **`directed-advertising`**: a reconnection schedule may start with `Phase::directed(adv::DIRECTED_MAX)`, high duty
   cycle directed advertising to the bonded central, to a resolvable private address made with its key if it sent one
   (see [A device](#a-device)), or with `extended-advertising` low duty cycle directed advertising every 20 ms. Each
-  directed phase costs one AES block when it starts.
+  directed phase costs one AES block when it starts, and one more if our private address is renewed during it. That
+  renewal, six random bytes and two AES blocks for our address and the target, runs in front of the next event, so
+  in high duty cycle advertising that one event may follow the last one later than the 3.75 ms the specification sets
+  (Core, Vol 6, Part B, 4.4.2.4.3), once per private address timeout.
 - **`extended-advertising`**: Bluetooth 5 extended advertising in place of legacy advertising, for centrals that scan
   with the extended commands (Linux with a Bluetooth 5 adapter). An `ADV_EXT_IND` on each primary channel points to
   one `AUX_ADV_IND` on a secondary channel, which holds up to 245 octets of advertising data (239 when directed; 242
@@ -205,7 +208,8 @@ Each is off by default, so a device without it builds exactly as without the fea
   `AuxPtr` names the same 30 us unit; a packet whose start is too close when the radio is armed is skipped and
   counted, and so is a request decided late: its answer in place only after the radio started sending it, or its check
   ended only after the answer did, when a refusal no longer stops it (342 us after the request on LE 1M, 250 us on LE
-  2M; both counters in the log with `defmt`, with a timing sample every 1024th event). The answer's `TargetA` is the
+  2M; both counters in the log with `defmt`, with a timing sample every 1024th event); on the nRF51 the radio then
+  stops, which cuts short a second answer its shortcut to send started after the first. The answer's `TargetA` is the
   request's `InitA` also for a central in device privacy mode that sends its identity address, against a
   recommendation of the specification, as initiators take no other. With the feature the link layer sets bit 12 (LE
   Extended Advertising) of its features. No legacy advertising is compiled in. With `directed-advertising`, a directed
@@ -298,8 +302,10 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
 - **Events:** `Link::next(&mut acl)` returns `Rx::Event` and `Rx::Acl`, which leaves the fragment in `acl`. The event
   queue holds 6 events of 12 bytes, as the thread executor stalls for about 3 s during a P-256 multiplication; the
   connection keeps 3 more until there is room.
-  `Event::Connected` comes before the first received fragment of its link and `Event::Disconnected` after its last;
-  events and fragments are not otherwise in one order.
+  `Event::Connected` comes before the first received fragment of its link and `Event::Disconnected` after its last,
+  and after every event the connection kept back for want of room, among them `Event::Encryption` and the
+  `Event::ParamsUpdated` that ends a parameter request of the host's; events and fragments are not otherwise in one
+  order.
 - **Received data:** each `AclIn` carries an `encrypted` flag, set when the link layer received the PDU, so a security
   check does not depend on when the host learns of the encryption.
 - **Sending:** `try_send` and `send` queue one fragment of up to 27 octets (251 with `data-length`), `tx_room` gives
@@ -319,33 +325,40 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   separately, our own address on the air (the resolvable private address or the identity), the parameters and the
   central's clock accuracy: pairing uses the addresses on the air.
 - **Long term key:** `ltk_reply` takes the key least significant octet first, as the link layer uses it.
-- **Link counters:** `Link::counters` gives the link layer's counters of the current link as of its last 10 s report,
-  or of the last link with how it ended (`End`: supervision timeout, the central's or the host's termination, or an
-  error of the link layer, with the code), until the next link starts or a reset: connection events, skipped and
-  missed events, CRC errors, packets received, retransmissions, late crystal starts with the crystal's current lead,
+- **Link counters:** `Link::counters` gives the link layer's counters of the current link as of its last 10 s report, or
+  of the last link with how it ended (`End`: supervision timeout, the central's or the host's termination, or an error
+  of the link layer, with the code), until the next link starts or a reset: connection events, skipped and missed
+  events, CRC errors, packets received, retransmissions, late crystal starts with the crystal's current lead, late radio
+  starts (a receiver start, answer or turnaround armed only once its time had passed, each handled as that packet lost),
   and the largest anchor drift with the window widening it came with. The link layer copies them under the lock every
-  10 s, at the first connection event it listens at once that time passed (an interval after that event if a long run
-  of skipped events made it later), and when the link ends, from the counters of its statistics log, so a firmware can
-  keep them without a log.
+  10 s, at the first connection event it listens at once that time passed (an interval after that event if a long run of
+  skipped events made it later), and when the link ends, from the counters of its statistics log, so a firmware can keep
+  them without a log.
 
 ## What it does
 
 - **Advertising:** legacy advertising on the LE 1M PHY: all five advertising types, scan responses, the advertising
   channel map and the filter accept list. Resolvable private addresses from the identity resolving key the host puts
   into the resolving list, renewed when they expire after 15 minutes, or the timeout the host sets, also while
-  advertising keeps running; peer addresses in the resolving list are resolved for the filter accept list and for
-  directed advertising. Directed advertising from a private address targets a resolvable private address made with the
-  peer's key, also without address resolution, as in Zephyr, and a central that answers from that target counts as the
-  peer. A reset forgets every key the host gave.
+  advertising keeps running, together with the target of directed advertising; peer addresses in the resolving list
+  are resolved for the filter accept list and for directed advertising. Directed advertising from a private address
+  targets a resolvable private address made with the peer's key, also without address resolution, as in Zephyr, and a
+  central that answers from that target counts as the peer. A reset forgets every key the host gave.
 - **Connections:** as peripheral, with channel selection algorithm 1 or 2, as the central chooses. It answers the LL
   control procedures a central starts. A host that called `Link::set_host_decides_params` decides on the parameters a central
   asks for (`Event::ParamsRequested`, `Link::reply_params`), and has them rejected if it does not answer in 30 s;
-  otherwise the link layer accepts any valid parameters. Our own procedures wait until the central's update arrives. A
+  otherwise the link layer accepts any valid parameters. Invalid ones, among them a preferred periodicity above the
+  maximum interval, are rejected with Invalid LL Parameters (0x1E) before the host sees them, as in Zephyr's
+  `cu_check_conn_parameters`. Our own procedures wait until the central's update arrives. A
   `Link::request_params` the host makes while it answers is part of that answer: it leaves an own request of the host
   alone and completes when the central's procedure ends, with the update or with the reason it ended. Every packet
   from the central gets an answer, also one with a CRC error, and sets the anchor; a control PDU of the wrong length
-  is answered as unknown, except while encryption starts or pauses (see below), when it ends the link. A central's
-  `LL_PHY_REQ` is answered with `LL_PHY_RSP` and our preferences also when it names no PHY this side has. A central
+  is answered as unknown, except while encryption starts or pauses (see below), when it ends the link. So is an
+  `LL_CONNECTION_PARAM_RSP` from the central, which only a peripheral sends, as in Zephyr. A central's `LL_PHY_REQ` is
+  answered with `LL_PHY_RSP` and our preferences also when it names no PHY this side has, and its procedure takes the
+  place of ours: the central's `LL_REJECT_EXT_IND` of our crossed `LL_PHY_REQ` ends only ours, so
+  the host learns of the rejection while the central's procedure keeps its 40 s response timeout until its
+  `LL_PHY_UPDATE_IND`, and an `LL_UNKNOWN_RSP` naming `LL_PHY_REQ` from that central answers nothing of ours. A central
   that answers a procedure of ours with `LL_UNKNOWN_RSP` ends it with Unsupported Remote Feature (0x1A), reported
   where the procedure reports, and is not asked for it again on the link: a later `Link::set_phy` or
   `Link::read_remote_features` completes at once with 0x1A, `Link::request_params` returns `Error::UnsupportedRemote`,
@@ -355,13 +368,14 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   with LMP PDU Not Allowed (0x24). As in Zephyr, a PDU of the reserved LLID 0b00 is acknowledged and dropped, and so
   is any PDU without payload, whatever its LLID: it carries no MIC on an encrypted link (Core, Vol 6, Part B, 2.4),
   uses no packet counter, and reaches neither the host nor the control procedures, in every encryption phase.
-- **Link end:** a link whose central sends nothing in its first six connection intervals ends with Connection Failed
-  to be Established (0x3E); the supervision timeout runs from the central's first packet on, also where it is shorter
-  than those six intervals (Core, Vol 6, Part B, 4.5.2), and starts again at the instant of a connection update, with
-  the new timeout, as in Zephyr. The host reads every packet the link acknowledged before it
-  gets `Event::Disconnected`; requests of
-  the host for a link that ended cannot reach the next one, and every link starts with the default authenticated
-  payload timeout.
+- **Link end:** a link whose central sends nothing in its first six connection intervals ends with Connection Failed to
+  be Established (0x3E) once the sixth transmit window (event 5) passed unheard, as Zephyr counts them down; no window
+  opens at the deadline itself. A window skipped as the crystal ran too late for it counts among the six, and the next
+  one lies an interval later, as after a window missed. The supervision timeout runs from the central's first packet on,
+  also where it is shorter than those six intervals (Core, Vol 6, Part B, 4.5.2), and starts again at the instant of a
+  connection update, with the new timeout, as in Zephyr. The host reads every packet the link acknowledged before it
+  gets `Event::Disconnected`; requests of the host for a link that ended cannot reach the next one, and every link
+  starts with the default authenticated payload timeout.
 - **RSSI:** `Link::rssi` gives the averaged signal strength of the central's packets. The sample of a packet whose
   answer was in place only after the radio started sending it is left out, as our own packet may have measured it.
 - **Keys:** keys the host gave, and the keys of a link, are overwritten once they are no longer needed, where the
@@ -373,17 +387,22 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
 - **Encryption:** AES-CCM. A central can refresh the key of an encrypted link: encryption pauses and starts again with
   the new key without a disconnection. From the central's `LL_ENC_REQ` or `LL_PAUSE_ENC_REQ` until the procedure has
   finished, for a first start as for a refresh and also while the host looks up the key, the central may send only the
-  procedure's next PDU, `LL_TERMINATE_IND`, or an `LL_REJECT_IND`, `LL_REJECT_EXT_IND` or `LL_UNKNOWN_RSP` that
-  refuses a procedure of ours still running (Core, Vol 6, Part B, 5.1.3), which ends that procedure as at any other
-  time, and nothing answers it: any other PDU, data or control, and one that names nothing of ours that runs, ends the
-  link unanswered, with Connection Terminated due to MIC Failure (0x3D), as in Zephyr. An encrypted link has to carry
-  a packet with a valid MIC at least every 30 s, or as long as the host sets: after three quarters of that time
-  without one, the link layer pings the central at the next connection event it listens to anyway, so the ping breaks
-  no run of skipped events; at the latest when twice the longest run of events (the latency plus one) is left of the
-  time, and at once for a time too short for that. It then listens at every event until the response arrives, and the
-  host learns when the whole time passes. A central that leaves the ping unanswered for 40 s ends the link with an LL
-  response timeout, as any other procedure does. A key reply for a link that ended before the host answered returns
-  `Error::Gone` and has no effect on the next link.
+  procedure's next PDU, `LL_TERMINATE_IND`, or an `LL_REJECT_IND`, `LL_REJECT_EXT_IND` or `LL_UNKNOWN_RSP` that refuses
+  a procedure of ours still running (Core, Vol 6, Part B, 5.1.3), which ends that procedure as at any other time, and
+  nothing answers it: any other PDU, data or control, and one that names nothing of ours that runs, ends the link
+  unanswered, with Connection Terminated due to MIC Failure (0x3D), as in Zephyr. A host without a key rejects a first
+  start (`LL_REJECT_IND` with PIN or Key Missing, 0x06), and the link goes on unencrypted; after a pause the link layer
+  ends the link with `LL_TERMINATE_IND` and 0x06 instead (5.1.3.1), sent plain as the paused central reads it, and the
+  host learns of the end with that reason once the central acknowledges it or keeps the link alive until the
+  termination's deadline, a supervision timeout after it was queued; the encryption procedure's own timeout no longer
+  applies then. A central that falls silent before it acknowledges ends the link by supervision timeout (0x08). An
+  encrypted link has to carry a packet with a valid MIC at least every 30 s, or as long as the host sets: after three
+  quarters of that time without one, the link layer pings the central at the next connection event it listens to
+  anyway, so the ping breaks no run of skipped events; at the latest when twice the longest run of events (the latency
+  plus one) is left of the time, and at once for a time too short for that. It then
+  listens at every event until the response arrives, and the host learns when the whole time passes. A central that
+  leaves the ping unanswered for 40 s ends the link with an LL response timeout, as any other procedure does. A key
+  reply for a link that ended before the host answered returns `Error::Gone` and has no effect on the next link.
 - **Connection parameter requests from the host** run one at a time: `Link::request_params` returns
   `Error::Disallowed` until the previous one reported its `Event::ParamsUpdated`, and `Error::UnsupportedRemote` for a
   central without the connection parameters request procedure or one that answered it as unknown, for which the host
@@ -394,58 +413,74 @@ controls of LE Coded's two codings and a few bytes of state, 104 bytes in the 64
   (`Link::set_suggested_length`), and then asks the central itself; a longer length only takes effect once the central
   was told and answered, or acknowledged our answer. The host learns the effective lengths from `Event::DataLength`. The
   host's fragments hold up to 251 octets and are sent in fragments as long as the central
-  receives, within its time on the air. A control PDU longer than 27 octets, longer than any this side knows, is
-  answered as one of the wrong length. The CCM runs in extended length mode and generates its key stream when it is
-  armed, as in Zephyr, instead of at radio READY.
+  receives, within its time on the air. From an `LL_PHY_RSP` or `LL_PHY_REQ` of ours that offers other PHYs than the
+  one this side sends on, or an `LL_PHY_UPDATE_IND` that names another for our side, until the instant, the PDUs this
+  side prepares also fit the effective time on each of those that may take fewer octets (LE 1M from LE 2M, LE 1M and
+  LE 2M from LE Coded, LE Coded from either), as one unacknowledged at the instant goes out again on the PHY the update
+  names (Core, Vol 6, Part B, 4.5.10; Zephyr's `pu_select_phy_timing_restrict` likewise, with a single PHY). A control
+  PDU longer than 27 octets, longer than any this side knows, is answered as one of the wrong length. The CCM runs in
+  extended length mode and generates its key stream when it is armed, as in Zephyr, instead of at radio READY.
 - **LE 2M PHY** (nRF52 chips only) when the central supports it, which halves the airtime of every packet: the link
-  layer asks for it once the link is encrypted and answers the central's own request. Both directions use the same PHY,
-  as the radio switches PHYs only while it is disabled. With the feature `coded-phy` on the nRF52833, also LE Coded
-  (see [LE Coded](#le-coded)).
+  layer asks for it once the link is encrypted and answers the central's own request. A central whose features name
+  neither LE 2M nor LE Coded (of those this side has) lacks the PHY update procedure (Core, Vol 6, Part B, 4.6): it is
+  not asked, and `Link::set_phy` completes at once with Unsupported Remote Feature (0x1A), as in Zephyr's
+  `ll_phy_req_send`; unknown features count as supported. The two directions may use different PHYs, as the central
+  chooses in its update: the radio switches PHYs only while it is disabled, so the answer then starts from TIMER0 once
+  the other PHY is set, and the event closes after it. At the update's instant the anchor, the central's access
+  address event, moves by the 16 µs that event comes earlier after the packet's start on LE 2M than on LE 1M, so that
+  the next window opens where the central's packet starts. With the feature `coded-phy` on the nRF52833, also LE
+  Coded (see [LE Coded](#le-coded)).
 - **Features and parameters:** once the link is encrypted it asks for the central's features; a connection parameter
   request from the host goes out with the connection parameters request procedure if the central supports it, on an
   encrypted link or not.
 - **LE power control:** a central can ask for another transmit power, learns of the link layer's own changes and how far
   it could lower its own power. The transmit power also follows the link on its own: the radio measures the signal of
-  every packet from the central and, taking the path as symmetric, lowers the power from 0 dBm in steps down to -20 dBm
-  (-40 dBm on the nRF52833) while the central would still hear the device well, and raises it again, up to the ceiling
-  (by way of +3 dBm on the nRF52832, and of +2 and +3 dBm on the nRF52833), when the signal weakens or the central does
-  not acknowledge a packet that went out in time; after that it waits 64 packets before stepping down. On the nRF52833
-  it steps down only to a level at which the central would still hear the device within the window, so the 20 dB
-  between -40 and -20 dBm do not make it step back and forth. The ceiling is +4 dBm, the highest level of the nRF52832
-  and the nRF51, and a central's requests stop at it too. Only the nRF52833 has `Link::set_max_tx_power`, which sets
-  another ceiling for the links that start afterwards, between 0 dBm and +8 dBm (see [nRF52833](#nrf52833)); on the
-  other chips the ceiling is fixed and costs nothing at run time.
+  every packet from the central and, taking the path as symmetric, lowers the power from 0 dBm in steps down to -40 dBm
+  on the nRF52 chips (-20 dBm on the nRF51) while the central would still hear the device well, and raises it again, up
+  to the ceiling (by way of +3 dBm on the nRF52832, and of +2 and +3 dBm on the nRF52833), when the signal weakens or
+  the central does not acknowledge a packet that went out in time; after that it waits 64 packets before stepping down.
+  On the nRF52 chips it steps down only to a level at which the central would still hear the device within the window,
+  so the 20 dB between -40 and -20 dBm do not make it step back and forth. The ceiling is +4 dBm, the highest level of
+  the nRF52832 and the nRF51, and a central's requests stop at it too. Only the nRF52833 has `Link::set_max_tx_power`,
+  which sets another ceiling for the links that start afterwards, between 0 dBm and +8 dBm (see [nRF52833](#nrf52833));
+  on the other chips the ceiling is fixed and costs nothing at run time.
   A power a central asked for is kept as a floor for 1024 received packets (about 8 s of traffic at 7.5 ms); then the
   link layer decides again and reports each change to a central that asked for reports. Some centrals ask for the
-  maximum once and never again. Advertising always uses 0 dBm.
+  maximum once and never again. A request with Delta 0 asks for no change (Core, Vol 6, Part B, 5.1.17): it is
+  answered with the power in use and sets no floor. Advertising always uses 0 dBm.
 - **Connection events with several packets:** the event goes on while the central or the link layer has more data
   (MD) and another exchange fits before the next event. Received payloads wait in plain text and are handled after
   the event, so the answer within the 150 µs interframe space stays short. A control PDU, a CRC error, a payload
   without room towards the host, a running encryption or termination procedure, different PHYs per direction, or LE
   Coded close the event after the answer.
-- **The answer within the interframe space:** two transmit slots hold the PDU on the air until the central
-  acknowledges it and the next one, which is copied, and on an encrypted link sealed by the CCM, before the event
-  (`src/connection/transmit.rs`, `src/connection.rs`); preparing only peeks at the control queue and the host's
-  packet, and a PDU uses up its packet counter only once it is sent. Right after the access address of the central's
-  packet the radio points at the PDU on the air, so the answer only decides, switches to the prepared slot or writes
-  an empty PDU there, and patches the header flags, which the MIC does not cover: no copy, no seal, no queue and no
-  host call. An answer that comes too late resends our previous PDU with its previous flags, which the central takes
-  as a retransmission, and never sends the received packet back; within the interframe space nothing writes to the
-  buffer the radio points at but that header byte. The nRF52 chips prepare the next PDU while their answer goes out,
-  so an event carries several PDUs of ours; the nRF51 prepares between events only and sends one new PDU per event
-  until its timing is measured. Within an event the turnaround after a packet is armed once the one before it
-  enabled the radio; one armed only after its packet had ended, by a CPU held up for about 130 µs, would never
-  enable the radio on the nRF52 chips, and on the nRF51, whose radio follows the shortcuts set at the END, the
-  turnaround after our answer would come after the shortcut to send had ramped up a second packet. So the link layer
-  checks the packet's END once it armed the turnaround: the turnaround after our answer then stops the radio and ends
-  the event as without more data, and the one to answer the central's packet ends it as after a packet not heard,
-  unanswered, which the central sends again.
+- **The answer within the interframe space:** two transmit slots hold the PDU on the air until the central acknowledges
+  it and the next one, which is copied, and on an encrypted link sealed by the CCM, before the event
+  (`src/connection/transmit.rs`, `src/connection.rs`); preparing only peeks at the control queue and the host's packet,
+  and a PDU uses up its packet counter only once it is sent. Right after the access address of the central's packet the
+  radio points at the PDU on the air, so the answer only decides, switches to the prepared slot or writes an empty PDU
+  there, and patches the header flags, which the MIC does not cover: no copy, no seal, no queue and no host call. An
+  answer that comes too late resends our previous PDU with its previous flags, which the central takes as a
+  retransmission, and never sends the received packet back; within the interframe space nothing writes to the buffer the
+  radio points at but that header byte. The nRF52 chips prepare the next PDU while their answer goes out, so an event
+  carries several PDUs of ours. Their CCM seals at 2 Mbit/s on every PHY, as Zephyr does, the key stream and 4 µs an
+  octet, about 190 µs for 27 octets and 1.1 ms for 251: after a short answer of ours a seal can outlast the turnaround,
+  the central's next packet is then missed, and the PDU goes out at the next event. The nRF51 prepares between events
+  only and sends one new PDU per event until its timing is measured. Within an event the turnaround after a packet is
+  armed once the one before it enabled the radio; one armed only after its packet had ended, by a CPU held up for about
+  130 µs, would never enable the radio on the nRF52 chips, and on the nRF51, whose radio follows the shortcuts set at
+  the END, the turnaround after our answer would come after the shortcut to send had ramped up a second packet. So the
+  link layer checks the packet's END once it armed the turnaround: the turnaround after our answer then stops the radio
+  and ends the event as without more data, and the one to answer the central's packet ends it as after a packet not
+  heard, unanswered, which the central sends again.
 - **Host data before an event:** the next PDU is prepared before the link layer sleeps towards an event, and the sleep
   wakes on the host's signal, so data the host queues meanwhile is prepared again and goes out at that event while at
   least 500 µs remain. The sleep listens for the host only until the crystal starts, 300 µs plus the crystal's lead
   before the radio. On the nRF52 chips, what the host queued since is prepared once TIMER0 runs again, 300 µs before the
-  radio, while 200 µs remain (the preparation takes a few microseconds there, the radio's setup about as long): data
-  queued until TIMER0's restart goes out at the coming event, a limit the crystal's lead, 0.3 to 1.5 ms, closer to it.
+  radio, while 200 µs remain (a plain preparation takes a few microseconds there, the radio's setup about as long):
+  data queued until TIMER0's restart goes out at the coming event, a limit the crystal's lead, 0.3 to 1.5 ms, closer
+  to it. On an encrypted link the seal takes longer, about 190 µs for 27 octets of payload and about 1.1 ms for 251
+  at 2 Mbit/s; one that runs past the radio's start makes the start late, which counts as a missed event, and the PDU
+  goes out at the next.
   The same holds where TIMER0 kept running because the event follows the last one within 3 ms: the sleep then waits
   on a timer and the host's signal until 300 µs before the radio, and a wake too late for the 500 µs rule is prepared
   at that point instead of waiting a whole interval.
@@ -652,11 +687,13 @@ let calibration = clock::calibrate_rc(p.TEMP, clock::CalibrationPpi::new(p.PPI_C
 ```
 
 The high frequency crystal and TIMER0 run only around radio events and RC calibrations. Between events RTC0 keeps the
-time and restarts TIMER0 at an exact tick before the next event. During radio events the CPU sleeps with `WFE` inside
-the link layer interrupt and wakes only on the radio events and, for the end of a receive window, a TIMER0 compare,
-instead of polling them. Their interrupts stay disabled in the NVIC and only mark themselves pending, so keep the
-`RADIO` and `TIMER0` interrupts disabled there. Only the short waits for an RTC compare a few ticks ahead also wake on
-the RTC tick (30.5 µs).
+time and restarts TIMER0 at an exact tick before the next event. The time keeps the fractions of a microsecond that the
+handovers cut, in 1/512 µs: the exact fraction of each restart's tick, and at each stop the mean half microsecond that
+TIMER0's whole-microsecond reading cuts, so pauses do not make the time fall behind. During radio events the CPU sleeps
+with `WFE` inside the link layer interrupt and wakes only on the radio events and, for the end of a receive window, a
+TIMER0 compare, instead of polling them. Their interrupts stay disabled in the NVIC and only mark themselves pending, so
+keep the `RADIO` and `TIMER0` interrupts disabled there. Only the short waits for an RTC compare a few ticks ahead also
+wake on the RTC tick (30.5 µs).
 
 The crystal starts 800 µs before TIMER0 at first. That lead then follows the crystal: 2 µs shorter after each restart
 whose crystal already ran 100 µs before it, 100 µs longer after one whose crystal was late, within 300 to 1500 µs, so
@@ -749,29 +786,32 @@ the specification's, not measured with this crate.
 - **Timing:** from Zephyr's `radio_nrf52833.h` (commit 02f236e1): 42.3 µs from TXEN to the first bit on LE Coded, a
   receive chain of 29.6 µs with S=8 and 24.6 µs with S=2 (the header's comment says 19.6), the receiver ready after
   40.3 µs as on LE 1M; the access address event 376 µs after the packet's start (Zephyr's `addr_us_get`). The anchor
-  moves by 336 µs when the receive PHY changes between LE Coded and the others, and the listen for the central's first
-  packet of an event lasts 21 µs longer after its latest access address than on LE 1M, for the longer receive chain
-  (Zephyr's `lll_peripheral.c` adds the receive chain to that timeout). The answer within the interframe space
-  is started by TIMER0, 78 µs after the END of a packet sent with S=8 and 83 µs after one with S=2, once the radio's
-  RATEBOOST event told the coding, as for different PHYs per direction; a connection event on LE Coded carries one
-  exchange. Zephyr's software switch instead arms a second compare for S=2 and cancels the first on RATEBOOST, which
-  takes more PPI channels and groups; this crate leaves that out. The end of a packet is the radio's END event, as in
-  Zephyr's HAL on this chip without direction finding, which calls PHYEND without a constant tone extension "generated
-  in the same instant as EVENTS_END"; PHYEND is not used.
+  moves by the difference of the access address events when the receive PHY changes, 336 µs between LE Coded and LE 1M,
+  and the listen for the central's first packet of an event lasts 21 µs longer after its latest access address than on
+  LE 1M, for the longer receive chain (Zephyr's `lll_peripheral.c` adds the receive chain to that timeout). The answer
+  within the interframe space is started by TIMER0, 78 µs after the END of a packet sent with S=8 and 83 µs after one
+  with S=2, once the radio's RATEBOOST event told the coding, as for different PHYs per direction; a connection event on
+  LE Coded carries one exchange. Zephyr's software switch instead arms a second compare for S=2 and cancels the first on
+  RATEBOOST, which takes more PPI channels and groups; this crate leaves that out. The end of a packet is the radio's
+  END event, as in Zephyr's HAL on this chip without direction finding, which calls PHYEND without a constant tone
+  extension "generated in the same instant as EVENTS_END"; PHYEND is not used.
 - **Encryption:** the CCM decrypts at 125 kbit/s and PPI channel 18 routes the radio's RATEBOOST to the CCM's
   RATEOVERRIDE task, with `RATEOVERRIDE` at 500 kbit/s, as Zephyr does with its channel 14; the PDUs sealed ahead of
   their event are encrypted at 2 Mbit/s. `radio::Ppi::new` takes `PPI_CH18` as its fifth token, and
   `nrf_ble::PPI_CHANNELS` holds channel 18.
-- **Data length:** on LE Coded each direction's effective time is at least 2704 µs, 27 octets with a MIC with S=8
-  (Core, Vol 6, Part B, 4.5.10), the link layer announces the time of its longest reception with S=8, and with
-  `data-length` `link::LENGTH_MAX` allows 17040 µs, 251 octets with S=8. On LE 1M and LE 2M the effective time has
-  only the least of 328 µs, as in 4.5.10 and in Zephyr: with a central that announces 17040 µs it is 17040 µs, more
-  than the 2120 µs that 251 octets take there, and the octets bound the packets. From an `LL_PHY_RSP` or `LL_PHY_REQ`
-  of ours that offers LE Coded to a central that receives it, or an `LL_PHY_UPDATE_IND` that names it for our side,
-  until the instant, the PDUs this side prepares also fit its effective time on LE Coded, 27 octets with a MIC at the
-  least time, as one unacknowledged at the instant goes out again with S=8 or S=2 (Zephyr restricts the time likewise
-  in `pu_select_phy_timing_restrict`). A PDU already on the air when the procedure starts keeps its length; one that
-  is still unacknowledged at the instant can then outlast the effective time there.
+- **Data length:** on LE Coded each direction's effective time is at least 2704 µs, 27 octets with a MIC with S=8 (Core,
+  Vol 6, Part B, 4.5.10); a link that starts on LE Coded starts with these times and reports no `Event::DataLength` for
+  them, as Zephyr's `ull_dle_init`. The link layer announces the time of its longest reception with S=8, and with
+  `data-length` `link::LENGTH_MAX` allows 17040 µs, 251 octets with S=8. On LE 1M and LE 2M the effective time has only
+  the least of 328 µs, as in 4.5.10 and in Zephyr: with a central that announces 17040 µs it is 17040 µs, more than the
+  2120 µs that 251 octets take there, and the octets bound the packets. From an `LL_PHY_RSP` or `LL_PHY_REQ` of ours
+  that offers LE Coded to a central that receives it, or an `LL_PHY_UPDATE_IND` that names it for our side, until the
+  instant, the PDUs this side prepares also fit its effective time on LE Coded with this side's coding, at the least
+  time 27 octets with a MIC with S=8 and 136 with S=2, as one unacknowledged at the instant goes out again there (Zephyr
+  restricts the time likewise in `pu_select_phy_timing_restrict`). With S=2 LE Coded's least time takes more than LE 1M
+  in an effective time below about 1200 µs, so a procedure that offers both holds the PDUs to each. A PDU already on the
+  air when the procedure starts keeps its length; one that is still unacknowledged at the instant can then outlast the
+  effective time there.
 - **Power control:** one control per PHY of the power control procedures, LE Coded with S=8 and with S=2 being PHYs 3
   and 4. Its targets are those of LE 1M; LE Coded's better sensitivity is not taken into account.
 - **Extended advertising** (with `extended-advertising`): `AdvParams::primary_phy` and `Advertising::with_primary_phy`
@@ -810,8 +850,8 @@ nrf-pac's build script with "Multiple nrfxx Cargo features enabled", as both chi
 - **Not available:** LE 2M (the link layer neither claims nor asks for it, answers a central's PHY request as unknown,
   refuses a `Link::set_phy` or `Link::set_default_phy` that names LE 2M or LE Coded with `Error::Unsupported`, and
   completes a `Link::set_phy` for LE 1M at once), the data length extension (the CCM encrypts 27 octets at most;
-  `data-length` does not build for the nRF51), the fast ramp-up, and +3 dBm: the power steps through -20, -16, -12,
-  -8, -4, 0 and +4 dBm.
+  `data-length` does not build for the nRF51), the fast ramp-up, and -40 dBm and +3 dBm: the power steps through -20,
+  -16, -12, -8, -4, 0 and +4 dBm.
 - **Turnarounds:** the radio's own interframe timing, with the shortcuts from the end of a packet over the disabled
   state to the next TXEN or RXEN, as Nordic's nRF51 SoftDevices and Zephyr do. `Radio::new` takes only `RADIO` and
   `RNG`; TIMER1, TIMER2 and the PPI channels 4 and 5 stay free. The link layer uses the programmable PPI channels 0, 1
@@ -855,25 +895,29 @@ nrf-pac's build script with "Multiple nrfxx Cargo features enabled", as both chi
   previous PDU with its previous flags (see [What it does](#what-it-does)). The answer takes about 400 to 600 cycles
   from the start of `Connection::respond` to the packet pointer, and about 100 more from the wake-up at the END
   (emulated on an nRF51 firmware's release build). The 10 s report and the end of each link log its counters: `R retx (A
-  with ack), K acked (D data), L late (La on ack), U unsent, answer max X us (ack Y us), F fallback, prepare max P us,
-  setup max S us`, where `late` counts answers in place only after the radio started sending, `unsent` the answers
-  not sent as their start had passed once armed, so that the central sends its packet again: on the nRF52 chips those
-  with different PHYs per direction whose start from TIMER0 had passed once they were in place, and on every chip
-  those to a packet within an event whose turnaround was armed only once that packet had ended, `answer max` the time
+  with ack), K acked (D data), L late (La on ack), U unsent, T late starts, answer max X us (ack Y us), F fallback,
+  prepare max P us, setup max S us`, where `late` counts answers in place only after the radio started sending, `unsent`
+  the answers not sent as their start had passed once armed, so that the central sends its packet again: on the nRF52
+  chips those with different PHYs per direction whose start from TIMER0 had passed once they were in place, and on every
+  chip those to a packet within an event whose turnaround was armed only once that packet had ended, `late starts` those
+  and every other radio start armed only once its time had passed: an event's receiver start, which misses the event,
+  and the turnaround after our answer armed only once that answer had ended, which ends the event, `answer max` the time
   from the END until the answer was in place, `retx with ack` the central's retransmissions that acknowledged ours,
   which also follow late answers without an acknowledgement (`late` less `on ack`), as those sent our PDU with its
-  previous flags, so that only a count beyond those points to an answer the central did not take, such as an echo of
-  its packet, `prepare max` the time preparing and sealing the next PDU takes between events, and `setup max` the
-  time from TIMER0's restart, 300 µs before the radio's start, until that start is programmed: a late crystal and the
-  radio's setup. The first eight events of a link log both headers of their first exchange, every control PDU of ours
-  logs when it is sent and acknowledged, and the radio's packet layout is logged once per link.
+  previous flags, so that only a count beyond those points to an answer the central did not take, such as an echo of its
+  packet, `prepare max` the time preparing and sealing the next PDU takes between events, and `setup max` the time from
+  TIMER0's restart, 300 µs before the radio's start, until that start is programmed: a late crystal and the radio's
+  setup. The first eight events of a link log both headers of their first exchange, every control PDU of ours logs when
+  it is sent and acknowledged, and the radio's packet layout is logged once per link.
   On the nRF51 the answer sets the turnaround after it at once, as the radio's own turnaround follows the END of our
   answer, about 230 µs after the central's for an empty PDU, also when the answer is late.
   The advertiser points the radio at the scan response once a request's access address came and stops at once for
   anything but a scan request, so a late scan request decision sends the scan response, never the request; such late
-  decisions are logged. The ramp-up time is still to be confirmed against the nRF51802 product specification. The
-  power control's 12 dB between stepping down and up assumes the nRF52832's RSSI accuracy; the nRF51's is coarser and
-  may make the power step back and forth (see `src/power_control.rs`).
+  decisions are logged. A scan response armed only once the request ended, or the radio's end armed only once the scan
+  response ended, stops the radio, which cuts short a second scan response the shortcut to send started at that END;
+  such late turnarounds are logged too. The ramp-up time is still to be confirmed against the nRF51802 product
+  specification. The power control's 12 dB between stepping down and up assumes the nRF52832's RSSI accuracy; the
+  nRF51's is coarser and may make the power step back and forth (see `src/power_control.rs`).
 
 Embassy assumes 128 KB of flash on the nRF51, so its `Nvmc` cannot write the upper half of an nRF51802's 256 KB.
 
@@ -976,24 +1020,24 @@ Everything that makes a device what it is lives in the device's own crate, typic
   pairing and scans from its identity address, which the advertising targets. Any other `Privacy` value (`device`,
   `network`, `on` and the rest) makes Linux send its key and scan and initiate from resolvable private addresses; the
   link layer then targets a new resolvable private address made with the central's key each time the phase starts
-  (Core, Vol 6, Part B, 6.2.2). Only a central whose controller resolves addresses itself (LL privacy: Linux 6.14 or
-  later with a controller that supports it and BlueZ's address resolution flag set for the device, or an older kernel
-  with the experimental LL privacy feature) recognizes that target; the host cannot, as a controller that initiates a
-  connection answers only directed advertising to its own address or one it resolves (Core, Vol 6, Part B, 4.4.4.1
-  and 6.4). A central without it connects to the undirected advertising after the directed phase, about 1.28 s later
-  than without one. The host notes that in the bond (`Bond::directed_works`, bit 4 of its flags, reported with
-  `ConnEvent::BondUpdated` to store) once the bonded central connected with its key right after an unanswered
-  directed phase, its connection request answering the undirected advertising (the link layer reports which one it
-  answered, `link::Info::directed`, so a late answer to the directed advertising does not count), and later
-  reconnections skip that phase (`Mode::skips`); a new pairing directs again. The all-zero key that a central without
-  one may send with its identity address counts as none, and its bond is stored. A bond keeps only an identity address
-  (`pdu::IdentityAddress`): a central that pairs from a private address and sends no identity address gets no bond and
-  no `ConnEvent::Bonded`, its link staying encrypted with the pairing's key, unless an earlier pairing on that link made
-  the bond: that is the central's bond, whose identity the new key goes into. The link keeps that key, and whether its
-  pairing was authenticated, until it ends, as Zephyr's `conn->le.keys` does: a key refresh on that link gets the key
-  and keeps its security level. It is kept in no bond: without the central's identity the next link cannot be told to
-  be the same central's, and a bond would take the place of one that can. In pairing mode a directed phase advertises
-  undirected at 20 ms instead, for the same time (`Mode::directs`).
+  and whenever our own private address is renewed during it (Core, Vol 6, Part B, 6.1 and 6.2.2). Only a central whose
+  controller resolves addresses itself (LL privacy: Linux 6.14 or later with a controller that supports it and BlueZ's
+  address resolution flag set for the device, or an older kernel with the experimental LL privacy feature) recognizes
+  that target; the host cannot, as a controller that initiates a connection answers only directed advertising to its own
+  address or one it resolves (Core, Vol 6, Part B, 4.4.4.1 and 6.4). A central without it connects to the undirected
+  advertising after the directed phase, about 1.28 s later than without one. The host notes that in the bond
+  (`Bond::directed_works`, bit 4 of its flags, reported with `ConnEvent::BondUpdated` to store) once the bonded central
+  connected with its key right after an unanswered directed phase, its connection request answering the undirected
+  advertising (the link layer reports which one it answered, `link::Info::directed`, so a late answer to the directed
+  advertising does not count), and later reconnections skip that phase (`Mode::skips`); a new pairing directs again. The
+  all-zero key that a central without one may send with its identity address counts as none, and its bond is stored. A
+  bond keeps only an identity address (`pdu::IdentityAddress`): a central that pairs from a private address and sends no
+  identity address gets no bond and no `ConnEvent::Bonded`, its link staying encrypted with the pairing's key, unless an
+  earlier pairing on that link made the bond: that is the central's bond, whose identity the new key goes into. The link
+  keeps that key, and whether its pairing was authenticated, until it ends, as Zephyr's `conn->le.keys` does: a key
+  refresh on that link gets the key and keeps its security level. It is kept in no bond: without the central's identity
+  the next link cannot be told to be the same central's, and a bond would take the place of one that can. In pairing
+  mode a directed phase advertises undirected at 20 ms instead, for the same time (`Mode::directs`).
   With `extended-advertising` as well, which has no high duty cycle directed advertising, the directed phase is low duty
   cycle directed advertising instead: an `AUX_ADV_IND` with `TargetA` (the central's identity, or the resolvable private
   address made with its key, `RxAdd` set) every 20 ms plus the random advDelay, connectable only by that central (its

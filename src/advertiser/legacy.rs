@@ -17,7 +17,7 @@ use crate::{
         is_scan_request,
         scan_request,
     },
-    radio::{PacketBuffer, Radio, Turnaround},
+    radio::{self, PacketBuffer, Radio, Switching, Turnaround},
 };
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -28,17 +28,22 @@ pub const SCAN_DATA_MAX: usize = 31;
 /// Scan requests decided only after the radio had started sending the scan
 /// response. Only the link layer task writes it.
 static LATE_SCAN_DECISIONS: AtomicU32 = AtomicU32::new(0);
+/// Turnarounds armed only once the packet they follow had ended (see
+/// [`late_turnarounds`]). Only the link layer task writes it.
+static LATE_TURNAROUNDS: AtomicU32 = AtomicU32::new(0);
 
 /// The advertiser's counters as last logged.
 pub struct Counters {
     /// Scan requests decided late, see [`late_scan_decisions`].
-    late_scans: u32,
+    late_scans:       u32,
+    /// Turnarounds armed late, see [`late_turnarounds`].
+    late_turnarounds: u32,
 }
 
 impl Counters {
     /// Logs the scan requests the advertiser decided only after the radio
-    /// had started sending the scan response, when there are more than at
-    /// the last call.
+    /// had started sending the scan response, and the turnarounds it armed
+    /// late, when there are more than at the last call.
     #[inline]
     pub fn log(&mut self) {
         let late = late_scan_decisions();
@@ -46,12 +51,17 @@ impl Counters {
             self.late_scans = late;
             info!("advertising: {} scan requests decided late", late);
         }
+        let turnarounds = late_turnarounds();
+        if turnarounds != self.late_turnarounds {
+            self.late_turnarounds = turnarounds;
+            info!("advertising: {} turnarounds late", turnarounds);
+        }
     }
 
     /// No counts logged yet.
     #[inline]
     #[must_use = "the counters are only created"]
-    pub const fn new() -> Self { Self { late_scans: 0 } }
+    pub const fn new() -> Self { Self { late_scans: 0, late_turnarounds: 0 } }
 }
 
 impl Default for Counters {
@@ -164,6 +174,49 @@ pub(crate) fn event(
 #[must_use = "the count is only read"]
 pub fn late_scan_decisions() -> u32 { LATE_SCAN_DECISIONS.load(Ordering::Relaxed) }
 
+/// Turnarounds armed only once the packet they follow had ended.
+///
+/// A CPU held up past that packet arms the scan response after the request
+/// ended, which then is not sent, or the end of the radio after the scan
+/// response ended. Either stops the radio, and the event goes on with the
+/// next channel. On the nRF51, whose shortcut to send acts at every DISABLED
+/// until it is cleared, the stop cuts short a second scan response the
+/// shortcut started after the first.
+#[inline]
+#[must_use = "the count is only read"]
+pub fn late_turnarounds() -> u32 { LATE_TURNAROUNDS.load(Ordering::Relaxed) }
+
+/// Counts a turnaround that `radio::turn_to_answer` or
+/// `radio::arm_after_answer` found armed late, `in_time` false, and returns
+/// `in_time`.
+fn counted(in_time: bool) -> bool {
+    if !in_time {
+        LATE_TURNAROUNDS.store(late_turnarounds().wrapping_add(1), Ordering::Relaxed);
+    }
+    in_time
+}
+
+/// Arms the scan response once the turnaround after the advertisement
+/// enabled the receiver. Returns whether that came before a packet received
+/// meanwhile ended; if not, the radio is stopped and the turnaround counted.
+fn turn_to_scan_response<Switch>(radio: &mut Switch) -> bool
+where
+    Switch: Switching,
+{
+    counted(radio::turn_to_answer(radio))
+}
+
+/// Ends the radio with the scan response once the turnaround started it.
+/// Returns whether that came before the scan response ended; if not, the
+/// radio is stopped, which cuts short a second one the nRF51's shortcut
+/// started, and the turnaround counted.
+fn end_with_scan_response<Switch>(radio: &mut Switch) -> bool
+where
+    Switch: Switching,
+{
+    counted(radio::arm_after_answer(radio, Turnaround::None))
+}
+
 /// Sends the advertisement on one channel and serves a request that follows.
 ///
 /// The scan request checks run within the interframe space, with up to two
@@ -172,6 +225,13 @@ pub fn late_scan_decisions() -> u32 { LATE_SCAN_DECISIONS.load(Ordering::Relaxed
 /// the radio points at the scan response, and anything but a scan request
 /// stops the turnaround at once: a late decision sends the scan response,
 /// never the request back (see [`late_scan_decisions`]).
+///
+/// The scan response, and the end of the radio after it, follow from
+/// turnarounds the CPU arms while the packet before is on the air. One armed
+/// only once that packet had ended comes too late: the radio is stopped and
+/// the channel done, as Zephyr's advertiser ends the event once its radio
+/// ISR missed the packet (`isr_abort` in `lll_adv.c`; see
+/// [`late_turnarounds`]).
 fn on_channel(
     radio: &mut Radio<'_>,
     clock: &Clock<'_>,
@@ -200,12 +260,16 @@ fn on_channel(
         radio.wait_disabled();
         return None;
     }
-    radio.wait_switched();
     // The answer is armed before the access address of our packet is
-    // cleared: a request that ended before the arming, which would start no
-    // answer, loses its address with ours, and the listen ends at its
-    // deadline with the radio stopped, as for a request not heard.
-    radio.set_turnaround(Turnaround::Transmit);
+    // cleared: a request that ended before the check after the arming, which
+    // would start no answer, stops the radio. One whose address came before
+    // the clearing but that ends after the check loses its address with
+    // ours, yet its END still starts the armed answer, which then sends the
+    // request back from `rx`; that takes a CPU held up for about 40 to 176
+    // us exactly here.
+    if !turn_to_scan_response(radio) {
+        return None;
+    }
     radio.clear_address();
     let deadline = clock.end_time().after(Micros(LISTEN_US));
     clock.expire_at(deadline);
@@ -230,12 +294,13 @@ fn on_channel(
             LATE_SCAN_DECISIONS.store(late_scan_decisions().wrapping_add(1), Ordering::Relaxed);
         }
         if answer {
-            radio.wait_switched();
-            radio.set_turnaround(Turnaround::None);
             // By the radio's state: after a late decision the scan response
             // may have ended, and its events been cleared by
-            // `wait_switched`, before, and no second one follows it.
-            radio.wait_stopped();
+            // `wait_switched`, before, and no second one follows it. Once
+            // the end was armed late the radio is stopped already.
+            if end_with_scan_response(radio) {
+                radio.wait_stopped();
+            }
             return None;
         }
         radio.disable();

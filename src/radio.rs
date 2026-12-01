@@ -11,7 +11,7 @@ mod switch;
 /// The tests of the PHYs and of the turnarounds.
 #[cfg(test)]
 #[path = "radio/tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(feature = "_nrf52")] use crate::crypto;
 use crate::{chip, pdu::BUFFER_LEN, sleep};
@@ -496,7 +496,13 @@ impl<'peripherals> Radio<'peripherals> {
         if REGS.state().read().state() != State::Disabled {
             REGS.events_disabled().write_value(0);
             REGS.tasks_disable().write_value(1);
-            Self::sleep_on(|w| w.set_disabled(true), || self.is_disabled());
+            // By the state as well: a radio that became disabled on its own,
+            // through the END to DISABLE shortcut, between the state's read
+            // and the event's clearing raises no second DISABLED.
+            Self::sleep_on(
+                |w| w.set_disabled(true),
+                || self.is_disabled() || REGS.state().read().state() == State::Disabled,
+            );
         }
         REGS.events_disabled().write_value(0);
         // Not in `wait_disabled` or `wait_stopped`: on the nRF52 chips a
@@ -844,15 +850,6 @@ impl<'peripherals> Radio<'peripherals> {
     #[inline]
     pub fn transmit(&mut self) { REGS.tasks_txen().write_value(1); }
 
-    /// Sets the turnaround after our answer once the switch started that
-    /// answer: to receive if `listen`, else none. Returns whether the radio
-    /// listens after the answer, as [`turn_after_answer`] has it; if our
-    /// answer had ended already, the radio is stopped. The nRF52 chips set it
-    /// while their answer goes out, the nRF51 within the answer
-    /// ([`TURNAROUND_IN_ANSWER`]).
-    #[inline]
-    pub(crate) fn turn_after_answer(&mut self, listen: bool) -> bool { turn_after_answer(self, listen) }
-
     /// Sleeps until the turnaround after our answer enabled the receiver,
     /// and arms the answer to the central's next packet. Returns whether it
     /// was armed in time, as [`turn_to_answer`] has it; if not, the radio is
@@ -971,32 +968,34 @@ impl Switching for Radio<'_> {
     fn stop(&mut self) { self.disable(); }
 }
 
-/// Sets the turnaround after our answer once the switch started that answer:
-/// to receive if `listen`, else none. Returns whether `radio` listens after
-/// the answer.
+/// Arms `turnaround` after our answer once the switch started that answer:
+/// the reception of a connection event's next packet, or none after the
+/// last answer, a scan response or an `AUX_CONNECT_RSP`. Returns whether the
+/// arming came before the answer ended. The nRF52 chips arm it while their
+/// answer goes out, the nRF51 within the answer ([`TURNAROUND_IN_ANSWER`]).
 ///
 /// A turnaround armed only once our answer had ended comes too late. On the
 /// nRF52 chips that END started TIMER1 before, which the arming stopped, and
 /// nothing enables the radio. On the nRF51 the radio was disabled after that
 /// END with the shortcut to send still set, which ramps up a second packet
 /// from the buffer the radio points at, also where no turnaround follows. So
-/// an END already there once the turnaround is armed stops the radio, and the
-/// event ends as without more data. An END that comes just after the arming
+/// an END already there once the turnaround is armed stops the radio, which
+/// cuts that second packet short. An END that comes just after the arming
 /// started TIMER1 all the same, or ramped up the receiver: the radio is
 /// stopped before the compare, or once the receiver is up, as nothing
 /// preempts the link layer's interrupt between the check and the stop.
 #[inline]
-pub(crate) fn turn_after_answer<Switch>(radio: &mut Switch, listen: bool) -> bool
+pub(crate) fn arm_after_answer<Switch>(radio: &mut Switch, turnaround: Turnaround) -> bool
 where
     Switch: Switching,
 {
     radio.await_switch();
-    radio.arm_turnaround(if listen { Turnaround::Receive } else { Turnaround::None });
+    radio.arm_turnaround(turnaround);
     if radio.packet_ended() {
         radio.stop();
         return false;
     }
-    listen
+    true
 }
 
 /// Sleeps until the turnaround after our answer enabled the receiver, and
@@ -1007,7 +1006,7 @@ where
 /// for the answer. Armed only once that packet had ended, by a CPU held up
 /// from the receiver's start until then, about 130 us for an empty PDU on
 /// LE 1M, nothing would start the answer, and the wait for its compare in
-/// [`turn_after_answer`] would never end. On the nRF51, whose shortcuts to
+/// [`arm_after_answer`] would never end. On the nRF51, whose shortcuts to
 /// send would be set only once the radio was disabled after the packet, the
 /// wait for our answer's END would not end either. So an END already there
 /// once the answer is armed stops the radio, and the event ends as after a

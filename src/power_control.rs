@@ -17,22 +17,25 @@
 //! Afterwards the own control decides again, and each change it makes is
 //! reported to a central that asked for reports. Some centrals ask for the
 //! maximum once and never again, which a permanent floor would keep for the
-//! whole connection. A later request of the central sets a new floor.
+//! whole connection. A later request of the central sets a new floor; one
+//! with Delta 0, which asks for no change, sets none.
 //!
 //! The power never rises above a ceiling, [`CEILING_DBM`], +4 dBm, the
 //! highest level of the nRF52832 and the nRF51. On the nRF52833, which goes
 //! up to +8 dBm, the firmware chooses another ceiling with
 //! `Link::set_max_tx_power`; only there does the ceiling exist at run time.
 //! Where two adjacent levels lie further apart than the window between the
-//! targets, as the nRF52833's -40 and -20 dBm do, the power steps down only
+//! targets, as the nRF52 chips' -40 and -20 dBm do, the power steps down only
 //! to a level at which the central would still hear this side at
 //! `TARGET_LOW_DBM` or above, so that it does not step back and forth.
 
 use crate::chip;
 
 /// Transmit power levels in dBm, lowest first, as the chip's radio offers
-/// them: -20 to +4 dBm, with +3 dBm on the nRF52832, and -40 dBm and -20 to
-/// +8 dBm on the nRF52833.
+/// them.
+///
+/// -40 dBm and -20 to +4 dBm, with +3 dBm, on the nRF52832; -40 dBm and -20
+/// to +8 dBm on the nRF52833; -20 to +4 dBm on the nRF51.
 pub const LEVELS_DBM: [i8; chip::LEVELS_DBM.len()] = chip::LEVELS_DBM;
 /// Level at the start of a connection and for advertising: 0 dBm.
 pub const DEFAULT_LEVEL: usize = level_at_most(0);
@@ -48,7 +51,7 @@ pub const CEILING_DBM: i8 = 4;
 /// Index into [`LEVELS_DBM`] of the highest level.
 const HIGHEST_LEVEL: usize = LEVELS_DBM.len().saturating_sub(1);
 /// Whether two adjacent levels lie further apart than the window between
-/// `TARGET_LOW_DBM` and `TARGET_HIGH_DBM`, as the nRF52833's -40 and
+/// `TARGET_LOW_DBM` and `TARGET_HIGH_DBM`, as the nRF52 chips' -40 and
 /// -20 dBm do: only then can a step down from above the window leave it
 /// below.
 const WIDE_STEP: bool = {
@@ -306,9 +309,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_nrf52833_goes_from_minus_40_to_plus_8_dbm() {
+    fn the_nrf52_chips_go_down_to_minus_40_dbm_and_the_nrf52833_up_to_plus_8() {
         let range = (LEVELS_DBM.first(), LEVELS_DBM.last());
-        assert_eq!(range, if cfg!(feature = "nrf52833") { (Some(&-40), Some(&8)) } else { (Some(&-20), Some(&4)) });
+        let lowest: i8 = if cfg!(feature = "nrf51") { -20 } else { -40 };
+        let highest: i8 = if cfg!(feature = "nrf52833") { 8 } else { 4 };
+        assert_eq!(range, (Some(&lowest), Some(&highest)));
     }
 
     #[test]
@@ -318,8 +323,8 @@ mod tests {
     }
 
     #[test]
-    fn only_the_nrf52833_has_a_step_wider_than_the_window() {
-        assert_eq!(WIDE_STEP, cfg!(feature = "nrf52833"));
+    fn only_the_nrf51_lacks_a_step_wider_than_the_window() {
+        assert_eq!(WIDE_STEP, !cfg!(feature = "nrf51"));
     }
 
     #[cfg(feature = "nrf52833")]
