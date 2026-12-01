@@ -588,3 +588,40 @@ fn another_characteristic_that_indicates_is_refused() { level_status_table(PROP_
 fn another_characteristic_that_notifies_and_indicates_is_refused() {
     level_status_table(PROP_READ | PROP_NOTIFY | PROP_INDICATE);
 }
+
+/// A table of the HID service with a Report Map of `len` octets.
+fn report_map_table(len: usize) -> Db {
+    let map: &'static [u8] = alloc::vec![0; len].leak();
+    let attrs = [
+        Attr::service(Uuid::U16(0x1812)),
+        Attr::characteristic(Uuid::U16(0x2A4B), PROP_READ),
+        Attr::value(Uuid::U16(0x2A4B), PROP_READ, Sec::Open, Value::Const(map)),
+    ];
+    Db::new(Vec::from(attrs).leak())
+}
+
+#[test]
+fn a_constant_value_of_512_octets_is_taken() {
+    assert_eq!(report_map_table(VALUE_MAX).last_handle(), 3);
+}
+
+#[test]
+#[should_panic(expected = "at most 512 octets")]
+fn a_constant_value_of_513_octets_is_refused() { report_map_table(VALUE_MAX + 1); }
+
+/// A table of the Battery service whose Battery Level has a user
+/// description of `len` octets.
+fn description_table(len: usize) -> Db {
+    let description: &'static [u8] = alloc::vec![b'x'; len].leak();
+    let attrs = [
+        Attr::service(Uuid::U16(0x180F)),
+        Attr::characteristic(Uuid::U16(0x2A19), PROP_READ),
+        Attr::value(Uuid::U16(0x2A19), PROP_READ, Sec::Open, Value::Const(&[50])),
+        Attr::descriptor(Uuid::U16(0x2901), PROP_READ, Sec::Open, Value::Const(description)),
+    ];
+    Db::new(Vec::from(attrs).leak())
+}
+
+#[test]
+#[should_panic(expected = "at most 512 octets")]
+fn a_constant_descriptor_of_513_octets_is_refused() { description_table(VALUE_MAX + 1); }

@@ -149,6 +149,22 @@
 //! const CCCDS: u8 = DB.cccds();
 //! ```
 //!
+//! Nor does a table with a constant value longer than 512 octets
+//! ([`VALUE_MAX`]), the most an attribute value holds:
+//!
+//! ```compile_fail
+//! use nrf_ble::host::gatt::Value;
+//!
+//! nrf_ble::gatt! {
+//!     const DB;
+//!     service 0x1812 {
+//!         char 0x2A4B [read] = Value::Const(&[0; 513]);
+//!     }
+//! }
+//!
+//! const CCCDS: u8 = DB.cccds();
+//! ```
+//!
 //! Nor does a host whose table has an attribute that needs authentication
 //! (`authenticated`) unless it pairs with Passkey Entry: without the feature
 //! `passkey` the table itself is refused, as no link ever has it, and `BlueZ`,
@@ -549,6 +565,9 @@ pub const CCCD_MAX: u8 = 16;
 const _: () = assert!(u32::from(CCCD_MAX) <= u16::BITS, "the CCCD bitmaps are u16");
 /// Largest dynamic value: what one Read Response carries at the MTU of 23.
 pub const DYNAMIC_MAX: usize = 22;
+/// Largest attribute value, in octets (Core specification, volume 3, part F,
+/// section 3.2.9); the HID Service limits the Report Map to it too.
+pub const VALUE_MAX: usize = 512;
 
 /// The Bluetooth base UUID with a zero 16-bit part, least significant octet
 /// first.
@@ -701,7 +720,10 @@ pub enum Value {
     /// bond keeps, one octet: the value of the GATT service's characteristic
     /// 0x2B29.
     ClientFeatures,
-    /// Constant bytes in flash, of any length: Read Blob serves the rest.
+    /// Constant bytes in flash, at most [`VALUE_MAX`] (512) octets: Read
+    /// Blob serves what does not fit in a Read Response. A longer value is
+    /// refused ([`Db::new`]), as clients stop a long read at 512 octets
+    /// (`BlueZ` cuts it there without an error).
     Const(&'static [u8]),
     /// A value the application reads and writes through [`Handler`].
     Dynamic(ValueId),
@@ -1056,9 +1078,10 @@ impl Db {
     /// lacks its client characteristic configuration descriptor, if
     /// another has one, if the descriptor indices do not count up from 0,
     /// if a characteristic other than Service Changed indicates (the host
-    /// sends no other indication), if an attribute needs authentication
-    /// ([`Sec::Authenticated`]) without the feature `passkey`, if the
-    /// Service Changed characteristic or the Client or Server Supported
+    /// sends no other indication), if a constant value ([`Value::Const`])
+    /// is longer than [`VALUE_MAX`] octets, if an attribute needs
+    /// authentication ([`Sec::Authenticated`]) without the feature `passkey`,
+    /// if the Service Changed characteristic or the Client or Server Supported
     /// Features are declared against the rules of the [module
     /// documentation](crate::host::gatt), or if the table is too large.
     ///
@@ -1285,6 +1308,10 @@ const fn check(attrs: &[Attr]) -> u8 {
             "no attribute may need authentication: the host pairs with Just Works"
         );
         check_features(attr, &mut features);
+        assert!(
+            !matches!(attr.value, Value::Const(bytes) if bytes.len() > VALUE_MAX),
+            "an attribute value holds at most 512 octets"
+        );
         match (attr.kind, attr.value) {
             (Kind::Characteristic(next), _) => {
                 #[cfg(not(feature = "eatt"))]
