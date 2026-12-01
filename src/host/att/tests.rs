@@ -117,6 +117,32 @@ crate::gatt! {
     }
 }
 
+crate::gatt! {
+    /// A table with an open value and two encrypted reports, each with its
+    /// client characteristic configuration descriptor.
+    const CCCD_DB;
+    service 0x180F {
+        char OPEN_LEVEL: 0x2A19 [read, notify] = Value::Zeros(1);
+        ccc;
+    }
+    service 0x1812 {
+        char ENCRYPTED_REPORT: 0x2A4D [read, notify; encrypted] = Value::Zeros(8);
+        ccc;
+        char LATER_REPORT: 0x2A4D [read, notify; encrypted] = Value::Zeros(8);
+        ccc;
+    }
+}
+
+#[cfg(feature = "passkey")]
+crate::gatt! {
+    /// A table with a report that needs authentication.
+    const AUTHENTICATED_DB;
+    service 0x1812 {
+        char AUTHENTICATED_REPORT: 0x2A4D [read, notify; authenticated] = Value::Zeros(8);
+        ccc;
+    }
+}
+
 /// The application's side of the dynamic values in the tests.
 struct App {
     /// The battery level.
@@ -639,7 +665,7 @@ fn a_reconnection_reads_the_hash_and_restores_nothing_it_did_not_write() {
 fn an_unencrypted_request_for_a_report_gets_insufficient_encryption() {
     let app = App::new();
     let mut server = Server::new(&DB);
-    for request in [&[0x0A, 0x1A, 0x00][..], &[0x0A, 0x1B, 0x00], &[0x0C, 0x1A, 0x00, 0x00, 0x00]] {
+    for request in [&[0x0A, 0x1A, 0x00][..], &[0x0C, 0x1A, 0x00, 0x00, 0x00]] {
         assert_eq!(
             exchange(&mut server, &app, request, Sec::Open).as_deref(),
             Some(&[0x01, *assert_some!(request.first()), *assert_some!(request.get(1)), 0x00, 0x0F][..])
@@ -654,7 +680,9 @@ fn an_unencrypted_request_for_a_report_gets_insufficient_encryption() {
         exchange(&mut server, &app, &[0x08, 0x18, 0x00, 0x24, 0x00, 0x4D, 0x2A], Sec::Open).as_deref(),
         Some(&[0x01, 0x08, 0x1A, 0x00, 0x0F][..])
     );
-    // The Report Reference and the open values stay readable.
+    // The configuration descriptor, the Report Reference and the open
+    // values stay readable.
+    assert_eq!(*assert_some!(exchange(&mut server, &app, &[0x0A, 0x1B, 0x00], Sec::Open)), [0x0B, 0x00, 0x00]);
     golden(&mut server, &app, &[0x0A, 0x1C, 0x00], &[0x0B, 0x01, 0x01]);
     assert_eq!(*assert_some!(exchange(&mut server, &app, &[0x0A, 0x0D, 0x00], Sec::Open)), [0x0B, 90]);
     // A notification needs the encryption too.
@@ -993,13 +1021,71 @@ fn notify_and_indicate_only_values_keep_their_security() {
     assert_eq!(out.get(..len), Some(&[0x1B, 0x03, 0x00, 1, 1, 1, 1, 1, 1, 1, 1][..]));
     // An indicate-only value is never notified.
     assert_eq!(server.notify(SECRET_INDICATE, &[1], Sec::Encrypted, &mut out), Err(NotifyError::NotSubscribed));
-    // Their configuration descriptors need the same.
-    assert_eq!(
-        exchange(&mut server, &app, &[0x0A, 0x04, 0x00], Sec::Open).as_deref(),
-        Some(&[0x01, 0x0A, 0x04, 0x00, 0x0F][..])
-    );
+    // Writing their configuration descriptors needs the same; reading
+    // them is open.
+    assert_eq!(exchange(&mut server, &app, &[0x0A, 0x04, 0x00], Sec::Open).as_deref(), Some(&[0x0B, 0x03, 0x00][..]));
     assert_eq!(
         exchange(&mut server, &app, &[0x12, 0x07, 0x00, 0x02, 0x00], Sec::Open).as_deref(),
         Some(&[0x01, 0x12, 0x07, 0x00, 0x0F][..])
     );
+}
+
+#[test]
+fn a_configuration_descriptor_reads_open_and_writes_with_its_characteristic_s_security() {
+    let app = App::new();
+    let mut server = Server::new(&CCCD_DB);
+    let mut out = [0_u8; MTU];
+    // As a bond restores them: notifications on every descriptor.
+    server.restore(Subscriptions::from_bits(0b01_0101));
+    for handle in [0x04, 0x08, 0x0B] {
+        assert_eq!(
+            exchange(&mut server, &app, &[0x0A, handle, 0x00], Sec::Open).as_deref(),
+            Some(&[0x0B, 0x01, 0x00][..]),
+            "handle {handle:#04X}"
+        );
+    }
+    // Read By Type lists every descriptor, the ones after an encrypted
+    // characteristic too.
+    assert_eq!(
+        exchange(&mut server, &app, &[0x08, 0x01, 0x00, 0xFF, 0xFF, 0x02, 0x29], Sec::Open).as_deref(),
+        Some(&[0x09, 0x04, 0x04, 0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x00, 0x0B, 0x00, 0x01, 0x00][..])
+    );
+    // Writing needs the characteristic's security.
+    assert_eq!(
+        exchange(&mut server, &app, &[0x12, 0x08, 0x00, 0x00, 0x00], Sec::Open).as_deref(),
+        Some(&[0x01, 0x12, 0x08, 0x00, 0x0F][..])
+    );
+    assert_eq!(exchange(&mut server, &app, &[0x12, 0x04, 0x00, 0x00, 0x00], Sec::Open).as_deref(), Some(&[0x13][..]));
+    // So do notifications.
+    assert_eq!(server.notify(ENCRYPTED_REPORT, &[0; 8], Sec::Open, &mut out), Err(NotifyError::Insecure));
+    assert_eq!(server.notify(LATER_REPORT, &[0; 8], Sec::Encrypted, &mut out).err(), None);
+    golden(&mut server, &app, &[0x12, 0x08, 0x00, 0x00, 0x00], &[0x13]);
+    assert_eq!(exchange(&mut server, &app, &[0x0A, 0x08, 0x00], Sec::Open).as_deref(), Some(&[0x0B, 0x00, 0x00][..]));
+    assert_eq!(server.notify(OPEN_LEVEL, &[1], Sec::Open, &mut out), Err(NotifyError::NotSubscribed));
+}
+
+#[cfg(feature = "passkey")]
+#[test]
+fn a_configuration_descriptor_of_an_authenticated_report_reads_open() {
+    let app = App::new();
+    let mut server = Server::new(&AUTHENTICATED_DB);
+    let mut out = [0_u8; MTU];
+    for level in [Sec::Open, Sec::Encrypted] {
+        assert_eq!(
+            exchange(&mut server, &app, &[0x0A, 0x04, 0x00], level).as_deref(),
+            Some(&[0x0B, 0x00, 0x00][..]),
+            "{level:?}"
+        );
+        assert_eq!(
+            exchange(&mut server, &app, &[0x12, 0x04, 0x00, 0x01, 0x00], level).as_deref(),
+            Some(&[0x01, 0x12, 0x04, 0x00, 0x05][..]),
+            "{level:?}"
+        );
+    }
+    assert_eq!(
+        exchange(&mut server, &app, &[0x12, 0x04, 0x00, 0x01, 0x00], Sec::Authenticated).as_deref(),
+        Some(&[0x13][..])
+    );
+    assert_eq!(server.notify(AUTHENTICATED_REPORT, &[0; 8], Sec::Encrypted, &mut out), Err(NotifyError::Insecure));
+    assert_eq!(server.notify(AUTHENTICATED_REPORT, &[0; 8], Sec::Authenticated, &mut out).err(), None);
 }

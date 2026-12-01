@@ -276,7 +276,7 @@ fn notify_and_indicate_only_characteristics_keep_their_security() {
     let value = assert_some!(SILENT.attr(SECRET_NOTIFY.handle()));
     assert_eq!(value.kind(), Kind::Value(Access { read: None, write: None }, Sec::Encrypted));
     let descriptor = assert_some!(SILENT.attr(SECRET_NOTIFY.handle().strict_add(1)));
-    assert_eq!(descriptor.access(), Access { read: Some(Sec::Encrypted), write: Some(Sec::Encrypted) });
+    assert_eq!(descriptor.access(), Access { read: Some(Sec::Open), write: Some(Sec::Encrypted) });
     // The tables differ only in the level of the first characteristic,
     // which the Database Hash leaves out.
     assert_eq!(SILENT.hash(), OPEN.hash());

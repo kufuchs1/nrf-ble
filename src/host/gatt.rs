@@ -82,7 +82,8 @@
 //! value); its notifications and indications need it too. A name before the
 //! UUID defines a [`Char`] constant of that name. `ccc;` adds the client
 //! characteristic configuration descriptor of the characteristic before it,
-//! with that characteristic's security, and `desc` adds another descriptor
+//! which anyone may read and whose writing needs that characteristic's
+//! security, and `desc` adds another descriptor
 //! with its permissions (`read`, `write`) and security. A UUID is a 16-bit
 //! literal or, in parentheses, an expression of type [`Uuid`].
 //!
@@ -766,13 +767,15 @@ impl Attr {
     }
 
     /// The client characteristic configuration descriptor with the
-    /// configuration bits `index`; reading and writing it needs `sec`, the
-    /// security of its characteristic.
+    /// configuration bits `index`. Anyone may read it, as Core, Vol 3,
+    /// Part G, 3.3.3.3 has it: a read reports only the requesting client's
+    /// own configuration. Writing it needs `sec`, the security of its
+    /// characteristic.
     #[inline]
     #[must_use = "the attribute is only built"]
     pub const fn cccd(sec: Sec, index: u8) -> Self {
         Self {
-            kind:  Kind::Descriptor(Access { read: Some(sec), write: Some(sec) }),
+            kind:  Kind::Descriptor(Access { read: Some(Sec::Open), write: Some(sec) }),
             uuid:  Uuid::U16(CLIENT_CONFIGURATION),
             value: Value::Cccd(index),
         }
