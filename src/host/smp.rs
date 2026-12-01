@@ -227,6 +227,13 @@
 //! Not supported: legacy pairing, numeric comparison, out of band data, the
 //! Security Request, sending Keypress Notifications and signing keys; without
 //! the feature `passkey`, Passkey Entry.
+//!
+//! The Pairing Response keeps only the identity key bit of both key
+//! distributions. The link key bit is cleared because the parts have no BR/EDR:
+//! no link key is derived (no cross-transport key derivation), so `CT2` is
+//! never set either. Signing keys are cleared too, and the encryption key bit
+//! means nothing under Secure Connections. A central that sends a key the
+//! response cleared fails the pairing with Unspecified Reason (0x08).
 
 /// Repeated Attempts: the waiting intervals after failed pairings.
 mod attempts;

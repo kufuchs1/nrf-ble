@@ -52,6 +52,11 @@ What it holds:
   It is tested against a reference central built from the toolbox, octet for octet, with every refusal, failure and
   the timeout. With the feature `passkey` it is also a keyboard's Passkey Entry responder (see
   [Optional features](#optional-features)).
+  Only LE Secure Connections with bonding pairs: a Pairing Request without the Secure Connections or the bonding bit is
+  refused with Authentication Requirements (0x03), so a central that knows only legacy pairing cannot pair: Android
+  before 6.0, Windows 8.x and early Windows 10, iOS and macOS from before LE Secure Connections, Linux before 3.19. Such
+  a device pairs with a current system. Legacy pairing is left out because its Just Works and Passkey keys can be
+  computed from a recorded pairing, and the link carries input.
 - L2CAP (`host::l2cap`: the fixed channels, reassembly into one 72 octet buffer that is overwritten after each PDU, a dropped one
   too, as   are the engine's copy of the PDU and the run task's received fragment, fragmenting on demand), LE signalling
   (`host::signal`: the connection parameter update request and command rejects), with the feature `eatt` the credit
