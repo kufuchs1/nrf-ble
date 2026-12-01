@@ -270,10 +270,60 @@ fn reconnection_data_is_without_the_extra_structures() {
 
 #[test]
 fn extra_structures_that_do_not_fit_are_refused() {
-    let extra = [0; DATA_MAX - 12];
+    // One manufacturer specific structure that leaves one octet after the
+    // 13 of flags, services and appearance: too little for the name.
+    let mut extra = [0; DATA_MAX - 14];
+    extra[0] = assert_ok!(u8::try_from(DATA_MAX - 15));
+    extra[1] = 0xFF;
     let content = example::CONTENT.with_extra(&extra);
+    assert_eq!(content.extra.as_bytes(), extra);
     assert_eq!(content.data(true).err(), Some(Overflow::TooLong));
     assert_eq!(content.data(false).err(), None);
+}
+
+#[test]
+fn whole_extra_structures_of_other_types_are_taken() {
+    // Swift Pair, then service data and an empty structure of type 0xFF.
+    let extra = [&SWIFT_PAIR[..], &[3, 0x16, 0x12, 0x18, 1, 0xFF]].concat();
+    let content = example::CONTENT.with_extra(&extra);
+    assert_eq!(content.extra.as_bytes(), extra);
+    assert_eq!(example::CONTENT.extra, Extra::NONE);
+    assert_eq!(example::CONTENT.with_extra(&[]).extra, Extra::NONE);
+}
+
+#[test]
+#[should_panic(expected = "extra AD structures malformed")]
+fn an_extra_structure_whose_length_runs_past_the_end_panics() {
+    let mut extra = SWIFT_PAIR;
+    extra[0] = 7;
+    _ = example::CONTENT.with_extra(&extra);
+}
+
+#[test]
+#[should_panic(expected = "extra AD structures malformed")]
+fn an_extra_length_octet_without_a_type_panics() { _ = example::CONTENT.with_extra(&[&SWIFT_PAIR[..], &[1]].concat()); }
+
+#[test]
+#[should_panic(expected = "extra AD structures malformed")]
+fn an_extra_structure_of_length_zero_panics() {
+    // A scanner stops at a zero length octet and would not see the name.
+    _ = example::CONTENT.with_extra(&[&[0][..], &SWIFT_PAIR].concat());
+}
+
+#[test]
+#[should_panic(expected = "of a type the content writes")]
+fn a_second_flags_structure_panics() {
+    _ = example::CONTENT.with_extra(&[&SWIFT_PAIR[..], &[2, AD_FLAGS, 0x06]].concat());
+}
+
+#[test]
+fn no_extra_structure_may_have_a_type_the_content_writes() {
+    for kind in [AD_FLAGS, 0x02, AD_SERVICES_16, AD_SHORT_NAME, AD_NAME, AD_TX_POWER, AD_APPEARANCE] {
+        assert!(!well_formed(&[&SWIFT_PAIR[..], &[2, kind, 0]].concat()), "type {kind:#04X} taken");
+    }
+    for kind in [0x04, 0x07, 0x16, 0x1A, 0xFF] {
+        assert!(well_formed(&[&SWIFT_PAIR[..], &[2, kind, 0]].concat()), "type {kind:#04X} refused");
+    }
 }
 
 #[cfg(feature = "extended-advertising")]

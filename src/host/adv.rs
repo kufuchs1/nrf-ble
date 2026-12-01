@@ -172,6 +172,9 @@ use embassy_time::Duration;
 pub const DATA_MAX: usize = advertiser::DATA_MAX;
 /// AD type: flags.
 pub const AD_FLAGS: u8 = 0x01;
+/// AD type: an incomplete list of 16-bit service UUIDs, which the content
+/// never writes and refuses in its further structures.
+const AD_SERVICES_16_SOME: u8 = 0x02;
 /// AD type: the complete list of 16-bit service UUIDs.
 pub const AD_SERVICES_16: u8 = 0x03;
 /// AD type: the shortened local name.
@@ -257,11 +260,11 @@ pub struct Advertising<'bond> {
 pub struct Content<'name> {
     /// The appearance (Assigned Numbers, 2.6).
     pub appearance: u16,
-    /// Further AD structures, encoded (length, type, data each), which only
-    /// the advertising data of [`Mode::Pairing`] carries, after the
-    /// appearance: manufacturer specific data such as a Microsoft Swift Pair
-    /// beacon, for instance. Empty by default.
-    pub extra:      &'name [u8],
+    /// Further AD structures, which only the advertising data of
+    /// [`Mode::Pairing`] carries, after the appearance: manufacturer
+    /// specific data such as a Microsoft Swift Pair beacon, for instance.
+    /// None by default.
+    pub extra:      Extra<'name>,
     /// The complete local name, UTF-8.
     pub name:       &'name [u8],
     /// The 16-bit UUIDs of the services, in the order to list them.
@@ -291,6 +294,12 @@ pub enum Error {
     /// the one given: the central would not know our address.
     WrongIdentity,
 }
+
+/// Further AD structures of a [`Content`], encoded (a length octet, then
+/// that many octets of type and data, each) and checked: whole structures,
+/// none of a type the content writes itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Extra<'structures>(&'structures [u8]);
 
 /// How the device advertises.
 #[derive(Clone, Copy)]
@@ -605,14 +614,14 @@ impl<'name> Content<'name> {
         let mut adv = Data::new();
         adv.flags(flags)?.services(self.services)?.appearance(self.appearance)?;
         if discoverable {
-            adv.raw(self.extra)?;
+            adv.raw(self.extra.as_bytes())?;
         }
         self.name_and_power(adv, discoverable)
     }
 
-    /// [`Self::data`] after the appearance in `adv`: with extended
-    /// advertising, the TX power level and the name in `adv`, and no scan
-    /// response.
+    /// [`Self::data`] after the appearance (and, if `discoverable`, the
+    /// [`Self::extra`] structures) in `adv`: with extended advertising, the
+    /// TX power level and the name in `adv`, and no scan response.
     #[cfg(feature = "extended-advertising")]
     #[inline]
     const fn name_and_power(&self, mut adv: Data, discoverable: bool) -> Result<(Data, Data), Overflow> {
@@ -628,9 +637,10 @@ impl<'name> Content<'name> {
         Ok((adv, Data::new()))
     }
 
-    /// [`Self::data`] after the appearance in `adv`: the name in `adv`,
-    /// complete in the scan response if shortened there, and the TX power
-    /// level in the scan response.
+    /// [`Self::data`] after the appearance (and, if `discoverable`, the
+    /// [`Self::extra`] structures) in `adv`: the name in `adv`, complete in
+    /// the scan response if shortened there, and the TX power level in the
+    /// scan response.
     #[cfg(not(feature = "extended-advertising"))]
     #[inline]
     const fn name_and_power(&self, mut adv: Data, discoverable: bool) -> Result<(Data, Data), Overflow> {
@@ -652,14 +662,20 @@ impl<'name> Content<'name> {
     #[inline]
     #[must_use = "the content is only built"]
     pub const fn new(name: &'name [u8], appearance: u16, services: &'name [u16]) -> Self {
-        Self { appearance, extra: &[], name, services, tx_power: None }
+        Self { appearance, extra: Extra::NONE, name, services, tx_power: None }
     }
 
     /// The same content with the encoded AD structures `extra` in the
     /// advertising data of [`Mode::Pairing`] ([`Self::extra`]).
+    ///
+    /// # Panics
+    ///
+    /// As [`Extra::new`] does: if `extra` are not whole AD structures or one
+    /// has a type the content writes itself. In a const item, as the content
+    /// usually is, the build stops instead.
     #[inline]
     #[must_use = "the content is only built"]
-    pub const fn with_extra(self, extra: &'name [u8]) -> Self { Self { extra, ..self } }
+    pub const fn with_extra(self, extra: &'name [u8]) -> Self { Self { extra: Extra::new(extra), ..self } }
 
     /// The same content with the TX power level `tx_power` in dBm, or
     /// without one.
@@ -822,6 +838,34 @@ const impl From<link::Error> for Error {
     fn from(error: link::Error) -> Self { Self::Link(error) }
 }
 
+impl<'structures> Extra<'structures> {
+    /// No structures.
+    pub const NONE: Self = Self(&[]);
+
+    /// The encoded structures.
+    #[inline]
+    #[must_use = "the structures are only read"]
+    pub const fn as_bytes(&self) -> &'structures [u8] { self.0 }
+
+    /// The encoded AD structures `structures`.
+    ///
+    /// # Panics
+    ///
+    /// If `structures` are not whole AD structures, each a length octet of
+    /// at least 1 followed by that many octets of type and data, or if one
+    /// has a type the content writes itself: flags, a list of 16-bit service
+    /// UUIDs, the shortened or complete local name, the TX power level or the
+    /// appearance. A scanner would stop at a zero length octet or misread
+    /// what follows a cut structure, and the specification allows the flags
+    /// only once. In a const item the build stops instead.
+    #[inline]
+    #[must_use = "the structures are only built"]
+    pub const fn new(structures: &'structures [u8]) -> Self {
+        assert!(well_formed(structures), "extra AD structures malformed or of a type the content writes");
+        Self(structures)
+    }
+}
+
 impl Control for Link<'_> {
     #[inline]
     fn call(&self, call: Call<'_>) -> Result<(), link::Error> {
@@ -975,6 +1019,25 @@ impl Schedule {
             .iter()
             .fold(Duration::from_ticks(0), |sum, phase| sum.checked_add(phase.duration).unwrap_or(Duration::MAX))
     }
+}
+
+/// Whether `structures` are whole AD structures, none of a type that
+/// [`Content::data`] writes itself.
+const fn well_formed(structures: &[u8]) -> bool {
+    let mut start = 0;
+    while let Some(&length) = structures.get(start) {
+        let Some(&kind) = structures.get(start.saturating_add(1)) else { return false };
+        if length == 0
+            || matches!(
+                kind,
+                AD_FLAGS | AD_SERVICES_16_SOME | AD_SERVICES_16 | AD_SHORT_NAME | AD_NAME | AD_TX_POWER | AD_APPEARANCE
+            )
+        {
+            return false;
+        }
+        start = start.saturating_add(usize::from(length)).saturating_add(1);
+    }
+    start == structures.len()
 }
 
 #[cfg(test)] mod tests;
