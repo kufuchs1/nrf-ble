@@ -255,13 +255,13 @@ fn the_hash_follows_the_layout() {
 }
 
 #[test]
-fn notify_and_indicate_only_characteristics_keep_their_security() {
+fn notify_only_characteristics_keep_their_security() {
     crate::gatt! {
         const SILENT;
         service 0x1812 {
             char SECRET_NOTIFY: 0x2A4D [notify; encrypted] = Value::Zeros(8);
             ccc;
-            char SECRET_INDICATE: 0x2A4D [indicate; encrypted] = Value::Empty;
+            char SECRET_SHORT: 0x2A4D [notify; encrypted] = Value::Zeros(1);
             ccc;
             char OPEN_NOTIFY: 0x2A4D [notify] = Value::Zeros(8);
             ccc;
@@ -272,14 +272,14 @@ fn notify_and_indicate_only_characteristics_keep_their_security() {
         service 0x1812 {
             char 0x2A4D [notify] = Value::Zeros(8);
             ccc;
-            char 0x2A4D [indicate; encrypted] = Value::Empty;
+            char 0x2A4D [notify; encrypted] = Value::Zeros(1);
             ccc;
             char 0x2A4D [notify] = Value::Zeros(8);
             ccc;
         }
     }
     assert_eq!(SECRET_NOTIFY.sec(), Sec::Encrypted);
-    assert_eq!(SECRET_INDICATE.sec(), Sec::Encrypted);
+    assert_eq!(SECRET_SHORT.sec(), Sec::Encrypted);
     assert_eq!(OPEN_NOTIFY.sec(), Sec::Open);
     let value = assert_some!(SILENT.attr(SECRET_NOTIFY.handle()));
     assert_eq!(value.kind(), Kind::Value(Access { read: None, write: None }, Sec::Encrypted));
@@ -560,4 +560,31 @@ fn service_changed_that_needs_encryption_is_refused() {
 #[should_panic(expected = "the Service Changed characteristic is open and holds no value")]
 fn service_changed_with_a_value_is_refused() {
     changed_table(GATT_SERVICE, false, PROP_INDICATE, Sec::Open, Value::Const(&[1, 0, 0xFF, 0xFF]));
+}
+
+/// A table of the Battery service with Battery Level Status (0x2BED) of the
+/// properties `props` and its configuration descriptor.
+fn level_status_table(props: u8) -> Db {
+    let attrs = [
+        Attr::service(Uuid::U16(0x180F)),
+        Attr::characteristic(Uuid::U16(0x2BED), props),
+        Attr::value(Uuid::U16(0x2BED), props, Sec::Open, Value::Const(&[0, 0, 0])),
+        Attr::cccd(Sec::Open, 0),
+    ];
+    Db::new(Vec::from(attrs).leak())
+}
+
+#[test]
+fn another_characteristic_that_notifies_is_taken() {
+    assert_eq!(level_status_table(PROP_READ | PROP_NOTIFY).cccds(), 1);
+}
+
+#[test]
+#[should_panic(expected = "only Service Changed indicates")]
+fn another_characteristic_that_indicates_is_refused() { level_status_table(PROP_READ | PROP_INDICATE); }
+
+#[test]
+#[should_panic(expected = "only Service Changed indicates")]
+fn another_characteristic_that_notifies_and_indicates_is_refused() {
+    level_status_table(PROP_READ | PROP_NOTIFY | PROP_INDICATE);
 }

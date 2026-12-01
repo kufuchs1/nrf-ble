@@ -104,13 +104,13 @@ crate::gatt! {
 }
 
 crate::gatt! {
-    /// A table whose characteristics only notify or indicate, so their
-    /// security is that of the declaration alone.
+    /// A table whose characteristics only notify, so their security is that
+    /// of the declaration alone.
     const SILENT_DB;
     service 0x1812 {
         char SECRET_NOTIFY: 0x2A4D [notify; encrypted] = Value::Zeros(8);
         ccc;
-        char SECRET_INDICATE: 0x2A4D [indicate; encrypted] = Value::Empty;
+        char SECRET_SHORT: 0x2A4D [notify; encrypted] = Value::Zeros(1);
         ccc;
         char OPEN_NOTIFY: 0x2A4D [notify] = Value::Zeros(8);
         ccc;
@@ -1009,7 +1009,7 @@ fn a_dynamic_value_that_needs_encryption_is_served_only_encrypted() {
 }
 
 #[test]
-fn notify_and_indicate_only_values_keep_their_security() {
+fn notify_only_values_keep_their_security() {
     let app = App::new();
     let mut server = Server::new(&SILENT_DB);
     let mut out = [0_u8; MTU];
@@ -1019,13 +1019,14 @@ fn notify_and_indicate_only_values_keep_their_security() {
     assert_eq!(server.notify(OPEN_NOTIFY, &[1; 8], Sec::Open, &mut out).err(), None);
     let len = assert_ok!(server.notify(SECRET_NOTIFY, &[1; 8], Sec::Encrypted, &mut out));
     assert_eq!(out.get(..len), Some(&[0x1B, 0x03, 0x00, 1, 1, 1, 1, 1, 1, 1, 1][..]));
-    // An indicate-only value is never notified.
-    assert_eq!(server.notify(SECRET_INDICATE, &[1], Sec::Encrypted, &mut out), Err(NotifyError::NotSubscribed));
+    assert_eq!(server.notify(SECRET_SHORT, &[1], Sec::Open, &mut out), Err(NotifyError::Insecure));
+    let short = assert_ok!(server.notify(SECRET_SHORT, &[1], Sec::Encrypted, &mut out));
+    assert_eq!(out.get(..short), Some(&[0x1B, 0x06, 0x00, 1][..]));
     // Writing their configuration descriptors needs the same; reading
     // them is open.
     assert_eq!(exchange(&mut server, &app, &[0x0A, 0x04, 0x00], Sec::Open).as_deref(), Some(&[0x0B, 0x03, 0x00][..]));
     assert_eq!(
-        exchange(&mut server, &app, &[0x12, 0x07, 0x00, 0x02, 0x00], Sec::Open).as_deref(),
+        exchange(&mut server, &app, &[0x12, 0x07, 0x00, 0x01, 0x00], Sec::Open).as_deref(),
         Some(&[0x01, 0x12, 0x07, 0x00, 0x0F][..])
     );
 }

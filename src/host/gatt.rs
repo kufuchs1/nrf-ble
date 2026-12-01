@@ -79,13 +79,14 @@
 //! declaration and its value, with the properties in brackets (`read`,
 //! `write`, `write_without_response`, `notify`, `indicate`) and after a
 //! semicolon the security its value needs (`encrypted`, or none for an open
-//! value); its notifications and indications need it too. A name before the
-//! UUID defines a [`Char`] constant of that name. `ccc;` adds the client
-//! characteristic configuration descriptor of the characteristic before it,
-//! which anyone may read and whose writing needs that characteristic's
-//! security, and `desc` adds another descriptor with its permissions (`read`,
-//! `write`) and security. A UUID is a 16-bit literal or, in parentheses, an
-//! expression of type [`Uuid`].
+//! value); its notifications and indications need it too. `indicate` is for
+//! the Service Changed characteristic only, as the host sends no other
+//! indication. A name before the UUID defines a [`Char`] constant of that
+//! name. `ccc;` adds the client characteristic configuration descriptor of
+//! the characteristic before it, which anyone may read and whose writing
+//! needs that characteristic's security, and `desc` adds another descriptor
+//! with its permissions (`read`, `write`) and security. A UUID is a 16-bit
+//! literal or, in parentheses, an expression of type [`Uuid`].
 //!
 //! A `char` takes documentation, which goes to its constant, and one
 //! `#[cfg(..)]` attribute: the characteristic and its constant are then in
@@ -125,6 +126,23 @@
 //!     const DB;
 //!     service 0x180F {
 //!         char 0x2A19 [read, notify] = Value::Const(&[50]);
+//!     }
+//! }
+//!
+//! const CCCDS: u8 = DB.cccds();
+//! ```
+//!
+//! Nor does a table with another characteristic that indicates, as the host
+//! never sends it an indication:
+//!
+//! ```compile_fail
+//! use nrf_ble::host::gatt::Value;
+//!
+//! nrf_ble::gatt! {
+//!     const DB;
+//!     service 0x180F {
+//!         char 0x2BED [read, indicate] = Value::Const(&[0, 0, 0]);
+//!         ccc;
 //!     }
 //! }
 //!
@@ -1037,11 +1055,12 @@ impl Db {
     /// failing the build, if a characteristic that notifies or indicates
     /// lacks its client characteristic configuration descriptor, if
     /// another has one, if the descriptor indices do not count up from 0,
-    /// if an attribute needs authentication ([`Sec::Authenticated`])
-    /// without the feature `passkey`, if the Service Changed characteristic
-    /// or the Client or Server Supported Features are declared against the
-    /// rules of the [module documentation](crate::host::gatt), or if the
-    /// table is too large.
+    /// if a characteristic other than Service Changed indicates (the host
+    /// sends no other indication), if an attribute needs authentication
+    /// ([`Sec::Authenticated`]) without the feature `passkey`, if the
+    /// Service Changed characteristic or the Client or Server Supported
+    /// Features are declared against the rules of the [module
+    /// documentation](crate::host::gatt), or if the table is too large.
     ///
     /// Without the feature `passkey` the host pairs with Just Works only,
     /// so no link is ever authenticated: an attribute that needs it would
@@ -1273,6 +1292,10 @@ const fn check(attrs: &[Attr]) -> u8 {
                     !matches!(attr.uuid, Uuid::U16(SERVER_SUPPORTED_FEATURES)),
                     "the Server Supported Features characteristic needs the feature eatt: the server would offer \
                      what the host does not serve"
+                );
+                assert!(
+                    next & PROP_INDICATE == 0 || matches!(attr.uuid, Uuid::U16(SERVICE_CHANGED)),
+                    "only Service Changed indicates: the host sends no other indication"
                 );
                 check_cccd(props, has_cccd);
                 props = next;

@@ -122,8 +122,9 @@ central that writes none of their descriptors.
 
 A table whose layout can change, as a firmware update may change it, declares the Service Changed characteristic
 (0x2A05, indicate only, no value, open, with its client characteristic configuration) first in the GATT service, after
-only services whose layout never changes, so its handles never move; `gatt::Db::new` refuses it anywhere else. The
-host then keeps each bonded client's change-aware state (Core, Vol 3, Part G, 2.5.2.1) in its bond, as the first four
+only services whose layout never changes, so its handles never move; `gatt::Db::new` refuses it anywhere else. It is
+the only characteristic that may indicate: the host sends no other indication, and `gatt::Db::new` refuses `indicate`
+on any other. The host then keeps each bonded client's change-aware state (Core, Vol 3, Part G, 2.5.2.1) in its bond, as the first four
 octets of the Database Hash the client last learned (`Bond::layout`, stored in octets 49 to 52). A table with Service
 Changed and the Database Hash (0x2B2A) also declares the Client Supported Features (0x2B29, read and write, open,
 `gatt::Value::ClientFeatures`) in its GATT service, with or without the feature `eatt`: the specification asks such a
