@@ -83,9 +83,9 @@
 //! UUID defines a [`Char`] constant of that name. `ccc;` adds the client
 //! characteristic configuration descriptor of the characteristic before it,
 //! which anyone may read and whose writing needs that characteristic's
-//! security, and `desc` adds another descriptor
-//! with its permissions (`read`, `write`) and security. A UUID is a 16-bit
-//! literal or, in parentheses, an expression of type [`Uuid`].
+//! security, and `desc` adds another descriptor with its permissions (`read`,
+//! `write`) and security. A UUID is a 16-bit literal or, in parentheses, an
+//! expression of type [`Uuid`].
 //!
 //! A `char` takes documentation, which goes to its constant, and one
 //! `#[cfg(..)]` attribute: the characteristic and its constant are then in

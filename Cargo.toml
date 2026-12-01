@@ -3,7 +3,7 @@ name = "nrf-ble"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Bluetooth LE link layer and a minimal host for the nRF52832, the nRF52833 and the nRF51, joined by a typed link API"
+description = "A minimal Bluetooth LE host for the nRF52832, the nRF52833 and the nRF51 on nrf-ll's link layer, joined by its typed link API"
 readme = "readme.md"
 
 [features]

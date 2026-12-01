@@ -345,8 +345,8 @@ P-256 (`host::smp::ecc`, `p256` with `arithmetic` and `ecdh`, without `precomput
   crate that uses `p256`. Its API is not generic (byte arrays and two opaque key types, no type parameters, no
   closures, no type of `p256` in a signature) and its four entry points are `#[inline(never)]`, so the generic point
   arithmetic of `primeorder` and `elliptic-curve` that `p256` reaches its multiplication through is compiled in that
-  crate, not in nrf-ble: a firmware sets its opt-level with a profile override of nrf-ble-p256 (below), and nrf-ble,
-  link layer included, keeps the firmware's. nrf-ble keeps the protocol around it: the checks of the debug key and our
+  crate, not in nrf-ble: a firmware sets its opt-level with a profile override of nrf-ble-p256 (below), and nrf-ble
+  and nrf-ll each keep the firmware's unless it overrides theirs per package too. nrf-ble keeps the protocol around it: the checks of the debug key and our
   own key, the watchdog hook before each multiplication, overwriting the caller's octets, and its API.
 - The private key is `SecretKey::from_bytes` of 32 octets from the RNG, which refuses zero and anything not below the
   order of the curve (the caller then draws again); the public key is `SecretKey::public_key`, the Diffie-Hellman key
