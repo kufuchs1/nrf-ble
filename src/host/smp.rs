@@ -46,24 +46,25 @@
 //! 7. [`Outcome::Bonded`] with the long term key and the central's identity.
 //!
 //! A request without Secure Connections or without bonding is refused with
-//! Authentication Requirements (0x03), and so is one that does not ask for
-//! our identity keys: its bond could never reconnect, as reconnection
-//! advertises from a resolvable private address that only our identity
-//! resolving key resolves, and `BlueZ` keeps no bond without our identity
-//! address. So is a Just Works pairing on a link whose pairing bonded:
-//! Zephyr's `update_keys_check` refuses to overwrite keys with an
-//! unauthenticated pairing, and a second key would differ from the bond the
-//! firmware stored, or refused to store, while the central kept it. With the
-//! feature `passkey` and without `Security::require_mitm`, Passkey Entry
-//! may replace the link's keys, to upgrade a Just Works key; with it, every
-//! key of the link is authenticated, and a second pairing on it is refused
-//! too. A key size under 16 octets is refused with
-//! Encryption Key Size (0x06), out of band data from the central with OOB Not
-//! Available (0x02), a value out of its range with Invalid Parameters (0x0A),
-//! and any request while pairing is not allowed with Pairing Not Supported
-//! (0x05). A code the security manager does not know gets Command Not
-//! Supported (0x07); a PDU it does not expect now, Unspecified Reason (0x08);
-//! a PDU of the wrong length, Invalid Parameters; a public key that is not a
+//! Authentication Requirements (0x03), and so is one that does not ask for our
+//! identity keys: its bond could never reconnect, as reconnection advertises
+//! from a resolvable private address that only our identity resolving key
+//! resolves, and `BlueZ` keeps no bond without our identity address. So is a
+//! Just Works pairing on a link whose pairing bonded: Zephyr's
+//! `update_keys_check` refuses to overwrite keys with an unauthenticated
+//! pairing, and a second key would differ from the bond the firmware stored, or
+//! refused to store, while the central kept it. With the feature `passkey` and
+//! without `Security::require_mitm`, Passkey Entry may replace the link's keys,
+//! whether they are a Just Works key or an authenticated one: it is meant to
+//! upgrade a Just Works key, and the link does not tell which it holds. With
+//! `Security::require_mitm`, every key of the link is authenticated, and a
+//! second pairing on it is refused too. A key size under 16 octets is refused
+//! with Encryption Key Size (0x06), out of band data from the central with OOB
+//! Not Available (0x02), a value out of its range with Invalid Parameters
+//! (0x0A), and any request while pairing is not allowed with Pairing Not
+//! Supported (0x05). A code the security manager does not know gets Command Not
+//! Supported (0x07); a PDU it does not expect now, Unspecified Reason (0x08); a
+//! PDU of the wrong length, Invalid Parameters; a public key that is not a
 //! point of the curve, or is the debug key or our own reflected, and a `DHKey`
 //! check that fails, `DHKey` Check Failed (0x0B). A Pairing Failed from the
 //! central ends the pairing and is never answered. A failed pairing reports
@@ -1339,10 +1340,12 @@ impl Responder {
         if self.keys == LinkKeys::Bonded {
             return Err(Reason::AUTHENTICATION_REQUIREMENTS);
         }
-        // Passkey Entry may replace them, to upgrade a Just Works key. With
-        // protection required, every key of the link is already
-        // authenticated: a second one would only diverge from the bond the
-        // firmware stored, or refused to store, as Just Works would.
+        // Passkey Entry may replace them, a Just Works key or an
+        // authenticated one alike, as the link does not record which it
+        // holds: it is there to upgrade a Just Works key. With protection
+        // required, every key of the link is already authenticated: a second
+        // one would only diverge from the bond the firmware stored, or
+        // refused to store, as Just Works would.
         #[cfg(feature = "passkey")]
         if self.keys == LinkKeys::Bonded && (!authenticating || self.security.require_mitm) {
             return Err(Reason::AUTHENTICATION_REQUIREMENTS);

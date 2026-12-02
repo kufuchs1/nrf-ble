@@ -34,12 +34,13 @@ What it holds:
   the identity keys both ways, as a state machine without input or output of its own. Once a pairing on a link bonded,
   a Just Works pairing on that link is refused with Authentication Requirements (0x03), as Zephyr's
   `update_keys_check` refuses to overwrite keys with an unauthenticated pairing: its key would differ from the bond the
-  firmware stored, or refused to store, while the central kept it. Only Passkey Entry may replace the link's keys, to
-  upgrade a Just Works key, and only without `require_mitm`: with it, every key of the link is already authenticated,
-  and a second pairing on it is refused too. A pairing on a link that is already encrypted ends with the key refresh to the pairing's
-  key as a first pairing ends with the encryption; only an encryption with the pairing's own key ends it, so a refresh
-  with the bond's key that the central started before our `DHKey` check leaves the pairing waiting until its 30 s
-  timer ends the link, and gives no bond and no authenticated level. After a pairing that showed the central our
+  firmware stored, or refused to store, while the central kept it. Only Passkey Entry may replace the link's keys, and
+  only without `require_mitm`; it is meant to upgrade a Just Works key, but replaces an authenticated key as well, as
+  the link does not record which it holds. With `require_mitm`, every key of the link is already authenticated, and a
+  second pairing on it is refused too. A pairing on a link that is already encrypted ends with the key refresh to the
+  pairing's key as a first pairing ends with the encryption; only an encryption with the pairing's own key ends it, so a
+  refresh with the bond's key that the central started before our `DHKey` check leaves the pairing waiting until its
+  30 s timer ends the link, and gives no bond and no authenticated level. After a pairing that showed the central our
   public key failed, or lost its link, that central's Pairing Request gets Repeated Attempts (0x09) for a waiting
   interval that outlives the link: 2 s after its first failure, doubled with each further one up to 60 s, halved by
   each minute without one past the interval, and ended by a bond. The intervals are kept for the last 4 centrals that
@@ -188,17 +189,16 @@ without the feature. The host's own:
   central with a display or a keyboard pairs with Passkey Entry, one without input or output with Just Works, or is
   refused with Authentication Requirements (0x03) when `require_mitm` is set, as is then any pairing on a link whose
   pairing bonded, so the central's key never diverges from the bond the firmware stored, or refused to store.
-  `ConnEvent::PasskeyRequested` asks for
-  the six digits the central displays, which the firmware gives with `Conn::enter_passkey(Some(passkey))`, or
-  `enter_passkey(None)` to refuse (Passkey Entry Failed, 0x01). The twenty rounds of commitments follow the Core
-  specification, volume 3, part H, section 2.3.5.6.3: a wrong passkey fails with Confirm Value Failed (0x04) in the
-  round of its first wrong bit. The Diffie-Hellman job runs while the user types. The 30 s timer runs while the user
-  types, from our public key, the PDU queued last (the Core specification, volume 3, part H, section 3.4, restarts it
-  only when a PDU is queued), so it bounds the pairing also on a link that is already encrypted. The bond of a Passkey
-  Entry pairing is `authenticated`, and a link encrypted with it, or with that pairing's key, has
-  `Sec::Authenticated`: the table may then hold attributes that need it (`authenticated` in `gatt!`), which
-  `Host::new` refuses with a configuration that cannot pair with Passkey Entry. Keypress Notifications are never asked
-  for; those of a central are ignored. It is tested against the reference central with known passkeys, end to end
+  `ConnEvent::PasskeyRequested` asks for the six digits the central displays, which the firmware gives with
+  `Conn::enter_passkey(Some(passkey))`, or `enter_passkey(None)` to refuse (Passkey Entry Failed, 0x01). The twenty
+  rounds of commitments follow the Core specification, volume 3, part H, section 2.3.5.6.3: a wrong passkey fails with
+  Confirm Value Failed (0x04) in the round of its first wrong bit. The Diffie-Hellman job runs while the user types. The
+  30 s timer runs while the user types, from our public key, the PDU queued last (the Core specification, volume 3, part
+  H, section 3.4, restarts it only when a PDU is queued), so it bounds the pairing also on a link that is already
+  encrypted. The bond of a Passkey Entry pairing is `authenticated`, and a link encrypted with it, or with that
+  pairing's key, has `Sec::Authenticated`: the table may then hold attributes that need it (`authenticated` in `gatt!`),
+  which `Host::new` refuses with a configuration that cannot pair with Passkey Entry. Keypress Notifications are never
+  asked for; those of a central are ignored. It is tested against the reference central with known passkeys, end to end
   through the host, with every failure, the timer and the toolbox's sample data of f4, f5 and f6.
 - **`att-mtu`**: the ATT server answers an Exchange MTU Request with 65 instead of 23 (`att::ATT_MAX`), and the fixed
   channel's ATT MTU becomes the smaller of the client's and 65, at least 23, from the next request on. BlueZ offers 517,
