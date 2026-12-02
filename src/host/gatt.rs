@@ -600,8 +600,8 @@ pub struct Attr {
     value: Value,
 }
 
-/// A characteristic of the table, as the application names it to notify or
-/// indicate its value.
+/// A characteristic of the table, as the application names it to notify its
+/// value; the host alone indicates, and only Service Changed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Char {
@@ -727,7 +727,8 @@ pub enum Value {
     Const(&'static [u8]),
     /// A value the application reads and writes through [`Handler`].
     Dynamic(ValueId),
-    /// No value: an indicate-only characteristic such as Service Changed.
+    /// No value: a characteristic that is never read, as Service Changed,
+    /// the only one that indicates.
     Empty,
     /// The table's Database Hash ([`Db::hash`]): the Database Hash
     /// characteristic.
