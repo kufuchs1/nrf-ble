@@ -10,11 +10,11 @@ mod fuzz;
 
 use super::*;
 use crate::{
-    crypto::resolvable_address_with,
     host::{smp::toolbox::tests::hex, test_aes::Software},
     link::{ConnectionParams, Epoch},
 };
 use core::cell::Cell;
+use nrf_ll::testing::resolvable_address_with;
 
 /// The private key of the reference central: device A of P-256 data set 2.
 pub const CENTRAL_SECRET: &str = "06a51669 3c9aa31a 6084545d 0c5db641 b48572b9 7203ddff b7ac73f7 d0457663";
@@ -43,12 +43,8 @@ pub const LINUX_AUTH: u8 = 0x2D;
 const START: u64 = 1_000;
 
 /// The variant `BlueZ` pairs with when host privacy is on.
-const BOTH_WAYS: Variant = Variant {
-    central_id: true,
-    check:      CheckAt::AfterDhKey,
-    key_pair:   KeyPairAt::BeforePairing,
-    our_id:     true,
-};
+const BOTH_WAYS: Variant =
+    Variant { central_id: true, check: CheckAt::AfterDhKey, key_pair: KeyPairAt::BeforePairing };
 
 /// The keyboard of the Passkey Entry tests: `KeyboardOnly`, refusing Just
 /// Works.
@@ -101,8 +97,6 @@ struct Variant {
     check:      CheckAt,
     /// When our key pair is made.
     key_pair:   KeyPairAt,
-    /// The central asks for our identity keys.
-    our_id:     bool,
 }
 
 /// The reference central: the initiator's side of Just Works, from the
@@ -273,15 +267,7 @@ fn at(millis: u64) -> Instant { Instant::from_millis(millis) }
 
 /// The link information of a link from `peer` to our address `local`.
 fn info(peer: Peer, local: Peer) -> Info {
-    Info {
-        central_accuracy: 0,
-        directed: false,
-        epoch: Epoch::for_test(1),
-        identity: None,
-        local,
-        params: ConnectionParams::new(24, 0, 72),
-        peer,
-    }
+    Info::for_test(Epoch::for_test(1), peer, None, local, ConnectionParams::new(24, 0, 72))
 }
 
 /// A resolvable private address of our identity resolving key, as the link
@@ -339,7 +325,7 @@ fn start_pairing(variant: Variant) -> (Responder, Device, Central, [u8; PUBLIC_K
     let local = local_rpa();
     let mut responder = responder(local);
     let mut device = Device(0x0123_4567_89AB_CDEF);
-    let central = Central::new(linux_request(variant.central_id, variant.our_id), local);
+    let central = Central::new(linux_request(variant.central_id, true), local);
     // Our key pair comes from the device's first 32 octets.
     let expected_pair = {
         let mut secret = [0; KEY_LEN];
@@ -361,7 +347,7 @@ fn start_pairing(variant: Variant) -> (Responder, Device, Central, [u8; PUBLIC_K
     let (response, outcome) = out(&mut responder, at(START + 10));
     assert_eq!(outcome, None);
     let dist = |id| if id { 0x02 } else { 0x00 };
-    assert_eq!(response.bytes(), &[0x02, 0x03, 0x00, 0x09, 0x10, dist(variant.central_id), dist(variant.our_id)]);
+    assert_eq!(response.bytes(), &[0x02, 0x03, 0x00, 0x09, 0x10, dist(variant.central_id), 0x02]);
     assert_eq!(responder.deadline(), Some(at(START + 30_010)));
     (responder, device, central, expected_public)
 }
@@ -423,16 +409,12 @@ fn pair(variant: Variant) -> Option<(Responder, Device, Central, Bonded)> {
     assert_eq!(responder.ltk_request(1, [0; 8]), None);
     assert_eq!(responder.ltk_request(0, [0, 0, 0, 0, 0, 0, 0, 1]), None);
 
-    let mut bonded = responder.encryption_changed(true, at(START + 75));
-    if variant.our_id {
-        assert_eq!(bonded, None);
-        let (info, outcome) = out(&mut responder, at(START + 80));
-        assert_eq!(outcome, None);
-        assert_eq!(info.bytes(), &pdu::<17>(IDENTITY_INFORMATION, &OUR_IRK));
-        let (address, address_outcome) = out(&mut responder, at(START + 80));
-        assert_eq!(address.bytes(), &[0x09, 0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0xC6]);
-        bonded = address_outcome;
-    }
+    assert_eq!(responder.encryption_changed(true, at(START + 75)), None);
+    let (info, outcome) = out(&mut responder, at(START + 80));
+    assert_eq!(outcome, None);
+    assert_eq!(info.bytes(), &pdu::<17>(IDENTITY_INFORMATION, &OUR_IRK));
+    let (our_address, mut bonded) = out(&mut responder, at(START + 80));
+    assert_eq!(our_address.bytes(), &[0x09, 0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0xC6]);
     if variant.central_id {
         assert_eq!(bonded, None);
         assert_eq!(
@@ -475,18 +457,30 @@ fn a_pairing_without_the_central_s_identity_bonds_once_ours_is_queued() {
 }
 
 #[test]
-fn a_pairing_without_identity_keys_bonds_at_the_encryption() {
-    let (.., bond) = assert_some!(pair(Variant { central_id: false, our_id: false, ..BOTH_WAYS }));
-    assert!(bond.identity.is_none());
+fn a_request_that_does_not_ask_for_our_identity_keys_is_refused() {
+    // Its bond could never reconnect: the central could not resolve the
+    // address a reconnection advertises from.
+    for resp in [0x05, 0x00, 0x01, 0xFD] {
+        let mut responder = responder(local_rpa());
+        let mut params = linux_request(true, false);
+        params[5] = resp;
+        let (outcome, answer) = refused(&mut responder, &pdu::<7>(PAIRING_REQUEST, &params));
+        assert_eq!(outcome, Some(Outcome::Refused(Reason::AUTHENTICATION_REQUIREMENTS)), "{resp:02X}");
+        assert_eq!(answer.bytes(), &[PAIRING_FAILED, 0x03], "{resp:02X}");
+        // No key pair is made for it, and it is no attempt: a request that
+        // asks for our keys is answered at once.
+        assert!(!responder.has_job());
+        let mut device = Device(4);
+        let request = pdu::<7>(PAIRING_REQUEST, &linux_request(true, true));
+        assert_eq!(responder.receive(&mut device, &request, false, at(1)), Some(Outcome::Started));
+        assert_eq!(out(&mut responder, at(1)).0.bytes().first(), Some(&PAIRING_RESPONSE));
+    }
 }
 
 #[test]
 fn a_dhkey_check_before_the_diffie_hellman_key_waits_for_it() {
     assert!(pair(Variant { check: CheckAt::BeforeDhKey, ..BOTH_WAYS }).is_some());
-    assert!(
-        pair(Variant { check: CheckAt::BeforeDhKey, key_pair: KeyPairAt::OnDemand, central_id: false, ..BOTH_WAYS })
-            .is_some()
-    );
+    assert!(pair(Variant { check: CheckAt::BeforeDhKey, key_pair: KeyPairAt::OnDemand, central_id: false }).is_some());
 }
 
 #[test]
@@ -1042,7 +1036,11 @@ fn a_resolved_central_waits_under_its_identity() {
     let refused = Some(Outcome::Refused(Reason::REPEATED_ATTEMPTS));
     assert!(responder.receive(&mut device, &[PAIRING_FAILED, 0x04], false, at(0)).is_some());
     let identity = Peer::new(CENTRAL_IDENTITY, false);
-    let resolved = |address, claimed| Info { identity: Some(claimed), ..other_central(address) };
+    let resolved = |address, claimed| {
+        let mut info = other_central(address);
+        info.identity = Some(claimed);
+        info
+    };
     assert_eq!(attempt_from(&mut responder, &mut device, &central, &resolved(1, identity), 0), Some(Outcome::Started));
     assert_eq!(attempt_from(&mut responder, &mut device, &central, &resolved(2, identity), 1_999), refused);
     assert_eq!(
@@ -1261,12 +1259,21 @@ fn the_central_s_keys_may_overtake_the_encryption_event() {
     assert_eq!(assert_some!(bond.identity).address.peer(), Peer::new(CENTRAL_IDENTITY, false));
 }
 
+/// Pairs up to the encryption and sends our identity keys: the pairing
+/// waits for the central's.
+fn encrypted_with_our_keys_sent() -> (Responder, Device) {
+    let (mut responder, device, _) = pair_up_to_encryption(BOTH_WAYS);
+    assert!(responder.ltk_request(0, [0; 8]).is_some());
+    assert_eq!(responder.encryption_changed(true, at(START + 75)), None);
+    assert_eq!(out(&mut responder, at(START + 80)).1, None);
+    assert_eq!(out(&mut responder, at(START + 80)).1, None);
+    (responder, device)
+}
+
 #[test]
 fn an_identity_address_that_is_not_static_is_dropped_with_its_key() {
     for (kind, top) in [(0x01, 0x40), (0x01, 0x00), (0x01, 0x80)] {
-        let (mut responder, mut device, _) = pair_up_to_encryption(Variant { our_id: false, ..BOTH_WAYS });
-        assert!(responder.ltk_request(0, [0; 8]).is_some());
-        assert_eq!(responder.encryption_changed(true, at(START + 75)), None);
+        let (mut responder, mut device) = encrypted_with_our_keys_sent();
         responder.receive(&mut device, &pdu::<17>(IDENTITY_INFORMATION, &CENTRAL_IRK), true, at(0));
         let address = [IDENTITY_ADDRESS_INFORMATION, kind, 1, 2, 3, 4, 5, top];
         let Some(Outcome::Bonded(bond)) = ({
@@ -1280,9 +1287,7 @@ fn an_identity_address_that_is_not_static_is_dropped_with_its_key() {
         assert_eq!(responder.peer_irk, [0; 16]);
     }
     // A static random identity is kept.
-    let (mut responder, mut device, _) = pair_up_to_encryption(Variant { our_id: false, ..BOTH_WAYS });
-    assert!(responder.ltk_request(0, [0; 8]).is_some());
-    responder.encryption_changed(true, at(START + 75));
+    let (mut responder, mut device) = encrypted_with_our_keys_sent();
     responder.receive(&mut device, &pdu::<17>(IDENTITY_INFORMATION, &CENTRAL_IRK), true, at(0));
     let address = [IDENTITY_ADDRESS_INFORMATION, 0x01, 1, 2, 3, 4, 5, 0xC0];
     let Some(Outcome::Bonded(bond)) = ({

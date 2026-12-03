@@ -13,6 +13,7 @@ use super::{
 };
 use crate::host::ecfc::{CLOSE_TIMEOUT, HOLD_MAX, RX_CREDITS, TOP_UP};
 use alloc::{vec, vec::Vec};
+#[cfg(not(feature = "data-length"))]
 use core::iter::once;
 
 /// A Read Request of the Client Supported Features, whose response is
@@ -142,7 +143,7 @@ fn a_hold_waits_for_an_encryption_under_way() {
     sim.pump();
     let now = sim.at();
     sim.engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, now);
-    assert!(matches!(sim.engine.take_command(0, now), Some(Command::LtkReply { epoch: _, key: Some(_) })));
+    assert!(matches!(sim.engine.take_command(Some(0), now), Some(Command::LtkReply { epoch: _, key: Some(_) })));
     sim.advance(HOLD_MAX.as_millis() + 500);
     assert_eq!(answers(&sim), []);
     sim.engine.on_event(&Event::Encryption { on: true, refresh: false, status: 0 }, sim.at());
@@ -188,7 +189,10 @@ fn an_encrypted_request_with_the_host_s_key_is_not_held() {
         if key {
             let now = sim.at();
             sim.engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, now);
-            assert!(matches!(sim.engine.take_command(0, now), Some(Command::LtkReply { epoch: _, key: Some(_) })));
+            assert!(matches!(
+                sim.engine.take_command(Some(0), now),
+                Some(Command::LtkReply { epoch: _, key: Some(_) })
+            ));
         }
         sim.kernel.encrypted = true;
         sim.kernel.connect_eatt(2);
@@ -215,7 +219,7 @@ fn an_encrypted_att_pdu_answers_the_held_request() {
     assert_eq!(answers(&sim), []);
     let now = sim.at();
     sim.engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, now);
-    assert!(matches!(sim.engine.take_command(0, now), Some(Command::LtkReply { epoch: _, key: Some(_) })));
+    assert!(matches!(sim.engine.take_command(Some(0), now), Some(Command::LtkReply { epoch: _, key: Some(_) })));
     sim.kernel.encrypted();
     sim.kernel.request_on(On::Fixed, &read_features());
     sim.pump();
@@ -471,7 +475,8 @@ fn the_bearers_take_turns() {
 
 /// With the peer's MPS of 64 a response of 65 octets goes in two K-frames,
 /// 2 + 62 and 3 octets, each taking a credit; a notification may go between
-/// them, but not inside the first, which takes three fragments.
+/// them, but not inside the first, which takes three fragments (one with
+/// `data-length`).
 #[test]
 fn an_mps_of_64_splits_a_response_with_a_notification_between() {
     let mut sim = Sim::paired(Kernel::linux());
@@ -483,15 +488,16 @@ fn an_mps_of_64_splits_a_response_with_a_notification_between() {
     sim.kernel.request_on(On::Chan(0x0040), &read_report_map());
     sim.deliver();
     let now = sim.at();
+    let split: &[usize] = if cfg!(feature = "data-length") { &[68] } else { &[27, 27, 14] };
     let mut first = Vec::new();
-    for _ in 0_i32..3_i32 {
+    for _ in split {
         first.push(assert_some!(sim.engine.next_fragment(4)));
         sim.engine.fragment_sent(now);
-        if first.len() < 3 {
+        if first.len() < split.len() {
             assert_eq!(sim.engine.notification(sim.epoch, example::BATTERY_LEVEL, &[50]), Err(NotifyError::Busy));
         }
     }
-    assert_eq!(first.iter().map(|fragment| fragment.bytes().len()).collect::<Vec<_>>(), [27, 27, 14]);
+    assert_eq!(first.iter().map(|fragment| fragment.bytes().len()).collect::<Vec<_>>(), split);
     assert_eq!(first.first().and_then(|fragment| fragment.bytes().get(..6)), Some(&[64, 0, 0x40, 0x00, 65, 0][..]));
     let notification = assert_ok!(sim.engine.notification(sim.epoch, example::BATTERY_LEVEL, &[50]));
     assert_eq!(notification.bytes().get(2..4), Some(&[4, 0][..]));
@@ -534,7 +540,9 @@ fn without_credits_a_response_waits_and_cid_4_goes_on() {
 
 /// The central closes a bearer while the first K-frame of its response is
 /// part sent: the K-frame ends, the rest of the response is dropped, and the
-/// Disconnection Response follows.
+/// Disconnection Response follows. With `data-length` a K-frame is one
+/// fragment and never part sent.
+#[cfg(not(feature = "data-length"))]
 #[test]
 fn a_close_in_the_middle_of_a_kframe_finishes_it() {
     let mut sim = Sim::paired(Kernel::linux());
@@ -600,7 +608,7 @@ fn a_kframe_too_long_in_one_fragment_closes_the_bearer() {
     let mut pdu = vec![80, 0, 0x40, 0];
     pdu.resize(84, 0);
     let now = sim.at();
-    sim.engine.on_acl(&mut sim.device, &App, &AclIn::for_test(true, true, &pdu), now);
+    sim.engine.on_acl(&mut sim.device, &App, &AclIn::for_test(true, 1, &pdu), now);
     assert!(!sim.engine.ecfc.is_open(BearerId::FIRST));
     sim.pump();
     let close = assert_some!(sim.kernel.signals.last());
@@ -713,16 +721,17 @@ fn client_features_written_on_a_bearer_reach_the_bond() {
     assert_eq!(assert_some!(sim.kernel.responses.last()).2, [0x01, 0x02, 0x00, 0x00, 0x06]);
 }
 
-/// The encryption failing refuses the held requests for security.
+/// The encryption failing refuses the held requests for security: the
+/// central asks for a key the host does not have, and the link stays
+/// unencrypted.
 #[test]
 fn a_failed_encryption_refuses_the_held_requests() {
     let mut sim = Sim::reconnection(bond_with_features(0x07), Kernel::linux());
     sim.kernel.connect_eatt(3);
     sim.pump();
     let now = sim.at();
-    sim.engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, now);
-    assert!(sim.engine.take_command(0, now).is_some());
-    sim.engine.on_event(&Event::Encryption { on: false, refresh: false, status: 0x06 }, now);
+    sim.engine.on_event(&Event::LtkRequest { ediv: 0x1234, rand: [7; 8] }, now);
+    assert!(sim.engine.take_command(Some(0), now).is_some());
     sim.pump();
     assert_eq!(answers(&sim), [(0x0008, vec![0, 0])]);
     assert!(sim.kernel.escalated);

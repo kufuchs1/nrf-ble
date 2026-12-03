@@ -56,22 +56,26 @@ fn an_sdu_of_65_at_mps_64_is_two_k_frames_of_62_and_3() {
     assert_eq!(first_len, 4 + 64);
     assert_eq!(first[..6], [64, 0, 0x50, 0x00, 65, 0]);
     assert_eq!(first[6..68], sdu[..62]);
-    assert_eq!(first_fragments, [27, 27, 14, 0]);
+    let split = if cfg!(feature = "data-length") { [68, 0, 0, 0] } else { [27, 27, 14, 0] };
+    assert_eq!(first_fragments, split);
     assert_eq!(second_len, 4 + 3);
     assert_eq!(second[..7], [3, 0, 0x50, 0x00, 62, 63, 64]);
     assert_eq!(second_fragments, [7, 0, 0, 0]);
     assert_eq!(third_len, 0);
 }
 
+/// The K-frame goes in fragments of 27, 27 and 17 octets, or with
+/// `data-length` in one of 71.
 #[test]
-fn an_sdu_of_65_at_mps_67_or_247_is_one_k_frame_of_71_in_27_27_and_17() {
+fn an_sdu_of_65_at_mps_67_or_247_is_one_k_frame_of_71() {
     let sdu = sdu();
     for mps in [67, 247] {
         let [(frame, len, fragments), (_, next, _), _] = send(&sdu, mps);
         assert_eq!(len, 71);
         assert_eq!(frame[..6], [67, 0, 0x50, 0x00, 65, 0]);
         assert_eq!(frame[6..71], sdu);
-        assert_eq!(fragments, [27, 27, 17, 0]);
+        let split = if cfg!(feature = "data-length") { [71, 0, 0, 0] } else { [27, 27, 17, 0] };
+        assert_eq!(fragments, split);
         assert_eq!(next, 0);
     }
 }

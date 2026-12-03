@@ -26,6 +26,7 @@ use crate::{
     pdu::Peer,
 };
 use alloc::{vec, vec::Vec};
+use core::iter::once;
 
 /// The application's side of the table: a battery level of 90 %.
 struct App;
@@ -52,15 +53,7 @@ fn identity() -> identity::Local {
 
 /// The information of a link from `peer`, resolved to `identity`.
 fn info(peer: Peer, identity: Option<Peer>) -> Info {
-    Info {
-        central_accuracy: 0,
-        directed: false,
-        epoch: Epoch::for_test(1),
-        identity,
-        local: local_rpa(),
-        params: ConnectionParams::new(24, 0, 72),
-        peer,
-    }
+    Info::for_test(Epoch::for_test(1), peer, identity, local_rpa(), ConnectionParams::new(24, 0, 72))
 }
 
 /// `payload` on `cid` as the fragments of a received PDU, unencrypted.
@@ -76,7 +69,7 @@ fn receive_as(engine: &mut Engine, device: &mut Device, cid: u16, payload: &[u8]
     pdu.extend_from_slice(&cid.to_le_bytes());
     pdu.extend_from_slice(payload);
     for (index, chunk) in pdu.chunks(27).enumerate() {
-        engine.on_acl(device, &App, &AclIn::for_test(index == 0, encrypted, chunk), now);
+        engine.on_acl(device, &App, &AclIn::for_test(index == 0, u32::from(encrypted), chunk), now);
     }
 }
 
@@ -103,6 +96,24 @@ fn drain(engine: &mut Engine, room: usize, now: Instant) -> Vec<Fragment> {
     fragments
 }
 
+/// Queues every further fragment of the PDU part sent, checking before each
+/// that a notification on the link `epoch` waits for it, then every fragment
+/// after it; returns them all.
+fn drain_after(engine: &mut Engine, epoch: Epoch, now: Instant) -> Vec<Fragment> {
+    let mut fragments = Vec::new();
+    while let Some(fragment) = engine.next_fragment(4) {
+        if !fragment.start() {
+            assert_eq!(engine.notification(epoch, example::BATTERY_LEVEL, &[50]), Err(NotifyError::Busy));
+        }
+        fragments.push(fragment);
+        engine.fragment_sent(now);
+    }
+    fragments
+}
+
+/// Without `data-length` our public key takes three fragments, and a
+/// notification waits for the last; with it the key is one fragment and a
+/// notification may follow at once.
 #[test]
 fn a_notification_never_interleaves_with_the_fragments_of_a_public_key() {
     let mut engine = Engine::new(&example::DB, example::CONFIG);
@@ -127,13 +138,16 @@ fn a_notification_never_interleaves_with_the_fragments_of_a_public_key() {
     let first = assert_some!(engine.next_fragment(4));
     assert!(first.start());
     engine.fragment_sent(at(2));
-    assert_eq!(engine.notification(epoch, example::BATTERY_LEVEL, &[50]), Err(NotifyError::Busy));
-    let rest = drain(&mut engine, 4, at(2));
-    assert_eq!(rest.iter().map(|fragment| (fragment.start(), fragment.bytes().len())).collect::<Vec<_>>(), [
-        (false, 27),
-        (false, 15),
-        (true, 21)
-    ]);
+    let rest = drain_after(&mut engine, epoch, at(2));
+    let lengths: &[(bool, usize)] = if cfg!(feature = "data-length") {
+        &[(true, 69), (true, 21)]
+    } else {
+        &[(true, 27), (false, 27), (false, 15), (true, 21)]
+    };
+    assert_eq!(
+        once(&first).chain(&rest).map(|fragment| (fragment.start(), fragment.bytes().len())).collect::<Vec<_>>(),
+        lengths
+    );
     let fragment = assert_ok!(engine.notification(epoch, example::BATTERY_LEVEL, &[50]));
     assert_eq!(fragment.bytes(), battery_50());
     // The input reports need the encryption the link lacks.
@@ -141,8 +155,9 @@ fn a_notification_never_interleaves_with_the_fragments_of_a_public_key() {
 }
 
 /// With `att-mtu` an ATT response of more than 23 octets takes several
-/// fragments, and a notification waits for the last of them as it does for
-/// a public key.
+/// fragments without `data-length`, and a notification waits for the last
+/// of them as it does for a public key; with `data-length` the response is
+/// one fragment.
 #[cfg(feature = "att-mtu")]
 #[test]
 fn a_notification_never_interleaves_with_the_fragments_of_a_long_response() {
@@ -156,24 +171,18 @@ fn a_notification_never_interleaves_with_the_fragments_of_a_long_response() {
     let answer = drain(&mut engine, 4, at(1));
     assert_eq!(answer.iter().map(Fragment::bytes).collect::<Vec<_>>(), [[3, 0, 4, 0, 0x03, 0x41, 0x00]]);
     // Find Information over the whole table: 15 entries, 62 octets, in
-    // three fragments.
+    // three fragments, or one with `data-length`.
     receive(&mut engine, &mut device, 4, &[0x04, 0x01, 0x00, 0xFF, 0xFF], at(2));
     let first = assert_some!(engine.next_fragment(4));
     assert!(first.start());
     assert_eq!(first.bytes().get(..6), Some(&[62, 0, 4, 0, 0x05, 0x01][..]));
     engine.fragment_sent(at(2));
-    assert_eq!(engine.notification(epoch, example::BATTERY_LEVEL, &[50]), Err(NotifyError::Busy));
-    let second = assert_some!(engine.next_fragment(4));
-    engine.fragment_sent(at(2));
-    assert_eq!(engine.notification(epoch, example::BATTERY_LEVEL, &[50]), Err(NotifyError::Busy));
-    let rest = drain(&mut engine, 4, at(2));
+    let rest = drain_after(&mut engine, epoch, at(2));
+    let lengths: &[(bool, usize)] =
+        if cfg!(feature = "data-length") { &[(true, 66)] } else { &[(true, 27), (false, 27), (false, 12)] };
     assert_eq!(
-        [&first, &second]
-            .into_iter()
-            .chain(&rest)
-            .map(|fragment| (fragment.start(), fragment.bytes().len()))
-            .collect::<Vec<_>>(),
-        [(true, 27), (false, 27), (false, 12)]
+        once(&first).chain(&rest).map(|fragment| (fragment.start(), fragment.bytes().len())).collect::<Vec<_>>(),
+        lengths
     );
     let fragment = assert_ok!(engine.notification(epoch, example::BATTERY_LEVEL, &[50]));
     assert_eq!(fragment.bytes(), battery_50());
@@ -226,14 +235,14 @@ fn a_dropped_pdu_leaves_no_copy_in_the_reassembly_buffer() {
     // A PDU with more octets than its header announces.
     let mut overlong = vec![2, 0, 6, 0];
     overlong.extend_from_slice(&[0x5A; 20]);
-    engine.on_acl(&mut device, &App, &AclIn::for_test(true, false, &overlong), at(0));
+    engine.on_acl(&mut device, &App, &AclIn::for_test(true, 0, &overlong), at(0));
     assert_eq!(engine.rx.buffer(), &[0; RX_MAX]);
     // A PDU still being received keeps its octets.
-    engine.on_acl(&mut device, &App, &AclIn::for_test(true, false, &[40, 0, 6, 0, 0x5A]), at(0));
+    engine.on_acl(&mut device, &App, &AclIn::for_test(true, 0, &[40, 0, 6, 0, 0x5A]), at(0));
     assert_ne!(engine.rx.buffer(), &[0; RX_MAX]);
     // A continuation without a start leaves none.
-    engine.on_acl(&mut device, &App, &AclIn::for_test(true, false, &[1, 0, 7, 0, 0x5A]), at(0));
-    engine.on_acl(&mut device, &App, &AclIn::for_test(false, false, &[0x5A; 3]), at(0));
+    engine.on_acl(&mut device, &App, &AclIn::for_test(true, 0, &[1, 0, 7, 0, 0x5A]), at(0));
+    engine.on_acl(&mut device, &App, &AclIn::for_test(false, 0, &[0x5A; 3]), at(0));
     assert_eq!(engine.rx.buffer(), &[0; RX_MAX]);
 }
 
@@ -254,15 +263,15 @@ fn the_parameter_request_leaves_the_last_place_to_responses() {
     let epoch = assert_some!(engine.epoch());
     engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(0));
     // The latency hold, then the key.
-    assert_eq!(engine.take_command(0, at(0)), Some(Command::HoldLatency(true)));
-    assert_eq!(engine.take_command(0, at(0)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
-    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::HoldLatency(true)));
+    assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
+    assert_eq!(engine.take_command(Some(0), at(0)), None);
     engine.on_event(&Event::Encryption { on: true, refresh: false, status: 0 }, at(10));
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: true }));
     // No input report configuration was written: the fallback.
     assert_eq!(engine.next_deadline(), Some(at(1010)));
     engine.on_time(at(1010));
-    assert_eq!(engine.take_command(0, at(1010)), Some(Command::HoldLatency(false)));
+    assert_eq!(engine.take_command(Some(0), at(1010)), Some(Command::HoldLatency(false)));
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Ready));
     assert_eq!(engine.next_deadline(), Some(at(1510)));
     engine.on_time(at(1510));
@@ -278,9 +287,64 @@ fn the_parameter_request_leaves_the_last_place_to_responses() {
     // The engine never asks twice on a link, and the link layer's end
     // releases nothing more.
     engine.on_event(&Event::Disconnected(0x13), at(40_000));
-    assert_eq!(engine.take_command(0, at(40_000)), Some(Command::HoldLatency(false)));
+    assert_eq!(engine.take_command(Some(0), at(40_000)), Some(Command::HoldLatency(false)));
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Disconnected(0x13)));
     assert!(!engine.has_output());
+}
+
+/// A client that reads a value every 900 ms keeps ATT from ever being idle
+/// for [`READY_IDLE`]: discovery counts as over [`READY_MAX`] after the
+/// encryption all the same. Traffic that pauses before still ends discovery
+/// only after a second of idle.
+#[test]
+fn a_client_that_never_pauses_gets_ready_at_the_latest_ready_max_after_the_encryption() {
+    let identity = identity();
+    let encrypted_at: u64 = 10;
+    let cap = encrypted_at.strict_add(READY_MAX.as_millis());
+    // The reads stop after `reads`, or go on past the cap.
+    for reads in [3_u64, 100] {
+        let bond = Bond::new(
+            IdentityAddress::valid(Peer::new(CENTRAL_IDENTITY, false)),
+            None,
+            [0x77; 16],
+            identity.variant(),
+            &example::DB,
+        );
+        let mut engine = Engine::new(&example::DB, example::CONFIG);
+        let mut device = Device(9);
+        engine.advertise(false, &identity, Some(bond), Duration::from_secs(20));
+        engine.connected(&info(Peer::new([3; 6], true), Some(Peer::new(CENTRAL_IDENTITY, false))), at(0));
+        let epoch = assert_some!(engine.epoch());
+        engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(0));
+        assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::HoldLatency(true)));
+        assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
+        engine.on_event(&Event::Encryption { on: true, refresh: false, status: 0 }, at(encrypted_at));
+        assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: true }));
+        let [handle0, handle1] = example::BATTERY_LEVEL.handle().to_le_bytes();
+        let mut last = encrypted_at;
+        for read in 0..reads {
+            let now = encrypted_at.strict_add(500).strict_add(read.strict_mul(900));
+            if now >= cap {
+                break;
+            }
+            engine.on_time(at(now));
+            assert_eq!(engine.take_command(Some(0), at(now)), None, "the latency is held at {now}");
+            assert_eq!(engine.take_event(epoch), None, "no Ready at {now}");
+            receive_as(&mut engine, &mut device, 4, &[0x0A, handle0, handle1], true, at(now));
+            assert_eq!(att_pdus(&drain(&mut engine, 4, at(now))), [vec![0x0B, 90]]);
+            last = now;
+        }
+        let ready = last.strict_add(READY_IDLE.as_millis()).min(cap);
+        assert_eq!(engine.next_deadline(), Some(at(ready)));
+        engine.on_time(at(ready.strict_sub(1)));
+        assert_eq!(engine.take_event(epoch), None);
+        engine.on_time(at(ready));
+        assert_eq!(engine.take_command(Some(0), at(ready)), Some(Command::HoldLatency(false)));
+        assert_eq!(engine.take_event(epoch), Some(ConnEvent::Ready));
+        if reads == 3 {
+            assert!(ready < cap, "the idle second came first");
+        }
+    }
 }
 
 /// Pairs `engine` with a Linux central at `peer` that is to send its
@@ -303,7 +367,7 @@ fn pair(
     engine.connected(&info(peer, None), at(0));
     let epoch = engine.epoch();
     assert!(epoch.is_some(), "connected");
-    assert_eq!(engine.take_command(0, at(0)), Some(Command::HoldLatency(true)));
+    assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::HoldLatency(true)));
     (epoch.unwrap_or(Epoch::for_test(0)), pair_link(engine, device, central_id, at(0)))
 }
 
@@ -345,7 +409,7 @@ fn pair_link(engine: &mut Engine, device: &mut Device, central_id: bool, now: In
     engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, now);
     let mut ltk = central.ltk;
     ltk.reverse();
-    assert_eq!(engine.take_command(0, now), Some(Command::LtkReply { epoch, key: Some(ltk) }));
+    assert_eq!(engine.take_command(Some(0), now), Some(Command::LtkReply { epoch, key: Some(ltk) }));
     engine.on_event(&Event::Encryption { on: true, refresh: false, status: 0 }, now);
     ltk
 }
@@ -364,9 +428,9 @@ fn the_bond_is_built_from_the_address_on_the_air_without_the_central_s_identity(
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
     assert_eq!(engine.take_event(epoch), None);
     assert!(engine.has_output(), "the glue waits for the acknowledgement");
-    assert_eq!(engine.take_command(2, at(0)), None);
+    assert_eq!(engine.take_command(Some(2), at(0)), None);
     assert_eq!(engine.take_event(epoch), None);
-    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_command(Some(0), at(0)), None);
     assert!(!engine.has_output());
     let Some(ConnEvent::Bonded(bond)) = ({
         let value = engine.take_event(epoch);
@@ -393,7 +457,7 @@ fn a_central_on_a_private_address_without_an_identity_gets_no_bond() {
     // Our identity keys go out, the central sends none.
     assert_eq!(drain(&mut engine, 4, at(0)).len(), 2);
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
-    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_command(Some(0), at(0)), None);
     assert_eq!(engine.take_event(epoch), None, "no bond is reported");
     assert!(engine.bond().is_none());
     // The link stays, encrypted with the pairing's key.
@@ -414,29 +478,29 @@ fn a_key_refresh_without_a_bond_gets_the_pairing_s_key_until_the_link_ends() {
     let (epoch, ltk) = pair(&mut engine, &mut device, &identity, rpa, false);
     assert_eq!(drain(&mut engine, 4, at(0)).len(), 2);
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
-    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_command(Some(0), at(0)), None);
     assert_eq!(engine.take_event(epoch), None, "no bond is reported");
     assert!(engine.bond().is_none());
     for millis in [5, 50] {
         engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(millis));
-        assert_eq!(engine.take_command(0, at(millis)), Some(Command::LtkReply { epoch, key: Some(ltk) }));
+        assert_eq!(engine.take_command(Some(0), at(millis)), Some(Command::LtkReply { epoch, key: Some(ltk) }));
         engine.on_event(&Event::Encryption { on: true, refresh: true, status: 0 }, at(millis.strict_add(1)));
         assert_eq!(engine.security(epoch), Some(Sec::Encrypted));
         assert_eq!(engine.take_event(epoch), None, "a refresh reports nothing");
     }
     // Only for EDIV 0 and Rand 0, as the bond's key.
     engine.on_event(&Event::LtkRequest { ediv: 1, rand: [0; 8] }, at(60));
-    assert_eq!(engine.take_command(0, at(60)), Some(Command::LtkReply { epoch, key: None }));
+    assert_eq!(engine.take_command(Some(0), at(60)), Some(Command::LtkReply { epoch, key: None }));
     // The key ends with the link: the next link from the same address finds
     // none.
     engine.on_event(&Event::Disconnected(0x13), at(70));
-    assert_eq!(engine.take_command(0, at(70)), Some(Command::HoldLatency(false)));
+    assert_eq!(engine.take_command(Some(0), at(70)), Some(Command::HoldLatency(false)));
     let mut next = info(rpa, None);
     next.epoch = Epoch::for_test(2);
     engine.connected(&next, at(80));
-    assert_eq!(engine.take_command(0, at(80)), Some(Command::HoldLatency(true)));
+    assert_eq!(engine.take_command(Some(0), at(80)), Some(Command::HoldLatency(true)));
     engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(80));
-    assert_eq!(engine.take_command(0, at(80)), Some(Command::LtkReply { epoch: next.epoch, key: None }));
+    assert_eq!(engine.take_command(Some(0), at(80)), Some(Command::LtkReply { epoch: next.epoch, key: None }));
 }
 
 #[test]
@@ -451,7 +515,7 @@ fn an_all_zero_identity_address_is_no_identity_address() {
     receive_as(&mut engine, &mut device, 6, &pdu::<17>(IDENTITY_INFORMATION, &[0x5A; 16]), true, at(0));
     receive_as(&mut engine, &mut device, 6, &[IDENTITY_ADDRESS_INFORMATION, 0x00, 0, 0, 0, 0, 0, 0], true, at(0));
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
-    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_command(Some(0), at(0)), None);
     assert_eq!(engine.take_event(epoch), None, "no bond is reported");
     assert!(engine.bond().is_none());
 }
@@ -474,7 +538,7 @@ fn an_all_zero_key_from_the_central_is_no_key() {
     address[2..].copy_from_slice(&CENTRAL_IDENTITY);
     receive_as(&mut engine, &mut device, 6, &address, true, at(0));
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
-    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_command(Some(0), at(0)), None);
     let Some(ConnEvent::Bonded(bond)) = ({
         let value = engine.take_event(epoch);
         assert!(matches!(value, Some(ConnEvent::Bonded(_))), "no bond");
@@ -509,11 +573,11 @@ fn a_key_refresh_on_the_link_that_bonded_gets_the_bond_s_key_from_a_private_addr
     address[2..].copy_from_slice(&CENTRAL_IDENTITY);
     receive_as(&mut engine, &mut device, 6, &address, true, at(0));
     assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
-    assert_eq!(engine.take_command(0, at(0)), None);
+    assert_eq!(engine.take_command(Some(0), at(0)), None);
     assert!(matches!(engine.take_event(epoch), Some(ConnEvent::Bonded(_))), "no bond");
     // The central pauses the encryption and starts it again: the bond's key.
     engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(5));
-    assert_eq!(engine.take_command(0, at(5)), Some(Command::LtkReply { epoch, key: Some(ltk) }));
+    assert_eq!(engine.take_command(Some(0), at(5)), Some(Command::LtkReply { epoch, key: Some(ltk) }));
     engine.on_event(&Event::Encryption { on: true, refresh: true, status: 0 }, at(6));
     assert_eq!(engine.security(epoch), Some(Sec::Encrypted));
 }
@@ -552,8 +616,8 @@ fn reconnect(bond: Bond) -> (Engine, Epoch) {
     assert!(connected.is_some(), "connected");
     let epoch = connected.unwrap_or(Epoch::for_test(0));
     engine.on_event(&Event::LtkRequest { ediv: 0, rand: [0; 8] }, at(0));
-    assert_eq!(engine.take_command(0, at(0)), Some(Command::HoldLatency(true)));
-    assert_eq!(engine.take_command(0, at(0)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
+    assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::HoldLatency(true)));
+    assert_eq!(engine.take_command(Some(0), at(0)), Some(Command::LtkReply { epoch, key: Some([0x77; 16]) }));
     (engine, epoch)
 }
 
@@ -594,7 +658,7 @@ fn the_bond_takes_the_client_features_written_while_pairing() {
         let all = [fragments, drain(&mut engine, 4, at(0))].concat();
         assert_eq!(att_pdus(&all), [[0x13]]);
         assert_eq!(engine.take_event(epoch), Some(ConnEvent::Encrypted { bonded: false }));
-        assert_eq!(engine.take_command(0, at(0)), None);
+        assert_eq!(engine.take_command(Some(0), at(0)), None);
         let Some(ConnEvent::Bonded(bond)) = ({
             let value = engine.take_event(epoch);
             assert!(matches!(value, Some(ConnEvent::Bonded(_))), "no bond");
@@ -694,4 +758,30 @@ fn every_signalling_request_of_a_burst_is_answered() {
         replies.iter().map(Fragment::bytes).collect::<Vec<_>>(),
         [1_u8, 2, 3].map(|identifier| { [6, 0, 5, 0, 0x01, identifier, 2, 0, 0, 0] })
     );
+}
+
+/// The mouse's and the keyboard's ranges, 7.5 ms with a latency of 30 and a
+/// 4 s timeout, and 15 ms with a latency of 60 and a 6 s timeout, pass the
+/// check while the build evaluates it.
+const _: [Config; 2] = [
+    Config::new(Some(ParamRange::new(6, 6, 30, 400)), Unclaimed::Keep),
+    Config::new(Some(ParamRange::new(12, 12, 60, 600)), Unclaimed::Keep),
+];
+
+#[test]
+#[should_panic(expected = "params outside the specification's ranges")]
+fn a_configuration_with_a_minimum_interval_above_the_maximum_panics() {
+    _ = Config::new(Some(ParamRange::new(12, 6, 0, 600)), Unclaimed::Keep);
+}
+
+#[test]
+#[should_panic(expected = "params outside the specification's ranges")]
+fn a_configuration_with_a_timeout_too_short_for_the_latency_panics() {
+    _ = Config::new(Some(ParamRange::new(12, 12, 30, 10)), Unclaimed::Keep);
+}
+
+#[test]
+fn a_configuration_without_params_or_with_valid_ones_is_built() {
+    assert_eq!(Config::new(None, Unclaimed::Keep).params, None);
+    assert_eq!(Config::new(Some(example::PARAMS), Unclaimed::Keep).params, Some(example::PARAMS));
 }

@@ -27,7 +27,7 @@
 
 #[cfg(feature = "eatt")]
 use crate::host::ecfc::BearerId;
-use crate::{link::ParamRange, pdu::concat_into};
+use crate::{host::util::concat_into, link::ParamRange};
 
 /// Code of a Command Reject.
 pub const COMMAND_REJECT: u8 = 0x01;

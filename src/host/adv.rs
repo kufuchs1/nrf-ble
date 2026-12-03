@@ -8,7 +8,8 @@
 //! UUIDs and the TX power level. A structure that does not fit is refused with
 //! [`Overflow`] and leaves the data as it was. [`Content`] builds both sets of
 //! a device from its name, appearance and services, which the device defines
-//! ([`Content::new`]).
+//! ([`Content::new`]), and from further encoded structures for pairing mode,
+//! such as a Microsoft Swift Pair beacon ([`Content::with_extra`]).
 //!
 //! # Modes
 //!
@@ -153,14 +154,14 @@
 //! call's future was dropped is kept for the next call or disconnected with
 //! reason 0x13, as [`crate::host::engine::Unclaimed`] says.
 
+#[cfg(feature = "extended-advertising")]
+use crate::radio::{PHY_2M, Phy};
 use crate::{
     advertiser::{self, Kind},
     host::{bond::Bond, identity},
     link::{self, AdvParams, Link},
     pdu::Peer,
 };
-#[cfg(feature = "extended-advertising")]
-use crate::{chip, radio::Phy};
 use embassy_time::Duration;
 
 /// Largest advertising or scan response data.
@@ -171,6 +172,9 @@ use embassy_time::Duration;
 pub const DATA_MAX: usize = advertiser::DATA_MAX;
 /// AD type: flags.
 pub const AD_FLAGS: u8 = 0x01;
+/// AD type: an incomplete list of 16-bit service UUIDs, which the content
+/// never writes and refuses in its further structures.
+const AD_SERVICES_16_SOME: u8 = 0x02;
 /// AD type: the complete list of 16-bit service UUIDs.
 pub const AD_SERVICES_16: u8 = 0x03;
 /// AD type: the shortened local name.
@@ -249,12 +253,18 @@ pub struct Advertising<'bond> {
 }
 
 /// What a device advertises: its name, appearance, services and,
-/// optionally, its TX power level.
+/// optionally, its TX power level and further AD structures for pairing
+/// mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Content<'name> {
     /// The appearance (Assigned Numbers, 2.6).
     pub appearance: u16,
+    /// Further AD structures, which only the advertising data of
+    /// [`Mode::Pairing`] carries, after the appearance: manufacturer
+    /// specific data such as a Microsoft Swift Pair beacon, for instance.
+    /// None by default.
+    pub extra:      Extra<'name>,
     /// The complete local name, UTF-8.
     pub name:       &'name [u8],
     /// The 16-bit UUIDs of the services, in the order to list them.
@@ -284,6 +294,12 @@ pub enum Error {
     /// the one given: the central would not know our address.
     WrongIdentity,
 }
+
+/// Further AD structures of a [`Content`], encoded (a length octet, then
+/// that many octets of type and data, each) and checked: whole structures,
+/// none of a type the content writes itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Extra<'structures>(&'structures [u8]);
 
 /// How the device advertises.
 #[derive(Clone, Copy)]
@@ -565,7 +581,7 @@ impl<'bond> Advertising<'bond> {
     #[inline]
     #[must_use = "the advertising is only built"]
     pub const fn with_secondary_phy(self, phy: Phy) -> Self {
-        Self { secondary_phy: if chip::PHY_2M { phy } else { Phy::M1 }, ..self }
+        Self { secondary_phy: if PHY_2M { phy } else { Phy::M1 }, ..self }
     }
 }
 
@@ -574,34 +590,38 @@ impl<'name> Content<'name> {
     ///
     /// The advertising data holds the flags (LE General Discoverable only
     /// if `discoverable`, BR/EDR not supported), the services and the
-    /// appearance, and if `discoverable` the name: complete if it fits,
-    /// otherwise shortened at a character boundary to what fits, and then
-    /// complete in the scan response. Without `discoverable` neither holds the
-    /// name, so other devices do not list the device. The TX power level, if
-    /// any, goes in the scan response.
+    /// appearance, and if `discoverable` the [`Self::extra`] structures and
+    /// the name: complete if it fits, otherwise shortened at a character
+    /// boundary to what fits, and then complete in the scan response. Without
+    /// `discoverable` neither holds the name, so other devices do not list the
+    /// device. The TX power level, if any, goes in the scan response.
     ///
     /// With the feature `extended-advertising` there is no scan response: the
     /// advertising data, up to [`DATA_MAX`] octets, holds the TX power level
-    /// after the appearance, and then the name, which is shortened only if it
+    /// after the appearance (and the [`Self::extra`] structures if
+    /// `discoverable`), and then the name, which is shortened only if it
     /// does not fit there. Without `discoverable`, for a reconnection that
     /// may be directed, the data takes six octets less: 239 on the nRF52 chips,
     /// 236 on the nRF51.
     ///
     /// # Errors
     ///
-    /// [`Overflow`] if a structure does not fit, or not even one character
-    /// of the name.
+    /// [`Overflow`] if a structure (the [`Self::extra`] ones included) does
+    /// not fit, or not even one character of the name.
     #[inline]
     pub const fn data(&self, discoverable: bool) -> Result<(Data, Data), Overflow> {
         let flags = if discoverable { LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED } else { BR_EDR_NOT_SUPPORTED };
         let mut adv = Data::new();
         adv.flags(flags)?.services(self.services)?.appearance(self.appearance)?;
+        if discoverable {
+            adv.raw(self.extra.as_bytes())?;
+        }
         self.name_and_power(adv, discoverable)
     }
 
-    /// [`Self::data`] after the appearance in `adv`: with extended
-    /// advertising, the TX power level and the name in `adv`, and no scan
-    /// response.
+    /// [`Self::data`] after the appearance (and, if `discoverable`, the
+    /// [`Self::extra`] structures) in `adv`: with extended advertising, the
+    /// TX power level and the name in `adv`, and no scan response.
     #[cfg(feature = "extended-advertising")]
     #[inline]
     const fn name_and_power(&self, mut adv: Data, discoverable: bool) -> Result<(Data, Data), Overflow> {
@@ -617,9 +637,10 @@ impl<'name> Content<'name> {
         Ok((adv, Data::new()))
     }
 
-    /// [`Self::data`] after the appearance in `adv`: the name in `adv`,
-    /// complete in the scan response if shortened there, and the TX power
-    /// level in the scan response.
+    /// [`Self::data`] after the appearance (and, if `discoverable`, the
+    /// [`Self::extra`] structures) in `adv`: the name in `adv`, complete in
+    /// the scan response if shortened there, and the TX power level in the
+    /// scan response.
     #[cfg(not(feature = "extended-advertising"))]
     #[inline]
     const fn name_and_power(&self, mut adv: Data, discoverable: bool) -> Result<(Data, Data), Overflow> {
@@ -636,12 +657,25 @@ impl<'name> Content<'name> {
     /// The content of a device named `name` (its complete local name, UTF-8,
     /// as its Device Name characteristic holds it) with `appearance` (the
     /// value of its Appearance characteristic) and the 16-bit UUIDs of
-    /// `services` in the order to list them, without a TX power level.
+    /// `services` in the order to list them, without a TX power level or
+    /// further structures.
     #[inline]
     #[must_use = "the content is only built"]
     pub const fn new(name: &'name [u8], appearance: u16, services: &'name [u16]) -> Self {
-        Self { appearance, name, services, tx_power: None }
+        Self { appearance, extra: Extra::NONE, name, services, tx_power: None }
     }
+
+    /// The same content with the encoded AD structures `extra` in the
+    /// advertising data of [`Mode::Pairing`] ([`Self::extra`]).
+    ///
+    /// # Panics
+    ///
+    /// As [`Extra::new`] does: if `extra` are not whole AD structures or one
+    /// has a type the content writes itself. In a const item, as the content
+    /// usually is, the build stops instead.
+    #[inline]
+    #[must_use = "the content is only built"]
+    pub const fn with_extra(self, extra: &'name [u8]) -> Self { Self { extra: Extra::new(extra), ..self } }
 
     /// The same content with the TX power level `tx_power` in dBm, or
     /// without one.
@@ -739,6 +773,20 @@ impl Data {
         Ok(self)
     }
 
+    /// Adds `structures`, already encoded, as they are.
+    ///
+    /// # Errors
+    ///
+    /// [`Overflow`] if they do not fit; the data is then unchanged.
+    const fn raw(&mut self, structures: &[u8]) -> Result<&mut Self, Overflow> {
+        let start = self.len();
+        let end = start.saturating_add(structures.len());
+        let target = self.bytes.get_mut(start..end).ok_or(Overflow::TooLong)?;
+        target.copy_from_slice(structures);
+        self.len = end.saturating_cast();
+        Ok(self)
+    }
+
     /// The octets left.
     const fn room(&self) -> usize { DATA_MAX.saturating_sub(self.len()) }
 
@@ -788,6 +836,34 @@ impl Default for Data {
 const impl From<link::Error> for Error {
     #[inline]
     fn from(error: link::Error) -> Self { Self::Link(error) }
+}
+
+impl<'structures> Extra<'structures> {
+    /// No structures.
+    pub const NONE: Self = Self(&[]);
+
+    /// The encoded structures.
+    #[inline]
+    #[must_use = "the structures are only read"]
+    pub const fn as_bytes(&self) -> &'structures [u8] { self.0 }
+
+    /// The encoded AD structures `structures`.
+    ///
+    /// # Panics
+    ///
+    /// If `structures` are not whole AD structures, each a length octet of
+    /// at least 1 followed by that many octets of type and data, or if one
+    /// has a type the content writes itself: flags, a list of 16-bit service
+    /// UUIDs, the shortened or complete local name, the TX power level or the
+    /// appearance. A scanner would stop at a zero length octet or misread
+    /// what follows a cut structure, and the specification allows the flags
+    /// only once. In a const item the build stops instead.
+    #[inline]
+    #[must_use = "the structures are only built"]
+    pub const fn new(structures: &'structures [u8]) -> Self {
+        assert!(well_formed(structures), "extra AD structures malformed or of a type the content writes");
+        Self(structures)
+    }
 }
 
 impl Control for Link<'_> {
@@ -858,17 +934,16 @@ impl Mode<'_> {
             Self::Pairing => 0,
             Self::Reconnect(_) => FILTER_BONDED,
         };
-        let undirected = AdvParams::new(Kind::ConnectableUndirected)
-            .interval(phase.interval)
-            .filter_policy(filter_policy)
-            .private(true);
-        #[cfg(feature = "directed-advertising")]
-        if let Self::Reconnect(bond) = *self
-            && self.directs(phase)
-        {
-            return AdvParams { kind: DIRECTED, peer: bond.peer.peer(), ..undirected };
+        let (kind, peer) = match *self {
+            #[cfg(feature = "directed-advertising")]
+            Self::Reconnect(bond) if self.directs(phase) => (DIRECTED, Some(bond.peer.peer())),
+            Self::Pairing | Self::Reconnect(_) => (Kind::ConnectableUndirected, None),
+        };
+        let params = AdvParams::new(kind).interval(phase.interval).filter_policy(filter_policy).private(true);
+        match peer {
+            Some(target) => params.peer(target),
+            None => params,
         }
-        undirected
     }
 
     /// Whether [`crate::host::Host::advertise`] skips `phase`: a directed
@@ -944,6 +1019,25 @@ impl Schedule {
             .iter()
             .fold(Duration::from_ticks(0), |sum, phase| sum.checked_add(phase.duration).unwrap_or(Duration::MAX))
     }
+}
+
+/// Whether `structures` are whole AD structures, none of a type that
+/// [`Content::data`] writes itself.
+const fn well_formed(structures: &[u8]) -> bool {
+    let mut start = 0;
+    while let Some(&length) = structures.get(start) {
+        let Some(&kind) = structures.get(start.saturating_add(1)) else { return false };
+        if length == 0
+            || matches!(
+                kind,
+                AD_FLAGS | AD_SERVICES_16_SOME | AD_SERVICES_16 | AD_SHORT_NAME | AD_NAME | AD_TX_POWER | AD_APPEARANCE
+            )
+        {
+            return false;
+        }
+        start = start.saturating_add(usize::from(length)).saturating_add(1);
+    }
+    start == structures.len()
 }
 
 #[cfg(test)] mod tests;

@@ -99,7 +99,8 @@ impl Air {
             }
         }
         taken = 0;
-        while self.engine.take_command(self.rng.below(4), now).is_some() {
+        // Up to three fragments in flight, or a link the link layer ended.
+        while self.engine.take_command(Some(self.rng.below(5)).filter(|&count| count < 4), now).is_some() {
             taken = taken.saturating_add(1);
             assert!(taken < DRAIN_MAX, "the engine's commands never end");
         }
@@ -201,7 +202,7 @@ impl Air {
             let size = if self.rng.one_in(3) { ACL_MAX } else { self.rng.below(ACL_MAX).saturating_add(1) };
             let (chunk, tail) = rest.split_at(size.min(rest.len()));
             let start = if self.rng.one_in(16) { !first } else { first };
-            self.engine.on_acl(&mut self.device, &App, &AclIn::for_test(start, encrypted, chunk), self.now);
+            self.engine.on_acl(&mut self.device, &App, &AclIn::for_test(start, u32::from(encrypted), chunk), self.now);
             first = false;
             rest = tail;
             if rest.is_empty() || self.rng.one_in(64) {

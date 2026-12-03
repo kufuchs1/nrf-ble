@@ -79,10 +79,12 @@
 //! declaration and its value, with the properties in brackets (`read`,
 //! `write`, `write_without_response`, `notify`, `indicate`) and after a
 //! semicolon the security its value needs (`encrypted`, or none for an open
-//! value); its notifications and indications need it too. A name before the
-//! UUID defines a [`Char`] constant of that name. `ccc;` adds the client
-//! characteristic configuration descriptor of the characteristic before it,
-//! with that characteristic's security, and `desc` adds another descriptor
+//! value); its notifications and indications need it too. `indicate` is for
+//! the Service Changed characteristic only, as the host sends no other
+//! indication. A name before the UUID defines a [`Char`] constant of that
+//! name. `ccc;` adds the client characteristic configuration descriptor of
+//! the characteristic before it, which anyone may read and whose writing
+//! needs that characteristic's security, and `desc` adds another descriptor
 //! with its permissions (`read`, `write`) and security. A UUID is a 16-bit
 //! literal or, in parentheses, an expression of type [`Uuid`].
 //!
@@ -124,6 +126,39 @@
 //!     const DB;
 //!     service 0x180F {
 //!         char 0x2A19 [read, notify] = Value::Const(&[50]);
+//!     }
+//! }
+//!
+//! const CCCDS: u8 = DB.cccds();
+//! ```
+//!
+//! Nor does a table with another characteristic that indicates, as the host
+//! never sends it an indication:
+//!
+//! ```compile_fail
+//! use nrf_ble::host::gatt::Value;
+//!
+//! nrf_ble::gatt! {
+//!     const DB;
+//!     service 0x180F {
+//!         char 0x2BED [read, indicate] = Value::Const(&[0, 0, 0]);
+//!         ccc;
+//!     }
+//! }
+//!
+//! const CCCDS: u8 = DB.cccds();
+//! ```
+//!
+//! Nor does a table with a constant value longer than 512 octets
+//! ([`VALUE_MAX`]), the most an attribute value holds:
+//!
+//! ```compile_fail
+//! use nrf_ble::host::gatt::Value;
+//!
+//! nrf_ble::gatt! {
+//!     const DB;
+//!     service 0x1812 {
+//!         char 0x2A4B [read] = Value::Const(&[0; 513]);
 //!     }
 //! }
 //!
@@ -530,6 +565,9 @@ pub const CCCD_MAX: u8 = 16;
 const _: () = assert!(u32::from(CCCD_MAX) <= u16::BITS, "the CCCD bitmaps are u16");
 /// Largest dynamic value: what one Read Response carries at the MTU of 23.
 pub const DYNAMIC_MAX: usize = 22;
+/// Largest attribute value, in octets (Core specification, volume 3, part F,
+/// section 3.2.9); the HID Service limits the Report Map to it too.
+pub const VALUE_MAX: usize = 512;
 
 /// The Bluetooth base UUID with a zero 16-bit part, least significant octet
 /// first.
@@ -562,8 +600,8 @@ pub struct Attr {
     value: Value,
 }
 
-/// A characteristic of the table, as the application names it to notify or
-/// indicate its value.
+/// A characteristic of the table, as the application names it to notify its
+/// value; the host alone indicates, and only Service Changed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Char {
@@ -682,11 +720,15 @@ pub enum Value {
     /// bond keeps, one octet: the value of the GATT service's characteristic
     /// 0x2B29.
     ClientFeatures,
-    /// Constant bytes in flash, of any length: Read Blob serves the rest.
+    /// Constant bytes in flash, at most [`VALUE_MAX`] (512) octets: Read
+    /// Blob serves what does not fit in a Read Response. A longer value is
+    /// refused ([`Db::new`]), as clients stop a long read at 512 octets
+    /// (`BlueZ` cuts it there without an error).
     Const(&'static [u8]),
     /// A value the application reads and writes through [`Handler`].
     Dynamic(ValueId),
-    /// No value: an indicate-only characteristic such as Service Changed.
+    /// No value: a characteristic that is never read, as Service Changed,
+    /// the only one that indicates.
     Empty,
     /// The table's Database Hash ([`Db::hash`]): the Database Hash
     /// characteristic.
@@ -766,13 +808,15 @@ impl Attr {
     }
 
     /// The client characteristic configuration descriptor with the
-    /// configuration bits `index`; reading and writing it needs `sec`, the
-    /// security of its characteristic.
+    /// configuration bits `index`. Anyone may read it, as Core, Vol 3,
+    /// Part G, 3.3.3.3 has it: a read reports only the requesting client's
+    /// own configuration. Writing it needs `sec`, the security of its
+    /// characteristic.
     #[inline]
     #[must_use = "the attribute is only built"]
     pub const fn cccd(sec: Sec, index: u8) -> Self {
         Self {
-            kind:  Kind::Descriptor(Access { read: Some(sec), write: Some(sec) }),
+            kind:  Kind::Descriptor(Access { read: Some(Sec::Open), write: Some(sec) }),
             uuid:  Uuid::U16(CLIENT_CONFIGURATION),
             value: Value::Cccd(index),
         }
@@ -1034,11 +1078,13 @@ impl Db {
     /// failing the build, if a characteristic that notifies or indicates
     /// lacks its client characteristic configuration descriptor, if
     /// another has one, if the descriptor indices do not count up from 0,
-    /// if an attribute needs authentication ([`Sec::Authenticated`])
-    /// without the feature `passkey`, if the Service Changed characteristic
-    /// or the Client or Server Supported Features are declared against the
-    /// rules of the [module documentation](crate::host::gatt), or if the
-    /// table is too large.
+    /// if a characteristic other than Service Changed indicates (the host
+    /// sends no other indication), if a constant value ([`Value::Const`])
+    /// is longer than [`VALUE_MAX`] octets, if an attribute needs
+    /// authentication ([`Sec::Authenticated`]) without the feature `passkey`,
+    /// if the Service Changed characteristic or the Client or Server Supported
+    /// Features are declared against the rules of the [module
+    /// documentation](crate::host::gatt), or if the table is too large.
     ///
     /// Without the feature `passkey` the host pairs with Just Works only,
     /// so no link is ever authenticated: an attribute that needs it would
@@ -1263,6 +1309,10 @@ const fn check(attrs: &[Attr]) -> u8 {
             "no attribute may need authentication: the host pairs with Just Works"
         );
         check_features(attr, &mut features);
+        assert!(
+            !matches!(attr.value, Value::Const(bytes) if bytes.len() > VALUE_MAX),
+            "an attribute value holds at most 512 octets"
+        );
         match (attr.kind, attr.value) {
             (Kind::Characteristic(next), _) => {
                 #[cfg(not(feature = "eatt"))]
@@ -1270,6 +1320,10 @@ const fn check(attrs: &[Attr]) -> u8 {
                     !matches!(attr.uuid, Uuid::U16(SERVER_SUPPORTED_FEATURES)),
                     "the Server Supported Features characteristic needs the feature eatt: the server would offer \
                      what the host does not serve"
+                );
+                assert!(
+                    next & PROP_INDICATE == 0 || matches!(attr.uuid, Uuid::U16(SERVICE_CHANGED)),
+                    "only Service Changed indicates: the host sends no other indication"
                 );
                 check_cccd(props, has_cccd);
                 props = next;
@@ -1466,9 +1520,19 @@ const fn input_reports(attrs: &[Attr]) -> u16 {
 /// The Peripheral Preferred Connection Parameters value of `range`:
 /// shortest and longest interval, latency and timeout, each least
 /// significant octet first.
+///
+/// The range has to be within the specification's ranges
+/// ([`ParamRange::is_valid`]); 0xFFFF, which the characteristic allows for
+/// "no specific value", is not one of them.
+///
+/// # Panics
+///
+/// If `range` is outside the specification's ranges; in a `const` item the
+/// build stops instead.
 #[inline]
 #[must_use = "the value is only built"]
 pub const fn ppcp(range: ParamRange) -> [u8; 8] {
+    assert!(range.is_valid(), "preferred connection parameters outside the specification's ranges");
     let [min0, min1] = range.interval_min.to_le_bytes();
     let [max0, max1] = range.interval_max.to_le_bytes();
     let [latency0, latency1] = range.latency.to_le_bytes();

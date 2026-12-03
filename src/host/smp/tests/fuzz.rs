@@ -205,14 +205,15 @@ fn chaos(rng: &mut Rng, responder: Responder, device: Device, central: Central, 
 }
 
 /// Random actions against a new security manager, its key pair made ahead
-/// now and then, and a central of random identity keys.
+/// now and then, and a central of random identity keys: one in eight does not
+/// ask for ours, which is refused, so that most seeds go on to pair.
 #[test]
 fn random_actions_from_scratch_keep_the_security_manager_sound() {
     for seed in 1..=SEEDS {
         let mut rng = Rng::seeded(seed);
         let local = local_rpa();
         let mut responder = responder(local);
-        let central = Central::new(linux_request(rng.one_in(2), rng.one_in(2)), local);
+        let central = Central::new(linux_request(rng.one_in(2), !rng.one_in(8)), local);
         if rng.one_in(3) {
             responder.prepare_key_pair();
         }
@@ -238,17 +239,15 @@ fn random_actions_after_every_stage_keep_the_security_manager_sound() {
     for seed in 1..=STAGE_SEEDS {
         let mut rng = Rng::seeded(seed.wrapping_add(0x5EED));
         for central_id in [false, true] {
-            for our_id in [false, true] {
-                for check in [CheckAt::AfterDhKey, CheckAt::BeforeDhKey] {
-                    for key_pair in [KeyPairAt::BeforePairing, KeyPairAt::OnDemand] {
-                        let variant = Variant { central_id, check, key_pair, our_id };
-                        let (responder, device, central, _) = start_pairing(variant);
-                        chaos(&mut rng, responder, device, central, (false, 1));
-                        let (paired, keyed, sending) = pair_up_to_encryption(variant);
-                        chaos(&mut rng, paired, keyed, sending, (true, 4));
-                        if let Some((bonded, bonding, bonder, _)) = pair(variant) {
-                            chaos(&mut rng, bonded, bonding, bonder, (true, 0));
-                        }
+            for check in [CheckAt::AfterDhKey, CheckAt::BeforeDhKey] {
+                for key_pair in [KeyPairAt::BeforePairing, KeyPairAt::OnDemand] {
+                    let variant = Variant { central_id, check, key_pair };
+                    let (responder, device, central, _) = start_pairing(variant);
+                    chaos(&mut rng, responder, device, central, (false, 1));
+                    let (paired, keyed, sending) = pair_up_to_encryption(variant);
+                    chaos(&mut rng, paired, keyed, sending, (true, 4));
+                    if let Some((bonded, bonding, bonder, _)) = pair(variant) {
+                        chaos(&mut rng, bonded, bonding, bonder, (true, 0));
                     }
                 }
             }

@@ -372,9 +372,11 @@ pub mod l2cap;
 pub mod signal;
 /// The security manager: LE Secure Connections pairing as responder.
 pub mod smp;
+/// Overwriting secrets, and joining octets.
+mod util;
 
 use crate::{
-    crypto::{encrypt_block, forget, wipe},
+    crypto::encrypt_block,
     host::{
         adv::{Advertising, Call, Control, Mode},
         att::NotifyError as AttNotifyError,
@@ -383,6 +385,7 @@ use crate::{
         gatt::{AttError, Char, Db, Handler, Sec},
         l2cap::Fragment,
         smp::{Random, Reason},
+        util::{forget, wipe},
     },
     link::{self, AclIn, ConnectionParams, Epoch, Event, Info, Link, Rx},
     rng,
@@ -481,7 +484,8 @@ pub enum ConnEvent {
     /// Discovery is over: the link is encrypted, the central has our
     /// response to its last input report configuration write, and ATT has
     /// been idle for [`engine::INPUTS_IDLE`] since (or, without such a write,
-    /// for [`engine::READY_IDLE`]). `BlueZ` still needs a moment to create its
+    /// for [`engine::READY_IDLE`]), or at the latest [`engine::READY_MAX`]
+    /// after the encryption. `BlueZ` still needs a moment to create its
     /// input device: the application waits a settle time, measured on the
     /// hardware, before its first report.
     Ready,
@@ -587,8 +591,10 @@ pub trait Port: Control + Sync {
     /// As [`crate::link::Link::disconnect`].
     fn end_link(&self, epoch: Epoch, reason: u8) -> Result<(), link::Error>;
 
-    /// [`crate::link::Link::in_flight`].
-    fn fragments_in_flight(&self, epoch: Epoch) -> usize;
+    /// [`crate::link::Link::in_flight`], or `None` once the link `epoch` is
+    /// gone: a link that ended has nothing in flight, which acknowledges
+    /// nothing.
+    fn fragments_in_flight(&self, epoch: Epoch) -> Option<usize>;
 
     /// [`crate::link::Link::info`].
     fn link_info(&self) -> Option<Info>;
@@ -1140,7 +1146,7 @@ where
         let now = self.port.now();
         let engine = &mut state.engine;
         engine.on_time(now);
-        let in_flight = engine.epoch().map_or(0, |epoch| self.port.fragments_in_flight(epoch));
+        let in_flight = engine.epoch().and_then(|epoch| self.port.fragments_in_flight(epoch));
         while let Some(command) = engine.take_command(in_flight, now) {
             // A link that ended needs no answer: its event follows.
             let _gone: Result<(), link::Error> = match command {
@@ -1273,6 +1279,7 @@ where
                 state.engine.on_event(&event, now);
                 matches!(event, Event::Disconnected(_))
             },
+            _ => false,
         });
         forget(acl, AclIn::EMPTY);
         if arrived {
@@ -1297,6 +1304,8 @@ where
     where
         C: Aes + Random + Send,
     {
+        // The host's commit in the boot log, beside the link layer's.
+        info!("nrf-ble {=str}", env!("NRF_BLE_COMMIT"));
         // Where the link layer puts a received fragment.
         let mut acl = AclIn::EMPTY;
         loop {
@@ -1353,16 +1362,17 @@ where
     {
         self.with(|state| {
             let result = take(&state.engine).and_then(|fragment| {
-                if self.port.queue_room() < 2 || self.port.fragments_in_flight(epoch) >= state.engine.notify_depth() {
+                let in_flight = self.port.fragments_in_flight(epoch).ok_or(NotifyError::Disconnected)?;
+                if self.port.queue_room() < 2 || in_flight >= state.engine.notify_depth() {
                     return Err(NotifyError::Busy);
                 }
+                #[expect(
+                    clippy::wildcard_enum_match_arm,
+                    reason = "the link layer's errors are not exhaustive: any but Full means the link is gone"
+                )]
                 self.port.send_fragment(epoch, fragment.start(), fragment.bytes()).map_err(|error| match error {
                     link::Error::Full => NotifyError::Busy,
-                    link::Error::Disallowed
-                    | link::Error::Gone
-                    | link::Error::Invalid
-                    | link::Error::Unsupported
-                    | link::Error::UnsupportedRemote => NotifyError::Disconnected,
+                    _ => NotifyError::Disconnected,
                 })
             });
             if result == Err(NotifyError::Busy) {
@@ -1386,7 +1396,14 @@ impl Port for Link<'_> {
     fn end_link(&self, epoch: Epoch, reason: u8) -> Result<(), link::Error> { self.disconnect(epoch, reason) }
 
     #[inline]
-    fn fragments_in_flight(&self, epoch: Epoch) -> usize { self.in_flight(epoch) }
+    fn fragments_in_flight(&self, epoch: Epoch) -> Option<usize> {
+        // The count first: it reads 0 once the link ended, and the epochs
+        // only grow, so a link that ends between the two reads is gone by
+        // the second. The payload timeout is read only for that: like every
+        // call for the link `epoch`, it fails once the link is gone.
+        let count = self.in_flight(epoch);
+        self.payload_timeout(epoch).ok().map(|_| count)
+    }
 
     #[inline]
     fn link_info(&self) -> Option<Info> { self.info() }

@@ -15,11 +15,17 @@ use crate::{
 };
 use alloc::boxed::Box;
 use core::cell::RefCell;
+use nrf_ll::testing;
 
 /// The bonded central: `BlueZ`'s public identity address.
 const CENTRAL: Peer = Peer::new([1, 2, 3, 4, 5, 6], false);
 /// The central's identity resolving key.
 const CENTRAL_IRK: [u8; 16] = [0x33; 16];
+/// The flags (pairing), the services and the appearance of the example.
+const PAIRING_HEAD: [u8; 13] = [2, 0x01, 0x06, 5, 0x03, 0x12, 0x18, 0x0F, 0x18, 3, 0x19, 0xC1, 0x03];
+/// A Microsoft Swift Pair beacon: manufacturer specific data of company
+/// 0x0006, beacon 0x03, scenario 0x00, the reserved RSSI octet 0x80.
+const SWIFT_PAIR: [u8; 7] = [0x06, 0xFF, 0x06, 0x00, 0x03, 0x00, 0x80];
 
 /// A call as the stand-in records it, with the data copied.
 #[derive(Clone, PartialEq)]
@@ -232,6 +238,94 @@ fn a_name_too_long_for_the_advertising_data_is_complete_in_the_scan_response() {
     assert_eq!(too_long.data(false).err(), None);
 }
 
+#[cfg(not(feature = "extended-advertising"))]
+#[test]
+fn pairing_data_carries_the_extra_structures_before_the_name() {
+    let content = example::CONTENT.with_extra(&SWIFT_PAIR);
+    let advertising = assert_ok!(Advertising::new(Mode::Pairing, &example::PAIRING, &content));
+    // 13 + 7 octets leave 11: two for the header, then "Example H".
+    let expected = [&PAIRING_HEAD[..], &SWIFT_PAIR, &[10, AD_SHORT_NAME], b"Example H"].concat();
+    assert_eq!(advertising.data().as_bytes(), expected);
+    assert_eq!(advertising.scan().as_bytes(), [&[19, AD_NAME][..], b"Example HID Remote"].concat());
+}
+
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn extended_pairing_data_carries_the_extra_structures_before_the_name() {
+    let content = example::CONTENT.with_extra(&SWIFT_PAIR);
+    let advertising = assert_ok!(Advertising::new(Mode::Pairing, &example::PAIRING, &content));
+    let expected = [&PAIRING_HEAD[..], &SWIFT_PAIR, &[19, AD_NAME], b"Example HID Remote"].concat();
+    assert_eq!(advertising.data().as_bytes(), expected);
+    assert!(advertising.scan().is_empty());
+}
+
+#[test]
+fn reconnection_data_is_without_the_extra_structures() {
+    let bond = bond(false);
+    let content = example::CONTENT.with_extra(&SWIFT_PAIR);
+    let advertising = assert_ok!(Advertising::new(Mode::Reconnect(&bond), &example::RECONNECT, &content));
+    assert_eq!(advertising.data().as_bytes(), &[2, 0x01, 0x04, 5, 0x03, 0x12, 0x18, 0x0F, 0x18, 3, 0x19, 0xC1, 0x03]);
+    assert!(advertising.scan().is_empty());
+}
+
+#[test]
+fn extra_structures_that_do_not_fit_are_refused() {
+    // One manufacturer specific structure that leaves one octet after the
+    // 13 of flags, services and appearance: too little for the name.
+    let mut extra = [0; DATA_MAX - 14];
+    extra[0] = assert_ok!(u8::try_from(DATA_MAX - 15));
+    extra[1] = 0xFF;
+    let content = example::CONTENT.with_extra(&extra);
+    assert_eq!(content.extra.as_bytes(), extra);
+    assert_eq!(content.data(true).err(), Some(Overflow::TooLong));
+    assert_eq!(content.data(false).err(), None);
+}
+
+#[test]
+fn whole_extra_structures_of_other_types_are_taken() {
+    // Swift Pair, then service data and an empty structure of type 0xFF.
+    let extra = [&SWIFT_PAIR[..], &[3, 0x16, 0x12, 0x18, 1, 0xFF]].concat();
+    let content = example::CONTENT.with_extra(&extra);
+    assert_eq!(content.extra.as_bytes(), extra);
+    assert_eq!(example::CONTENT.extra, Extra::NONE);
+    assert_eq!(example::CONTENT.with_extra(&[]).extra, Extra::NONE);
+}
+
+#[test]
+#[should_panic(expected = "extra AD structures malformed")]
+fn an_extra_structure_whose_length_runs_past_the_end_panics() {
+    let mut extra = SWIFT_PAIR;
+    extra[0] = 7;
+    _ = example::CONTENT.with_extra(&extra);
+}
+
+#[test]
+#[should_panic(expected = "extra AD structures malformed")]
+fn an_extra_length_octet_without_a_type_panics() { _ = example::CONTENT.with_extra(&[&SWIFT_PAIR[..], &[1]].concat()); }
+
+#[test]
+#[should_panic(expected = "extra AD structures malformed")]
+fn an_extra_structure_of_length_zero_panics() {
+    // A scanner stops at a zero length octet and would not see the name.
+    _ = example::CONTENT.with_extra(&[&[0][..], &SWIFT_PAIR].concat());
+}
+
+#[test]
+#[should_panic(expected = "of a type the content writes")]
+fn a_second_flags_structure_panics() {
+    _ = example::CONTENT.with_extra(&[&SWIFT_PAIR[..], &[2, AD_FLAGS, 0x06]].concat());
+}
+
+#[test]
+fn no_extra_structure_may_have_a_type_the_content_writes() {
+    for kind in [AD_FLAGS, 0x02, AD_SERVICES_16, AD_SHORT_NAME, AD_NAME, AD_TX_POWER, AD_APPEARANCE] {
+        assert!(!well_formed(&[&SWIFT_PAIR[..], &[2, kind, 0]].concat()), "type {kind:#04X} taken");
+    }
+    for kind in [0x04, 0x07, 0x16, 0x1A, 0xFF] {
+        assert!(well_formed(&[&SWIFT_PAIR[..], &[2, kind, 0]].concat()), "type {kind:#04X} refused");
+    }
+}
+
 #[cfg(feature = "extended-advertising")]
 #[test]
 fn extended_pairing_data_holds_the_complete_name_and_there_is_no_scan_response() {
@@ -409,25 +503,25 @@ fn the_link_layer_takes_the_reconnection_setup() {
     // checked advertising from the identity address.
     let params = advertising.mode().params(&example::PHASES[0]).private(false);
     assert_ok!(link.advertise(&params, advertising.data().as_bytes(), advertising.scan().as_bytes()));
-    let settings = assert_some!(shared.advertising());
+    let settings = assert_some!(testing::advertising(&shared));
     assert!(settings.address == identity.peer() && settings.own == identity.peer());
     assert_eq!(settings.filter_policy, 0x03);
     assert!(settings.filter.contains(CENTRAL));
     assert!(settings.resolution_enabled);
-    assert_eq!(settings.resolving.local_key(None), Some(identity.irk()));
+    assert_eq!(settings.resolving.local_key(settings.peer, false), Some(identity.irk()));
     assert_eq!(settings.interval, 20_000);
     // Setting up again stops the advertising first, and pairing forgets the
     // central.
     let pairing = assert_ok!(example::advertising(Mode::Pairing, None));
     assert_ok!(pairing.configure(&link, &identity));
-    assert!(shared.advertising().is_none());
+    assert!(testing::advertising(&shared).is_none());
     assert_ok!(link.advertise(&pairing.mode().params(&example::PHASES[0]).private(false), &[], &[]));
-    let pairing_settings = assert_some!(shared.advertising());
+    let pairing_settings = assert_some!(testing::advertising(&shared));
     assert_eq!(pairing_settings.filter_policy, 0);
     assert!(!pairing_settings.filter.contains(CENTRAL));
     assert!(!pairing_settings.resolution_enabled);
-    assert_eq!(pairing_settings.resolving.local_key(None), Some(identity.irk()));
-    assert_eq!(pairing_settings.resolving.local_key(Some(CENTRAL)), None);
+    assert_eq!(pairing_settings.resolving.local_key(settings.peer, false), Some(identity.irk()));
+    assert_eq!(pairing_settings.resolving.local_key(CENTRAL, true), None);
 }
 
 #[test]
@@ -438,9 +532,9 @@ fn the_link_layer_refuses_to_start_while_a_central_is_connected() {
     // Without an identity address.
     assert_eq!(advertising.start(&link, &example::PHASES[0]), Err(Error::Link(link::Error::Invalid)));
     assert_ok!(advertising.configure(&link, &identity(0)));
-    shared.set_connected(true);
+    testing::set_connected(&shared, true);
     assert_eq!(advertising.start(&link, &example::PHASES[0]), Err(Error::Link(link::Error::Disallowed)));
-    assert!(shared.advertising().is_none());
+    assert!(testing::advertising(&shared).is_none());
 }
 
 #[cfg(feature = "extended-advertising")]
@@ -627,10 +721,10 @@ fn the_link_layer_takes_a_directed_phase() {
     // come from our key of the central's entry, the same as for the
     // undirected phases.
     assert_ok!(link.advertise(&params.private(false), advertising.data().as_bytes(), advertising.scan().as_bytes()));
-    let settings = assert_some!(shared.advertising());
+    let settings = assert_some!(testing::advertising(&shared));
     assert!(settings.kind == DIRECTED && settings.peer == CENTRAL);
     assert!(settings.filter_policy == 0x03 && settings.own == identity.peer());
-    assert_eq!(settings.resolving.local_key(Some(CENTRAL)), Some(identity.irk()));
+    assert_eq!(settings.resolving.local_key(CENTRAL, true), Some(identity.irk()));
     // ADV_DIRECT_IND, or with extended advertising an AUX_ADV_IND with
     // AdvA and TargetA after its extended header length and flags.
     #[cfg(not(feature = "extended-advertising"))]
@@ -652,10 +746,10 @@ fn the_link_layer_takes_a_directed_phase() {
     let keyed = super::tests::bond(true);
     let keyed_advertising = assert_ok!(example::advertising(Mode::Reconnect(&keyed), None));
     assert_ok!(keyed_advertising.configure(&link, &identity));
-    assert!(shared.advertising().is_none());
+    assert!(testing::advertising(&shared).is_none());
     let keyed_params = keyed_advertising.mode().params(&Phase::directed(DIRECTED_MAX));
     assert_ok!(link.advertise(&keyed_params.private(false), keyed_advertising.data().as_bytes(), &[]));
-    let keyed_settings = assert_some!(shared.advertising());
+    let keyed_settings = assert_some!(testing::advertising(&shared));
     assert_eq!(keyed_settings.resolving.peer_key(CENTRAL), Some(CENTRAL_IRK));
     assert!(keyed_settings.target == CENTRAL && keyed_settings.peer == CENTRAL);
 }

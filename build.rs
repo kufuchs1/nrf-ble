@@ -4,7 +4,8 @@
 //! a commit hash with `-dirty` after it for uncommitted changes, or
 //! `unknown` without git or a repository: a firmware built against this
 //! checkout, through a local path or through Cargo's checkout of the git
-//! dependency, logs which revision of the link layer it runs.
+//! dependency, logs which revision of the host it runs, when the host
+//! starts; the link layer, nrf-ll, logs its own.
 
 use std::{fs, path::Path, process::Command};
 

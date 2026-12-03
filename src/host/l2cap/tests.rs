@@ -5,7 +5,7 @@
 mod kframes;
 
 use super::*;
-use crate::{link::Shared, pdu::Llid};
+use crate::link::AclIn;
 
 /// An ATT Read Request for handle 3, as L2CAP carries it.
 const READ_FRAME: [u8; 7] = [3, 0, 4, 0, 0x0A, 0x03, 0x00];
@@ -174,21 +174,20 @@ fn a_pdu_is_encrypted_only_if_every_fragment_was() {
     assert!(assert_some!(reassembly.push(true, true, &READ_FRAME)).encrypted);
 }
 
+/// A fragment from the link layer says whether it starts a PDU and under
+/// which key generation it was received; the reassembly takes both.
 #[test]
 fn fragments_from_the_link_layer_carry_their_flags() {
-    let shared = Shared::new();
     let frame = public_key_frame();
     let mut reassembly = Reassembly::new();
-    assert!(shared.push_acl_in(Llid::Start, &frame[..27], true));
-    assert!(shared.push_acl_in(Llid::Continuation, &frame[27..54], true));
-    assert_eq!(reassembly.push_acl(&assert_some!(shared.take_acl_in())), None);
-    assert_eq!(reassembly.push_acl(&assert_some!(shared.take_acl_in())), None);
-    assert!(shared.push_acl_in(Llid::Continuation, &frame[54..], true));
-    let pdu = assert_some!(reassembly.push_acl(&assert_some!(shared.take_acl_in())));
+    assert_eq!(reassembly.push_acl(&AclIn::for_test(true, 1, &frame[..27])), None);
+    assert_eq!(reassembly.push_acl(&AclIn::for_test(false, 1, &frame[27..54])), None);
+    let pdu = assert_some!(reassembly.push_acl(&AclIn::for_test(false, 1, &frame[54..])));
     assert!(pdu.encrypted);
     assert_eq!(pdu.payload, &frame[4..]);
 }
 
+#[cfg(not(feature = "data-length"))]
 #[test]
 fn a_public_key_goes_out_as_27_27_and_15_octets_and_joins_again() {
     let frame = public_key_frame();
@@ -223,6 +222,25 @@ fn a_public_key_goes_out_as_27_27_and_15_octets_and_joins_again() {
     assert_eq!(assert_some!(first.fragment(payload)).bytes(), &frame[27..54]);
     first.advance();
     assert_eq!(assert_some!(first.fragment(payload)).bytes(), &frame[54..]);
+}
+
+/// With `data-length` the link layer takes fragments of up to 251 octets, so
+/// a public key of 4 + 65 octets is one fragment.
+#[cfg(feature = "data-length")]
+#[test]
+fn with_data_length_a_public_key_goes_out_as_one_fragment_of_69_octets() {
+    let frame = public_key_frame();
+    let payload = &frame[4..];
+    let mut segmenter = assert_some!(Segmenter::new(Channel::SecurityManager, payload.len()));
+    let fragment = assert_some!(segmenter.fragment(payload));
+    assert!(fragment.start());
+    assert_eq!(fragment.bytes(), frame);
+    segmenter.advance();
+    assert!(segmenter.is_done());
+    assert!(!segmenter.is_mid_pdu());
+    assert_eq!(segmenter.fragment(payload), None);
+    let pdu = assert_some!(Reassembly::new().push(true, false, fragment.bytes()).map(|pdu| pdu.payload.to_vec()));
+    assert_eq!(pdu, payload);
 }
 
 #[test]

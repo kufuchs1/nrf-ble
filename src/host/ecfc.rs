@@ -22,8 +22,8 @@
 //! 0. An identifier that a request still waiting for its answer has: dropped,
 //!    as the spec's duplicate, which that answer serves.
 //! 1. Less than 10 octets of data or an odd number, more than 5 source CIDs, an
-//!    MTU or MPS below 64, or no credits: All Refused, Invalid Parameters
-//!    (0x000C), at once.
+//!    MTU below 64, an MPS outside 64..=65533, or no credits: All Refused,
+//!    Invalid Parameters (0x000C), at once.
 //! 2. Another SPSM: All Refused, SPSM Not Supported (0x0002), at once.
 //! 3. A link not encrypted with a key the host gave the link layer (the
 //!    caller's `secure`; a request that itself arrived encrypted counts as
@@ -94,9 +94,9 @@
 //!   credits grow; a sum above 65535 closes the bearer; 0 credits and other
 //!   CIDs are ignored.
 //! - Credit Based Reconfigure Request: each CID it lists must be the peer's CID
-//!   of an open bearer (else 0x0003), MTU and MPS at least 64 (else 0x0004),
-//!   the MTU no lower than any listed bearer's (else 0x0001), the MPS no lower
-//!   than any listed bearer's when it lists two or more (else 0x0002).
+//!   of an open bearer (else 0x0003), MTU at least 64 and MPS 64 to 65533 (else
+//!   0x0004), the MTU no lower than any listed bearer's (else 0x0001), the MPS
+//!   no lower than any listed bearer's when it lists two or more (else 0x0002).
 //!   Otherwise every listed bearer takes them.
 //! - Disconnection Request for one of our CIDs: on an open or closing bearer
 //!   with the peer's CID as source, the bearer is released and answered; with
@@ -109,24 +109,22 @@
 //!   with its identifier, frees the bearer; so does [`CLOSE_TIMEOUT`] (30 s)
 //!   after the last one we sent.
 
-use crate::{
-    host::{
-        att::ATT_MAX,
-        l2cap::{Channel, SduRx, Segmenter},
-        signal::{
-            COMMAND_REJECT,
-            CREDIT_BASED_CONNECTION_REQUEST,
-            CREDIT_BASED_CONNECTION_RESPONSE,
-            CREDIT_BASED_RECONFIGURE_REQUEST,
-            Command,
-            DISCONNECTION_REQUEST,
-            DISCONNECTION_RESPONSE,
-            FLOW_CONTROL_CREDIT_IND,
-            HEADER_LEN,
-            Signalling,
-        },
+use crate::host::{
+    att::ATT_MAX,
+    l2cap::{Channel, SduRx, Segmenter},
+    signal::{
+        COMMAND_REJECT,
+        CREDIT_BASED_CONNECTION_REQUEST,
+        CREDIT_BASED_CONNECTION_RESPONSE,
+        CREDIT_BASED_RECONFIGURE_REQUEST,
+        Command,
+        DISCONNECTION_REQUEST,
+        DISCONNECTION_RESPONSE,
+        FLOW_CONTROL_CREDIT_IND,
+        HEADER_LEN,
+        Signalling,
     },
-    pdu::concat_into,
+    util::concat_into,
 };
 use embassy_time::{Duration, Instant};
 
@@ -171,6 +169,9 @@ pub const SIGNAL_MAX: usize = HEADER_LEN.strict_add(8).strict_add(SCIDS_MAX.stri
 const SCIDS_MAX: usize = 5;
 /// The least MTU and MPS of a credit based channel.
 const PARAMS_MIN: u16 = 64;
+/// The greatest MPS of a credit based channel, 65533 (Core, Vol 3, Part A,
+/// 4.25 and 4.27).
+const MPS_MAX: u16 = 0xFFFD;
 /// The first CID of the dynamically allocated range of LE.
 const DYNAMIC_FIRST: u16 = 0x0040;
 /// The last CID of the dynamically allocated range of LE.
@@ -528,7 +529,7 @@ impl Ecfc {
             && odd.is_empty()
             && scids.len() <= SCIDS_MAX
             && mtu >= PARAMS_MIN
-            && mps >= PARAMS_MIN
+            && (PARAMS_MIN..=MPS_MAX).contains(&mps)
             && credits > 0;
         let served = u16::from_le_bytes([spsm0, spsm1]) == SPSM;
         let held = valid && served && !secure;
@@ -763,7 +764,7 @@ impl Ecfc {
         });
         let result = if !known {
             INVALID_DCID
-        } else if mtu < PARAMS_MIN || mps < PARAMS_MIN {
+        } else if mtu < PARAMS_MIN || !(PARAMS_MIN..=MPS_MAX).contains(&mps) {
             UNACCEPTABLE
         } else if self.bearers.iter().any(|entry| listed(entry) && entry.peer_mtu > mtu) {
             MTU_REDUCED

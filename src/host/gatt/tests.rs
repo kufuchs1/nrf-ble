@@ -141,6 +141,14 @@ fn the_example_values_are_as_given() {
     assert_eq!(bytes, ppcp_value);
 }
 
+#[test]
+#[should_panic(expected = "preferred connection parameters outside the specification's ranges")]
+fn a_ppcp_with_a_timeout_too_short_for_the_latency_panics() { _ = ppcp(ParamRange::new(6, 6, 30, 10)); }
+
+#[test]
+#[should_panic(expected = "preferred connection parameters outside the specification's ranges")]
+fn a_ppcp_with_a_minimum_interval_above_the_maximum_panics() { _ = ppcp(ParamRange::new(12, 6, 0, 400)); }
+
 /// Checks that the collections of `map` are balanced and returns the
 /// report IDs it declares with the bits of input each report carries.
 fn input_reports(map: &[u8]) -> [(u8, u32); 3] {
@@ -247,13 +255,13 @@ fn the_hash_follows_the_layout() {
 }
 
 #[test]
-fn notify_and_indicate_only_characteristics_keep_their_security() {
+fn notify_only_characteristics_keep_their_security() {
     crate::gatt! {
         const SILENT;
         service 0x1812 {
             char SECRET_NOTIFY: 0x2A4D [notify; encrypted] = Value::Zeros(8);
             ccc;
-            char SECRET_INDICATE: 0x2A4D [indicate; encrypted] = Value::Empty;
+            char SECRET_SHORT: 0x2A4D [notify; encrypted] = Value::Zeros(1);
             ccc;
             char OPEN_NOTIFY: 0x2A4D [notify] = Value::Zeros(8);
             ccc;
@@ -264,19 +272,19 @@ fn notify_and_indicate_only_characteristics_keep_their_security() {
         service 0x1812 {
             char 0x2A4D [notify] = Value::Zeros(8);
             ccc;
-            char 0x2A4D [indicate; encrypted] = Value::Empty;
+            char 0x2A4D [notify; encrypted] = Value::Zeros(1);
             ccc;
             char 0x2A4D [notify] = Value::Zeros(8);
             ccc;
         }
     }
     assert_eq!(SECRET_NOTIFY.sec(), Sec::Encrypted);
-    assert_eq!(SECRET_INDICATE.sec(), Sec::Encrypted);
+    assert_eq!(SECRET_SHORT.sec(), Sec::Encrypted);
     assert_eq!(OPEN_NOTIFY.sec(), Sec::Open);
     let value = assert_some!(SILENT.attr(SECRET_NOTIFY.handle()));
     assert_eq!(value.kind(), Kind::Value(Access { read: None, write: None }, Sec::Encrypted));
     let descriptor = assert_some!(SILENT.attr(SECRET_NOTIFY.handle().strict_add(1)));
-    assert_eq!(descriptor.access(), Access { read: Some(Sec::Encrypted), write: Some(Sec::Encrypted) });
+    assert_eq!(descriptor.access(), Access { read: Some(Sec::Open), write: Some(Sec::Encrypted) });
     // The tables differ only in the level of the first characteristic,
     // which the Database Hash leaves out.
     assert_eq!(SILENT.hash(), OPEN.hash());
@@ -553,3 +561,67 @@ fn service_changed_that_needs_encryption_is_refused() {
 fn service_changed_with_a_value_is_refused() {
     changed_table(GATT_SERVICE, false, PROP_INDICATE, Sec::Open, Value::Const(&[1, 0, 0xFF, 0xFF]));
 }
+
+/// A table of the Battery service with Battery Level Status (0x2BED) of the
+/// properties `props` and its configuration descriptor.
+fn level_status_table(props: u8) -> Db {
+    let attrs = [
+        Attr::service(Uuid::U16(0x180F)),
+        Attr::characteristic(Uuid::U16(0x2BED), props),
+        Attr::value(Uuid::U16(0x2BED), props, Sec::Open, Value::Const(&[0, 0, 0])),
+        Attr::cccd(Sec::Open, 0),
+    ];
+    Db::new(Vec::from(attrs).leak())
+}
+
+#[test]
+fn another_characteristic_that_notifies_is_taken() {
+    assert_eq!(level_status_table(PROP_READ | PROP_NOTIFY).cccds(), 1);
+}
+
+#[test]
+#[should_panic(expected = "only Service Changed indicates")]
+fn another_characteristic_that_indicates_is_refused() { level_status_table(PROP_READ | PROP_INDICATE); }
+
+#[test]
+#[should_panic(expected = "only Service Changed indicates")]
+fn another_characteristic_that_notifies_and_indicates_is_refused() {
+    level_status_table(PROP_READ | PROP_NOTIFY | PROP_INDICATE);
+}
+
+/// A table of the HID service with a Report Map of `len` octets.
+fn report_map_table(len: usize) -> Db {
+    let map: &'static [u8] = alloc::vec![0; len].leak();
+    let attrs = [
+        Attr::service(Uuid::U16(0x1812)),
+        Attr::characteristic(Uuid::U16(0x2A4B), PROP_READ),
+        Attr::value(Uuid::U16(0x2A4B), PROP_READ, Sec::Open, Value::Const(map)),
+    ];
+    Db::new(Vec::from(attrs).leak())
+}
+
+#[test]
+fn a_constant_value_of_512_octets_is_taken() {
+    assert_eq!(report_map_table(VALUE_MAX).last_handle(), 3);
+}
+
+#[test]
+#[should_panic(expected = "at most 512 octets")]
+fn a_constant_value_of_513_octets_is_refused() { report_map_table(VALUE_MAX + 1); }
+
+/// A table of the Battery service whose Battery Level has a user
+/// description of `len` octets.
+fn description_table(len: usize) -> Db {
+    let description: &'static [u8] = alloc::vec![b'x'; len].leak();
+    let attrs = [
+        Attr::service(Uuid::U16(0x180F)),
+        Attr::characteristic(Uuid::U16(0x2A19), PROP_READ),
+        Attr::value(Uuid::U16(0x2A19), PROP_READ, Sec::Open, Value::Const(&[50])),
+        Attr::descriptor(Uuid::U16(0x2901), PROP_READ, Sec::Open, Value::Const(description)),
+    ];
+    Db::new(Vec::from(attrs).leak())
+}
+
+#[test]
+#[should_panic(expected = "at most 512 octets")]
+fn a_constant_descriptor_of_513_octets_is_refused() { description_table(VALUE_MAX + 1); }

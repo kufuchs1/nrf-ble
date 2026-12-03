@@ -61,12 +61,12 @@
 //! the caller's to wipe.
 
 use crate::{
-    crypto::wipe,
     host::{
         gatt::{Db, Subscriptions},
         identity::{VARIANT_LEN, Variant},
+        util::{concat_into, wipe},
     },
-    pdu::{IdentityAddress, Peer, concat_into},
+    pdu::{IdentityAddress, Peer},
 };
 
 /// Octets of a stored bond.
