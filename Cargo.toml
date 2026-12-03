@@ -45,14 +45,14 @@ cipher = { git = "https://github.com/RustCrypto/traits", branch = "master" }
 cmac = { git = "https://github.com/RustCrypto/MACs", branch = "master", features = ["zeroize"] }
 nrf-ble-p256 = { path = "p256" }
 # The link layer, without its HCI transport (a feature of its default).
-nrf-ll = { git = "https://github.com/kufuchs1/nrf-ll", branch = "claude/sharp-turing-lz307v", default-features = false }
+nrf-ll = { git = "https://github.com/kufuchs1/nrf-ll", branch = "main", default-features = false }
 
 [dev-dependencies]
 aes = { git = "https://github.com/RustCrypto/block-ciphers", branch = "master" }
 embassy-nrf = { git = "https://github.com/embassy-rs/embassy", branch = "main", features = ["time", "time-driver-rtc1", "unstable-pac"] }
 embassy-time = { git = "https://github.com/embassy-rs/embassy", branch = "main", features = ["tick-hz-32_768"] }
 # The link layer's constructors and seams for the host's tests.
-nrf-ll = { git = "https://github.com/kufuchs1/nrf-ll", branch = "claude/sharp-turing-lz307v", default-features = false, features = ["testing"] }
+nrf-ll = { git = "https://github.com/kufuchs1/nrf-ll", branch = "main", default-features = false, features = ["testing"] }
 
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 critical-section = { git = "https://github.com/rust-embedded/critical-section", branch = "main", features = ["std"] }
