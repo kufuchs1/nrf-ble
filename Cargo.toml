@@ -127,7 +127,7 @@ syn = { git = "https://github.com/dtolnay/syn", branch = "master" }
 unicode-ident = { git = "https://github.com/dtolnay/unicode-ident", branch = "master" }
 thiserror = { git = "https://github.com/dtolnay/thiserror", branch = "master" }
 thiserror-impl = { git = "https://github.com/dtolnay/thiserror", branch = "master" }
-autocfg = { git = "https://github.com/cuviper/autocfg", branch = "master" }
+autocfg = { git = "https://github.com/cuviper/autocfg", branch = "main" }
 bitflags = { git = "https://github.com/bitflags/bitflags", branch = "main" }
 byteorder = { git = "https://github.com/BurntSushi/byteorder", branch = "master" }
 document-features = { git = "https://github.com/slint-ui/document-features", branch = "master" }
